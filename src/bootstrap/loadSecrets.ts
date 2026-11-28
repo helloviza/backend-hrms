@@ -1,4 +1,4 @@
-// apps/backend/src/bootstrap/loadSecrets.ts
+ // apps/backend/src/bootstrap/loadSecrets.ts
 //
 // Startup secrets-bundle parser.
 //
@@ -10,7 +10,8 @@
 // This module back-fills process.env from that bundle so the existing
 // `process.env.SMTP_PASS` / `SMTP_USER` / `GOOGLE_PLACES_API_KEY` /
 // `PIXABAY_API_KEY` reads elsewhere keep working once the individual plaintext
-// vars are removed from App Runner.
+// vars are removed from App Runner. 
+
 //
 // IMPORTANT — execution order: this MUST run before config/env.ts (or anything)
 // reads those keys. Two importers, deliberately:

@@ -41,6 +41,8 @@ export interface SBTRefund {
 
 export interface ISBTPayment extends Document {
   product: "FLIGHT" | "HOTEL";
+  provider?: string;
+  supplierBookingCode?: string;
   mode: "RAZORPAY" | "OFFICIAL";
   status: SBTPaymentStatus;
   userId: string;
@@ -102,6 +104,8 @@ export interface ISBTPayment extends Document {
 const SBTPaymentSchema = new Schema<ISBTPayment>(
   {
     product: { type: String, enum: ["FLIGHT", "HOTEL"], required: true },
+    provider: { type: String, trim: true, uppercase: true },
+    supplierBookingCode: { type: String, trim: true },
     mode: { type: String, enum: ["RAZORPAY", "OFFICIAL"], required: true },
     status: {
       type: String,

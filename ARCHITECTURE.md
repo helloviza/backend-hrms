@@ -48,6 +48,9 @@ Workspace roles: REQUESTER, WORKSPACE_LEADER (stored in workspace membership)
 - **Timeout:** 300s for Book/Ticket operations
 - **SeatDynamic:** Flat array of seat objects in ticket request (not nested SSR format)
 - **MealDynamic:** All meals from SSR included (including NoMeal Price:0)
+- **Unified flights:** `services/unifiedFlightProviders.ts` owns provider-neutral quote, SSR, and booking dispatch for TBO/Bonton.
+- **Unified routes:** `/api/sbt/flights/unified/search`, `/next`, `/quote`, `/ssr`, `/book`.
+- Provider is resolved only from the server-owned `UnifiedFlightSearchSession`; the UI must not choose a supplier at booking time.
 
 ## Pluto AI System
 Multi-utility AI concierge using Google Gemini:

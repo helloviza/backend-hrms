@@ -62,6 +62,10 @@ const tbo = vi.hoisted(() => ({
   ticketReissue: vi.fn(),
 }));
 vi.mock("../services/tbo.flight.service.js", async (orig) => ({ ...(await orig<any>()), ...tbo }));
+const bonton = vi.hoisted(() => ({
+  bookFlight: vi.fn(),
+}));
+vi.mock("../bonton/component/flightService.js", async (orig) => ({ ...(await orig<any>()), ...bonton }));
 const hotelSvc = vi.hoisted(() => ({ generateHotelVoucher: vi.fn(), getBookingDetail: vi.fn(async () => null) }));
 vi.mock("../services/tbo.hotel.service.js", async (orig) => ({ ...(await orig<any>()), ...hotelSvc }));
 
@@ -122,7 +126,8 @@ afterAll(async () => { await mongoose.disconnect(); await mongod?.stop(); });
 
 beforeEach(async () => {
   for (const c of ["users", "customerworkspaces", "sbtquotes", "sbtpayments", "sbtssrsnapshots", "sbtbookings",
-    "sbthotelbookings", "sbtwalletledgers", "sbtmulticitytraces", "travelbookings", "paymentorphans", "userpermissions"]) {
+    "sbthotelbookings", "sbtwalletledgers", "sbtmulticitytraces", "unifiedflightsearchsessions",
+    "travelbookings", "paymentorphans", "userpermissions"]) {
     await col(c).deleteMany({});
   }
   await col("users").insertMany([
@@ -135,7 +140,7 @@ beforeEach(async () => {
   } as any);
   // Reset, not clear: a queued mockResolvedValueOnce left unused by one test
   // (e.g. /pay short-circuits for a known payment) must not leak into the next.
-  for (const m of [...Object.values(tbo), ...Object.values(rzp), ...Object.values(hotelSvc), mail.sendMail]) (m as any).mockReset();
+  for (const m of [...Object.values(tbo), ...Object.values(bonton), ...Object.values(rzp), ...Object.values(hotelSvc), mail.sendMail]) (m as any).mockReset();
   tbo.releasePNR.mockResolvedValue({});
   tbo.getBookingDetails.mockResolvedValue(null);
   hotelSvc.getBookingDetail.mockResolvedValue(null);
@@ -231,6 +236,84 @@ describe("card checkout — the server books after proving payment", () => {
       .send({ razorpay_order_id: c2.body.orderId, razorpay_payment_id: pid, razorpay_signature: sign(c2.body.orderId, pid) });
     expect(r.status).toBe(400);
     expect(tbo.ticketLCC).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Bonton unified checkout", () => {
+  it("books after payment and saves the supplier booking code without inventing a PNR", async () => {
+    const searchId = `search-${++seq}`;
+    const resultId = "BONTON-RESULT";
+    const quoteId = `quote-${seq}`;
+    const detailId = "BONTON-DETAIL";
+    await col("unifiedflightsearchsessions").insertOne({
+      searchId,
+      userId: String(BOOKER),
+      workspaceId: String(WS),
+      providerContexts: [{
+        resultId,
+        provider: "BONTON",
+        context: { provider: "BONTON", context: { sId: "BONTON-SESSION" } },
+      }],
+      quoteContexts: [{
+        quoteId,
+        resultId,
+        provider: "BONTON",
+        context: { detailId },
+        createdAt: new Date(),
+      }],
+      expiresAt: new Date(Date.now() + 10 * 60_000),
+    });
+    await col("sbtquotes").insertOne({
+      quoteId,
+      product: "FLIGHT",
+      provider: "BONTON",
+      serverDisplayFare: 12000,
+      serverNetFare: 12000,
+      sourceRef: detailId,
+      workspaceId: String(WS),
+      userId: String(BOOKER),
+      resultIndexes: [detailId],
+      sellingFare: 12000,
+      createdAt: new Date(),
+    });
+    bonton.bookFlight.mockResolvedValueOnce({ status: true, code: "BON-BOOK-123" });
+
+    const r = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER).send({
+      kind: "FLIGHT_UNIFIED",
+      mode: "official",
+      quoteIds: [quoteId],
+      request: {
+        unified: { searchId, resultId, quoteId },
+        pax: [{
+          ttl: "Mr",
+          fn: "A",
+          ln: "B",
+          pxt: "Adult",
+          dob: "1990-01-01",
+          panc: "ABCDE1234F",
+          nat: "IN",
+        }],
+        Passengers: pax(),
+        email: "u@test",
+        cno: "9876543210",
+      },
+      save: {
+        ...saveInfo,
+        isReturn: true,
+      },
+    });
+
+    expect(r.status).toBe(200);
+    expect(r.body.status).toBe("TICKETED");
+    expect(bonton.bookFlight).toHaveBeenCalledTimes(1);
+    const booking: any = await col("sbtbookings").findOne({});
+    expect(booking).toMatchObject({
+      provider: "BONTON",
+      bookingCode: "BON-BOOK-123",
+      pnr: "",
+      isReturn: true,
+      paymentStatus: "paid",
+    });
   });
 });
 

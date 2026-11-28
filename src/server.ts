@@ -314,6 +314,9 @@ app.use(compression());
 app.use("/api", apiLimiter);
 app.use("/api/auth", authLimiter);
 app.use("/api/sbt/flights/search", flightSearchLimiter);
+app.use("/api/sbt/flights/unified/search", flightSearchLimiter);
+app.use("/api/sbt/flights/unified/next", flightSearchLimiter);
+app.use("/api/sbt/flights/unified/quote", flightSearchLimiter);
 app.use("/api/sbt/hotels/search", hotelSearchLimiter);
 app.use("/api/sbt/hotels/images", hotelImagesLimiter);
 app.use("/api/copilot", copilotLimiter);
@@ -982,6 +985,7 @@ if (env.DEPLOYMENT_MODE === "plumbox") {
 
 // SBT (Self-Booking Tool) — TBO integration
 import sbtFlightsRouter from "./routes/sbt.flights.js";
+import bontonFlightsRouter from "./bonton/routes/bonton.js";
 import sbtHotelsRouter from "./routes/sbt.hotels.js";
 import sbtRequestsRouter from "./routes/sbt.requests.js";
 import sbtWalletRouter from "./routes/sbt.wallet.js";
@@ -996,6 +1000,7 @@ import partnerCasesRouter from "./routes/partner.cases.js";
 if (env.DEPLOYMENT_MODE === "plumbox") {
   // SHARED_API — SBT (Self-Booking Tool) routes (will be exposed via tenant API in Phase 4)
   app.use("/api/sbt/flights", sbtFlightsRouter);
+  app.use("/api", bontonFlightsRouter);
   app.use("/api/sbt/hotels", sbtHotelsRouter);
   app.use("/api/sbt/requests", sbtRequestsRouter);
   app.use("/api/sbt/wallet", sbtWalletRouter);

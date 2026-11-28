@@ -33,6 +33,14 @@ IsPriceChangeAccepted: false (correct default)
 3. Attendance CSV lopDays bug (attendance.ts line 775)
 4. Bundleojoy onboarding setup
 
+### Unified Flight Integration
+- `POST /api/sbt/flights/unified/search`, `/next`, `/quote`, `/ssr`, `/book` are the provider-neutral flight flow.
+- The backend uses a provider adapter registry for TBO and Bonton; provider selection is resolved from the owned search/quote session.
+- TBO operations dispatch to GDS Book, GDS Ticket, or LCC Ticket-LCC based on stored selected-flight context.
+- Bonton operations dispatch to `/flightapi/book`, `/flightapi/ssr-seat`, and `/flightapi/ssr-meal-baggage`.
+- Wallet balance for both suppliers is fetched before unified ranking; the supplier with the larger balance is prioritized.
+- UI result cards remain provider-neutral; supplier/provider names are not booking decision inputs.
+
 ### Git State
 - origin: GitLab (gitlab.com/plumtrips/plumtrips-hrms)
 - github: GitHub (github.com/helloviza/backend-hrms) — subtree of apps/backend

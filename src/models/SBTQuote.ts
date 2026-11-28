@@ -13,6 +13,7 @@ import { Schema, model, type Document } from "mongoose";
 export interface ISBTQuote extends Document {
   quoteId: string;
   product: "FLIGHT" | "HOTEL";
+  provider?: "TBO" | "BONTON" | string;
   serverDisplayFare: number; // margined, customer-facing total
   serverNetFare: number; // raw TBO cost, pre-margin
   sourceRef: string; // hotel: BookingCode | flight: `${TraceId}:${ResultIndex}`
@@ -61,6 +62,7 @@ export interface ISBTQuote extends Document {
 const SBTQuoteSchema = new Schema<ISBTQuote>({
   quoteId: { type: String, required: true, unique: true, index: true },
   product: { type: String, enum: ["FLIGHT", "HOTEL"], required: true },
+  provider: { type: String, trim: true, uppercase: true, default: undefined },
   serverDisplayFare: { type: Number, required: true },
   serverNetFare: { type: Number, required: true },
   sourceRef: { type: String, required: true },

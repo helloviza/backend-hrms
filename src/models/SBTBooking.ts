@@ -8,7 +8,9 @@ export interface ISBTBooking extends Document {
   workspaceId: Schema.Types.ObjectId;
   customerId?: string; // legacy
   traceId?: string;
+  provider?: "TBO" | "BONTON" | string;
   pnr: string;
+  bookingCode?: string;
   bookingId: string;
   ticketId: string;
   ticketIds?: number[];
@@ -135,7 +137,9 @@ const SBTBookingSchema = new Schema(
     workspaceId: { type: Schema.Types.ObjectId, ref: "CustomerWorkspace", required: true, index: true },
     customerId: { type: String, trim: true, index: true }, // legacy
     traceId: { type: String, default: "", index: true },
+    provider: { type: String, trim: true, uppercase: true, default: "TBO" },
     pnr: { type: String, default: "" },
+    bookingCode: { type: String, default: "" },
     bookingId: { type: String, default: "" },
     ticketId: { type: String, default: "" },
     ticketIds: { type: [Number], default: [] },

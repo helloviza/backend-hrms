@@ -26,7 +26,9 @@ export function toCustomerSafeFlight(doc: any) {
   const { userId, _user } = reduceUser(doc);
   return {
     _id: doc._id,
+    provider: doc.provider || "TBO",
     bookingId: doc.bookingId,
+    bookingCode: doc.bookingCode,
     pnr: doc.pnr,
     returnPnr: doc.returnPnr,
     ticketId: doc.ticketId,

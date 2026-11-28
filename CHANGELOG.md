@@ -1,5 +1,14 @@
 # Backend Changelog
 
+## [2026-11-23]
+
+### Unified flight provider flow
+- Added provider-neutral search, next-page, fare quote, SSR, and booking routes under `/api/sbt/flights/unified/*`.
+- Added the TBO/Bonton provider adapter registry in `src/services/unifiedFlightProviders.ts`.
+- Unified search now ranks TBO and Bonton results and includes both wallet balances in ranking metadata.
+- Unified quote/SSR/book operations resolve the supplier from the server-owned search session.
+- TBO routes dispatch GDS/LCC/Ticket operations; Bonton routes dispatch native Book/seat/meal-baggage calls.
+
 ## [2026-04-01/02]
 
 ### Session — Security Audit + MT Migration + TBO Investigation

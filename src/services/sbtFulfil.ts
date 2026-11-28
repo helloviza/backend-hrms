@@ -28,6 +28,7 @@ import { releasePNR } from "./tbo.flight.service.js";
 import {
   callerScope,
   isRefusal,
+  loadScopedQuote,
   priceFlight,
   priceHotelQuote,
   priceHeldHotel,
@@ -40,6 +41,8 @@ import { createRazorpayOrder, razorpayConfigured, razorpayKeyId } from "./sbtRaz
 import { requestBookingRefusal, markRequestBooked } from "./sbtRequestBooking.js";
 import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
+import UnifiedFlightSearchSession from "../models/UnifiedFlightSearchSession.js";
+import { getUnifiedFlightProviderAdapter } from "./unifiedFlightProviders.js";
 
 type AnyObj = Record<string, any>;
 type Handler = (req: any, res: any) => unknown;
@@ -393,6 +396,120 @@ export async function fulfilCheckout(
     }
 
     /* ── flights ── */
+    if (f.kind === "FLIGHT_UNIFIED") {
+      const request = f.request as AnyObj;
+      const providerContext = request.providerContext as AnyObj | undefined;
+      if (providerContext?.provider !== "BONTON") {
+        await refundAll(row, "SUPPLIER_FAILED", "Unified flight provider is unsupported for checkout", opsCtx);
+        return checkoutView(row._id);
+      }
+
+      let supplierResult: AnyObj;
+      try {
+        supplierResult = await getUnifiedFlightProviderAdapter(providerContext.provider).book({
+          providerContext,
+          body: request,
+        });
+      } catch (err: any) {
+        const reason = String(err?.message || err || "Bonton booking outcome is unknown").slice(0, 300);
+        await SBTPayment.updateOne({ _id: row._id }, {
+          $set: { status: "NEEDS_OPS", failureCode: "SUPPLIER_UNCERTAIN", failureReason: reason },
+        });
+        await alertOps(row, "Bonton booking outcome unknown after payment", [
+          `Check Bonton booking details before refunding. ${reason}`,
+          ...opsCtx,
+          `Bonton detail id: ${request.dId || ""}`,
+        ]);
+        return checkoutView(row._id);
+      }
+
+      if (!supplierResult.ok) {
+        await refundAll(
+          row,
+          "SUPPLIER_FAILED",
+          supplierResult.message || "Bonton could not confirm the booking",
+          opsCtx,
+        );
+        return checkoutView(row._id);
+      }
+
+      const raw = supplierResult.data?.data ?? supplierResult.data ?? {};
+      const bookingCode = firstId(
+        raw?.code,
+        raw?.bookingCode,
+        raw?.BookingCode,
+        raw?.bookingId,
+        raw?.BookingId,
+        raw?.pnr,
+        raw?.PNR,
+      );
+      if (!bookingCode) {
+        const reason = "Bonton reported success without a booking reference";
+        await SBTPayment.updateOne({ _id: row._id }, {
+          $set: { status: "NEEDS_OPS", failureCode: "SUPPLIER_UNCERTAIN", failureReason: reason },
+        });
+        await alertOps(row, "Bonton booking needs reconciliation", [
+          `${reason}. Do not refund until the supplier booking is checked.`,
+          ...opsCtx,
+        ]);
+        return checkoutView(row._id);
+      }
+
+      const pnr = firstId(raw?.pnr, raw?.PNR);
+      const bookingId = firstId(raw?.bookingId, raw?.BookingId, bookingCode);
+      const detailId = String(request.dId || request.quoteContext?.detailId || "");
+      const traceId = String(providerContext.context?.sId || "");
+      const save = await invokeHandler("flightSave", await fakeRequest(row, {
+        ...(f.save || {}),
+        provider: "BONTON",
+        bookingCode,
+        pnr,
+        bookingId,
+        ticketId: String(raw?.ticketId || raw?.TicketId || ""),
+        ticketingStatus: "TICKETED",
+        traceId,
+        resultIndex: detailId,
+        raw,
+      }, { sbtFulfil: { paymentRowId: String(row._id) } }));
+      const bookingDocId = String(save.body?.booking?._id || "");
+      if (save.status >= 400 || !bookingDocId) {
+        const reason = reasonOf(save.body, save.status);
+        await SBTPayment.updateOne({ _id: row._id }, {
+          $set: {
+            status: "NEEDS_OPS",
+            failureCode: "SAVE_FAILED",
+            failureReason: reason,
+            supplierBookingCode: bookingCode,
+          },
+        });
+        await alertOps(row, "Bonton booking succeeded but could not be saved", [
+          `Bonton booking reference: ${bookingCode}. Do NOT refund.`,
+          `Save failed: ${reason}`,
+          ...opsCtx,
+        ]);
+        return checkoutView(row._id);
+      }
+
+      await SBTPayment.updateOne({ _id: row._id }, {
+        $set: {
+          status: "TICKETED",
+          completedAt: new Date(),
+          supplierBookingCode: bookingCode,
+          bookingDocIds: [bookingDocId],
+          result: {
+            provider: "BONTON",
+            pnr,
+            bookingId,
+            bookingCode,
+            ticketId: String(raw?.ticketId || raw?.TicketId || ""),
+            bookingDocId,
+          },
+        },
+      });
+      await markCheckoutRequestBooked("FLIGHT", [bookingDocId], row.workspaceId);
+      return checkoutView(row._id);
+    }
+
     const legs: Array<{ request: AnyObj; isLCC: boolean; save: AnyObj }> =
       f.kind === "FLIGHT_MULTI"
         ? (f.request.legs || []).map((l: AnyObj, i: number) => ({
@@ -515,7 +632,7 @@ export async function fulfilCheckout(
 
 /* ───────────────────────── checkout endpoints ───────────────────────── */
 
-const FULFIL_KINDS = ["FLIGHT_LCC", "FLIGHT_GDS", "FLIGHT_MULTI", "HOTEL_BOOK", "HOTEL_VOUCHER"];
+const FULFIL_KINDS = ["FLIGHT_LCC", "FLIGHT_GDS", "FLIGHT_MULTI", "FLIGHT_UNIFIED", "HOTEL_BOOK", "HOTEL_VOUCHER"];
 
 /** The ResultIndexes a flight checkout will ticket. */
 function ticketedResultIndexes(kind: string, request: AnyObj): string[] {
@@ -564,6 +681,42 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       let row: AnyObj;
 
       if (product === "FLIGHT") {
+        if (kind === "FLIGHT_UNIFIED") {
+          const unifiedRef = request.unified as AnyObj | undefined;
+          const searchId = String(unifiedRef?.searchId || "");
+          const resultId = String(unifiedRef?.resultId || "");
+          const quoteId = String(unifiedRef?.quoteId || "");
+          if (!searchId || !resultId || !quoteId || b.quoteIds?.length !== 1 || b.quoteIds[0] !== quoteId) {
+            return res.status(400).json({ error: "A single confirmed unified flight quote is required", code: "UNIFIED_QUOTE_REQUIRED" });
+          }
+          const session: any = await UnifiedFlightSearchSession.findOne({
+            searchId,
+            userId: scope.userId,
+            workspaceId: scope.workspaceId,
+            expiresAt: { $gt: new Date() },
+          }).lean();
+          const providerContext = (session?.providerContexts || []).find((entry: AnyObj) => entry.resultId === resultId);
+          const quoteEntry = (session?.quoteContexts || []).find(
+            (entry: AnyObj) => entry.quoteId === quoteId && entry.resultId === resultId,
+          );
+          const quote = await loadScopedQuote(scope, quoteId, "FLIGHT");
+          const detailId = String(quoteEntry?.context?.detailId || "");
+          if (
+            !providerContext
+            || providerContext.provider !== "BONTON"
+            || quoteEntry?.provider !== "BONTON"
+            || quote?.provider !== "BONTON"
+            || !detailId
+            || !((quote.resultIndexes || []) as string[]).includes(detailId)
+          ) {
+            return res.status(410).json({ error: "The Bonton fare has expired. Please search again.", code: "FARE_EXPIRED" });
+          }
+          request.ResultIndex = detailId;
+          request.dId = detailId;
+          request.providerContext = providerContext;
+          request.quoteContext = quoteEntry.context || {};
+          row = { product, ...scope, provider: "BONTON" };
+        }
         const lists = kind === "FLIGHT_MULTI"
           ? (request.legs || []).map((l: AnyObj) => l?.request?.Passengers)
           : [request.Passengers, request.returnPassengers];
@@ -577,6 +730,7 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
           return res.status(400).json({ error: "Every leg needs its own fare quote", code: "LEG_NOT_QUOTED" });
         }
         row = {
+          ...row,
           product, ...scope, quoteIds: p.quoteIds, resultIndexes: p.resultIndexes,
           amount: p.amount, baseAmount: p.base, addOnAmount: p.addOn, addOnBreakdown: p.addOnBreakdown,
           legAmounts: legShares(p.legs, p.base), margin: p.margin,
