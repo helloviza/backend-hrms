@@ -24,7 +24,7 @@ export type StepType =
   | "COST_APPROVAL";
 export type StepRole = "APPROVER" | "WATCHER";
 export type StepFallback = "SKIP" | "DEFAULT_APPROVER" | "REFUSE_SUBMIT";
-export type WatcherEvent = "submitted" | "approved" | "declined" | "booking_done";
+export type WatcherEvent = "submitted" | "approved" | "declined" | "booking_done" | "withdrawn" | "cancelled";
 export type LeadersMayDecide = "ALLOW" | "DENY" | "OVERRIDE_WITH_REASON";
 
 export interface WorkflowStep {
@@ -76,7 +76,7 @@ export const ALL_STEP_TYPES: StepType[] = [
   "FIXED_GROUP",
   "COST_APPROVAL",
 ];
-export const WATCHER_EVENTS: WatcherEvent[] = ["submitted", "approved", "declined", "booking_done"];
+export const WATCHER_EVENTS: WatcherEvent[] = ["submitted", "approved", "declined", "booking_done", "withdrawn", "cancelled"];
 export const OTHER_PURPOSE = "Other";
 
 export class WorkflowConfigError extends Error {

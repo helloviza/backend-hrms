@@ -35,7 +35,19 @@ const norm = (v: any) => str(v).toLowerCase();
 const oid = (v: any) => (mongoose.Types.ObjectId.isValid(str(v)) ? new mongoose.Types.ObjectId(str(v)) : null);
 
 export type Assignee = { userId: string; email: string; name: string };
-export type StepStatus = "WAITING" | "PENDING" | "APPROVED" | "DECLINED" | "SKIPPED" | "AUTO_PASSED" | "WATCHING" | "OVERRIDDEN";
+export type StepStatus =
+  | "WAITING"
+  | "PENDING"
+  | "APPROVED"
+  | "DECLINED"
+  | "SKIPPED"
+  | "AUTO_PASSED"
+  | "WATCHING"
+  | "OVERRIDDEN"
+  /** The requester withdrew the request while this step was waiting for a decision. */
+  | "WITHDRAWN"
+  /** Staff cancelled the request while this step was waiting for a decision. */
+  | "CANCELLED";
 
 /** Why a step went to someone other than its own type's person (D2 — shown on the request). */
 export type FallbackReason =
@@ -429,7 +441,7 @@ export function resubmitReset(ar: AnyObj, now = new Date()): WorkflowSnapshot {
   let first = -1;
   wf.steps.forEach((s, i) => {
     if (s.role !== "APPROVER") return;
-    if (["PENDING", "APPROVED", "DECLINED", "OVERRIDDEN", "WAITING"].includes(s.status)) {
+    if (["PENDING", "APPROVED", "DECLINED", "OVERRIDDEN", "WAITING", "WITHDRAWN", "CANCELLED"].includes(s.status)) {
       s.status = "WAITING";
       s.decidedAt = null;
       s.decidedBy = null;
@@ -446,6 +458,30 @@ export function resubmitReset(ar: AnyObj, now = new Date()): WorkflowSnapshot {
   wf.currentStep = first;
   wf.pendingEmails = first >= 0 ? assigneeEmails(wf.steps[first]) : [];
   return wf;
+}
+
+/**
+ * The chain stops without a decision: the requester withdrew the request, or
+ * staff cancelled it while a step was still waiting (D13, F4). The waiting
+ * step is marked, nobody is "pending" any more (the inbox, reminders and Resend
+ * read pendingEmails), and a resubmit after a withdrawal restarts the same
+ * chain (resubmitReset). Returns the $set fields; {} when nothing was waiting.
+ */
+export function stopWorkflowSet(ar: AnyObj, status: "WITHDRAWN" | "CANCELLED", now = new Date()): AnyObj {
+  if (!hasWorkflow(ar)) return {};
+  const { index, step } = currentStepOf(ar);
+  if (!step) return {};
+  return {
+    [`workflow.steps.${index}.status`]: status,
+    [`workflow.steps.${index}.decidedAt`]: now,
+    "workflow.currentStep": -1,
+    "workflow.pendingEmails": [],
+  };
+}
+
+/** F5: a question to the requester is open — the request is waiting on their answer, not decided. */
+export function awaitingReply(ar: AnyObj): boolean {
+  return str(ar?.status).toLowerCase() === "pending" && str(ar?.stage).toUpperCase() === "REQUEST_NEEDS_CLARIFICATION";
 }
 
 const OPEN_STAGES = new Set(["", "REQUEST_RAISED", "REQUEST_ON_HOLD"]);

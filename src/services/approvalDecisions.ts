@@ -35,6 +35,7 @@ import { notifySafely } from "./approvalEmails/dispatch.js";
 import type { EmailCtx } from "./approvalEmails/templates.js";
 import {
   hasWorkflow,
+  awaitingReply,
   currentStepOf,
   assigneeEmails,
   isWatcher,
@@ -144,6 +145,14 @@ export async function applyRequestDecision(opts: {
     str(ar.status).toLowerCase() === "pending" &&
     (REQUEST_ACTIONABLE_STAGES as any[]).includes(ar.stage ? str(ar.stage).toUpperCase() : null);
   if (!actionable) {
+    // Approval workflow (F5): a question is open — nothing has been decided yet.
+    if (hasWorkflow(ar) && awaitingReply(ar)) {
+      throw new DecisionError(
+        409,
+        "AWAITING_REPLY",
+        `A question is open on this request. You can decide once ${str(ar.frontlinerName) || "the requester"} answers; you will get an email with fresh links.`,
+      );
+    }
     throw new DecisionError(409, "ALREADY_DECIDED", "This request has already been decided.", { decided: decidedBy(ar) });
   }
 

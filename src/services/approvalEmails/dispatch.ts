@@ -94,6 +94,9 @@ async function resolveRole(role: EmailRole, spec: EmailEventSpec, ctx: EmailCtx,
     case "travelAdmins":
       out = hasWorkflow(ar) ? (ar.workflow.travelAdminEmails || []).map(norm) : [];
       break;
+    case "pendingApprover":
+      out = hasWorkflow(ar) && ctx.wasPending ? [norm(ar.managerEmail)] : [];
+      break;
   }
   out = out.map(norm).filter(Boolean);
   cache.set(key, out);

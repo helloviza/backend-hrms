@@ -368,3 +368,63 @@ export async function syncRequestFromManualBooking(
     return "none";
   }
 }
+
+export class FinishError extends Error {
+  constructor(public status: number, public code: string, message: string) {
+    super(message);
+  }
+}
+
+/**
+ * "Mark done (rest not needed)" (D11, F1). A request under an approval
+ * workflow with completion ALL_SERVICES_BOOKED is "Partly booked" until every
+ * requested service has a confirmed booking. When the client no longer needs
+ * the rest (e.g. "no cab"), staff finish it here with a note: the request
+ * completes like a booked one (booking_done to the requester, copying the
+ * approver, Workspace Leaders and travel admins; the watcher FYI), and the
+ * services left unbooked are recorded on meta.partlyBooked.notNeeded and named
+ * in those emails. Never for a request without a workflow, and never when
+ * nothing is booked (that is a cancellation).
+ */
+export async function finishPartlyBooked(doc: any, actor: AnyObj, rawNote: any): Promise<{ doc: any; message: string; notNeeded: string[] }> {
+  const note = str(rawNote).slice(0, 1000);
+  if (note.length < 3) throw new FinishError(400, "NOTE_REQUIRED", "Say why the rest is not needed.");
+  if (!doc?.workflow || doc.workflow.completion !== "ALL_SERVICES_BOOKED") {
+    throw new FinishError(400, "NOT_PARTLY_BOOKED", "Only a partly booked request (approval workflow) can be marked done this way.");
+  }
+  const stage = str(doc.stage).toUpperCase();
+  if (stage === "COMPLETED" || str(doc.adminState) === "done") throw new FinishError(409, "ALREADY_BOOKED", "This request is already booked.");
+  if (str(doc.adminState) === "cancelled" || stage === "BOOKING_CANCELLED" || doc.meta?.revoked) {
+    throw new FinishError(409, "ALREADY_CANCELLED", "This request is cancelled.");
+  }
+  if (stage !== "BOOKING_IN_PROGRESS") throw new FinishError(400, "NOT_IN_PROGRESS", "Only a request that is being booked can be marked done.");
+
+  const cover = await serviceCoverage(doc, {});
+  if (!cover.booked.length) {
+    throw new FinishError(409, "NOTHING_BOOKED", "Nothing is booked on this request yet. Use Cancel request instead.");
+  }
+
+  const a = actorOf(actor);
+  doc.meta = doc.meta || {};
+  const merged: AnyObj[] = Array.isArray(doc.meta.bookingDocuments) ? doc.meta.bookingDocuments : [];
+  doc.meta.partlyBooked = {
+    ...(doc.meta.partlyBooked || {}),
+    booked: cover.booked,
+    missing: [],
+    notNeeded: cover.missing,
+    notNeededNote: note,
+    completedAt: new Date(),
+    completedBy: { email: a.email, name: a.name },
+  };
+  doc.markModified("meta");
+  const notNeededText = cover.missing.length ? `Not needed: ${cover.missing.map(serviceName).join(", ")}. ` : "";
+  const sendNow = emailable(merged);
+  const out = await markRequestDone({
+    doc,
+    admin: a,
+    comment: `Marked done by the Travel Desk. ${notNeededText}${note}`,
+    extraAttachments: emailAttachmentsOf(sendNow),
+  });
+  await ApprovalRequest.updateOne({ _id: doc._id }, { $set: { "meta.documentsEmailed": sendNow.map((d) => str(d.attachmentId)) } }).exec();
+  return { doc: out.doc, message: out.message, notNeeded: cover.missing };
+}

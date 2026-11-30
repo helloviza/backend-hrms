@@ -89,8 +89,10 @@ export type EmailCtx = {
   override?: { reason: string; stepLabel: string };
   /** request_step_pending: the step that was just approved. */
   stepLabel?: string;
-  /** request_watcher_fyi: which moment this is (D9). */
-  watcherEvent?: "submitted" | "approved" | "declined" | "booking_done";
+  /** request_watcher_fyi: which moment this is (D9, D13). */
+  watcherEvent?: "submitted" | "approved" | "declined" | "booking_done" | "withdrawn" | "cancelled";
+  /** request_withdrawn / request_cancelled_fyi: the request was still waiting for a decision (D13). */
+  wasPending?: boolean;
 };
 
 export type Rendered = { subject: string; html: string; kind: MailKind };
@@ -180,7 +182,7 @@ function approverRequestHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient
   const notes =
     event === "clarification_answered"
       ? [noteBox("Your question", safe(ctx.question)), noteBox(`${requesterName(ar)}'s reply${ctx.edited ? " (request edited)" : ""}`, safe(ctx.reply)), ...purposeNotes(ar)]
-      : [requestNote(ar), ...purposeNotes(ar), ...(event === "request_step_pending" ? overrideNotes(ctx) : [])];
+      : [requestNote(ar), ...routingNotes(ar), ...purposeNotes(ar), ...(event === "request_step_pending" ? overrideNotes(ctx) : [])];
 
   const buttons = approveUrl
     ? buttonGroup({ label: "Approve request", href: approveUrl, glyph: "&#10003;" }, [
@@ -324,11 +326,14 @@ function decisionFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx) {
  * client's travel admins (D1). Never a decision link: a watcher can view the
  * request but cannot approve or decline it.
  */
-function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx) {
+function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "") {
   const ar = ctx.ar;
   const t = tripModel(ar);
   const forAdmins = event === "request_travel_admin_fyi";
-  const moment = forAdmins ? "approved" : ctx.watcherEvent || "submitted";
+  // D13: the approver who no longer needs to decide, and the travel admins of a cancelled case.
+  const forApprover = event === "request_withdrawn";
+  const forCancel = event === "request_cancelled_fyi";
+  const moment = forAdmins ? "approved" : forApprover ? "withdrawn" : forCancel ? "cancelled" : ctx.watcherEvent || "submitted";
   const by = safe(ctx.actorName) || "the approver";
   const step = (ar?.workflow?.steps || []).find((s: AnyObj) => s?.role === "WATCHER" && s?.status === "WATCHING");
   const as = step
@@ -359,21 +364,70 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx) {
       headline: `${theirs(ar, t)} is booked`,
       instruction: `The ${TRAVEL_DESK_NAME} has finished booking it.`,
     },
+    withdrawn: {
+      badge: "Withdrawn",
+      tone: "red",
+      headline: `${theirs(ar, t)} was withdrawn`,
+      instruction: `${safe(requesterName(ar))} withdrew it before it was decided.`,
+    },
+    cancelled: {
+      badge: "Cancelled",
+      tone: "red",
+      headline: `${theirs(ar, t)} was cancelled`,
+      instruction: `The ${TRAVEL_DESK_NAME} cancelled it${ctx.wasPending ? " before it was decided" : ""}.`,
+    },
   };
   const l = lines[moment] || lines.submitted;
-  const note = forAdmins
+  // request_cancelled_fyi is one email per recipient: the approver it was
+  // waiting on reads the approver line, the travel admins the admin line.
+  const toPendingApprover = forCancel && !!ctx.wasPending && !!recipient && str(recipient).toLowerCase() === str(ar?.managerEmail).toLowerCase();
+  const note = forAdmins || (forCancel && !toPendingApprover)
     ? "You get this as a travel admin for your company. No action is needed."
+    : forApprover || toPendingApprover
+    ? "You no longer need to approve or decline it."
     : `You are copied as ${as}, for information only. You can view the request, but you cannot approve or decline it.`;
+  const reasonText = str(ctx.reason);
   const notes = [
-    ...(ctx.override ? overrideNotes(ctx) : moment === "declined" ? [noteBox("Reason", safe(ctx.reason))] : []),
+    ...(ctx.override
+      ? overrideNotes(ctx)
+      : moment === "declined" || ((moment === "withdrawn" || moment === "cancelled") && reasonText)
+      ? [noteBox("Reason", safe(reasonText))]
+      : []),
+    ...notNeededNotes(ar, moment),
     ...purposeNotes(ar),
   ];
   return doc({
-    title: forAdmins ? "Request approved" : "For your information",
+    title: forAdmins ? "Request approved" : forApprover ? "Request withdrawn" : forCancel ? "Request cancelled" : "For your information",
     preheader: `${caseCode(ar)}: ${l.headline.replace(/<[^>]+>/g, "")}. No action is needed from you.`,
     hero: { badge: l.badge, tone: l.tone, headline: l.headline, instruction: `${l.instruction} ${note}` },
     blocks: body(ar, t, deciderInboxUrl(), { notes, after: [viewButton(deciderInboxUrl())] }),
   });
+}
+
+/**
+ * "Mark done (rest not needed)" (D11): the requested services the Travel Desk
+ * did not book because they were no longer needed, with its note. Booked FYIs only.
+ */
+function notNeededNotes(ar: AnyObj, moment: string): string[] {
+  const pb = ar?.meta?.partlyBooked;
+  const list: string[] = Array.isArray(pb?.notNeeded) ? pb.notNeeded.map(str).filter(Boolean) : [];
+  if (moment !== "booking_done" || !list.length) return [];
+  const names = list.map((s) => s.charAt(0) + s.slice(1).toLowerCase()).join(", ");
+  return [noteBox("Not booked (not needed)", safe(str(pb?.notNeededNote) ? `${names} — ${pb.notNeededNote}` : names))];
+}
+
+/**
+ * D15 / F6: why the request reached this approver when it is not the step's
+ * own person (e.g. "Routed to fallback: no department head set"). Approval
+ * workflow only; nothing when the step resolved normally.
+ */
+function routingNotes(ar: AnyObj): string[] {
+  if (!ar?.workflow || !Array.isArray(ar.workflow.steps)) return [];
+  const i = Number(ar.workflow.currentStep);
+  const step = Number.isInteger(i) && i >= 0 ? ar.workflow.steps[i] : null;
+  const note = str(step?.routingNote);
+  if (!step || step.role !== "APPROVER" || !note) return [];
+  return [noteBox("Why this came to you", safe(note))];
 }
 
 /** The trip's purpose (approval workflow, D8) — no block at all when there is none. */
@@ -755,11 +809,22 @@ function subjectFor(event: ApprovalEmailEvent, ctx: EmailCtx): string {
     case "booking_cancelled":
       return `Booking Update — Request Cancelled — ${code}`;
     case "request_watcher_fyi": {
-      const state = { submitted: "was submitted", approved: "was approved", declined: "was declined", booking_done: "is booked" }[ctx.watcherEvent || "submitted"];
+      const state = {
+        submitted: "was submitted",
+        approved: "was approved",
+        declined: "was declined",
+        booking_done: "is booked",
+        withdrawn: "was withdrawn",
+        cancelled: "was cancelled",
+      }[ctx.watcherEvent || "submitted"];
       return `FYI: ${requesterName(ar)}'s travel request ${state} — ${code}`;
     }
     case "request_travel_admin_fyi":
       return `Approved — ${requesterName(ar)}'s travel request — ${code}`;
+    case "request_withdrawn":
+      return `Withdrawn — ${requesterName(ar)}'s travel request — ${code}`;
+    case "request_cancelled_fyi":
+      return `Cancelled — ${requesterName(ar)}'s travel request — ${code}`;
     case "booking_done":
       return `Your Booking has been Processed — ${cust} (${code})`;
     case "documents_ready":
@@ -773,6 +838,8 @@ const KIND: Partial<Record<ApprovalEmailEvent, MailKind>> = {
   request_step_pending: "REQUESTS",
   request_watcher_fyi: "APPROVALS",
   request_travel_admin_fyi: "APPROVALS",
+  request_withdrawn: "APPROVALS",
+  request_cancelled_fyi: "APPROVALS",
   request_submitted_approver: "REQUESTS",
   request_submitted_leaders: "REQUESTS",
   request_resent: "REQUESTS",
@@ -809,7 +876,9 @@ export function renderApprovalEmail(event: ApprovalEmailEvent, ctx: EmailCtx, re
       break;
     case "request_watcher_fyi":
     case "request_travel_admin_fyi":
-      html = workflowFyiHtml(event, ctx);
+    case "request_withdrawn":
+    case "request_cancelled_fyi":
+      html = workflowFyiHtml(event, ctx, recipient);
       break;
     case "request_submitted_confirmation":
       html = submitConfirmationHtml(ctx);

@@ -37,6 +37,9 @@
 //                  (D9); never a decision link
 //   travelAdmins   approval workflow only: the workspace's travel admins
 //                  (email.travelAdminEmails, D1)
+//   pendingApprover approval workflow only: the approver the request was
+//                  waiting on when it was withdrawn or cancelled before a
+//                  decision (managerEmail); nobody once it was decided
 
 export type EmailRole =
   | "requester"
@@ -48,7 +51,8 @@ export type EmailRole =
   | "proposalStaff"
   | "desk"
   | "watchers"
-  | "travelAdmins";
+  | "travelAdmins"
+  | "pendingApprover";
 
 export type LinkType = "decision-request" | "decision-proposal" | "login" | "staff-login" | "none";
 
@@ -221,7 +225,7 @@ export const APPROVAL_EMAIL_MAP = {
   request_watcher_fyi: {
     label: "For your information (watcher)",
     flows: BOTH,
-    trigger: "Approval workflow requests: submitted, approved, declined, booking done — each only if the watcher step lists it",
+    trigger: "Approval workflow requests: submitted, approved, declined, booking done, withdrawn, cancelled — each only if the watcher step lists it",
     to: ["watchers"], cc: [], exclude: ["requester"], excludeActor: true,
     replyTo: "desk", audience: "customer", perRecipient: false, link: "login",
     template: "workflowFyiHtml",
@@ -237,6 +241,26 @@ export const APPROVAL_EMAIL_MAP = {
     template: "workflowFyiHtml",
     subject: "Approved — {requester}'s travel request — {code}",
     notes: "D1: the workspace's email.travelAdminEmails. They are also copied on Booking processed and Documents ready.",
+  },
+  request_withdrawn: {
+    label: "Request withdrawn (approver)",
+    flows: BOTH,
+    trigger: "Approval workflow requests: the requester withdraws (revokes) a request that is still waiting for a decision",
+    to: ["pendingApprover"], cc: [], exclude: ["requester"], excludeActor: true,
+    replyTo: "desk", audience: "customer", perRecipient: false, link: "none",
+    template: "workflowFyiHtml",
+    subject: "Withdrawn — {requester}'s travel request — {code}",
+    notes: "D13. The approver no longer needs to decide; the watchers hear through \"For your information\" (withdrawn). Not sent for a request without a workflow.",
+  },
+  request_cancelled_fyi: {
+    label: "Request cancelled (travel admins, approver)",
+    flows: BOTH,
+    trigger: "Approval workflow requests: ops cancel or close the case",
+    to: ["travelAdmins", "pendingApprover"], cc: [], exclude: ["requester"], excludeActor: true,
+    replyTo: "desk", audience: "customer", perRecipient: true, link: "none",
+    template: "workflowFyiHtml",
+    subject: "Cancelled — {requester}'s travel request — {code}",
+    notes: "D13. The approver only when the request was still waiting for their decision. The requester hears through \"Request cancelled by ops\", the watchers through \"For your information\" (cancelled). Not sent for a request without a workflow.",
   },
   ops_new_case: {
     label: "New case in the ops queue",
@@ -432,12 +456,13 @@ export const ROLE_LABEL: Record<EmailRole, string> = {
   desk: "Ops desk (ops@plumtrips.com)",
   watchers: "Watchers (approval workflow, e.g. the reporting manager)",
   travelAdmins: "Client travel admins (approval workflow)",
+  pendingApprover: "The approver it was waiting on (approval workflow, withdrawn / cancelled before a decision)",
 };
 
 /** The five people/mailboxes the per-role tables are written for. */
 export const ROLE_VIEWS: Array<{ title: string; roles: EmailRole[] }> = [
   { title: "Requester", roles: ["requester"] },
-  { title: "Approver", roles: ["approver", "deciders", "asker"] },
+  { title: "Approver", roles: ["approver", "deciders", "asker", "pendingApprover"] },
   { title: "Workspace Leader", roles: ["leaders", "deciders", "asker"] },
   { title: "Assigned ops agent", roles: ["agent", "proposalStaff"] },
   { title: "Ops desk (ops@plumtrips.com)", roles: ["desk"] },

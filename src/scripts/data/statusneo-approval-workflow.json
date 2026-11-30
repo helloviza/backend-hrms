@@ -28,7 +28,7 @@
       "type": "REPORTING_MANAGER",
       "role": "WATCHER",
       "fallback": "SKIP",
-      "watcherEvents": ["submitted", "approved", "declined", "booking_done"]
+      "watcherEvents": ["submitted", "approved", "declined", "booking_done", "withdrawn", "cancelled"]
     }
   ],
   "groups": [],

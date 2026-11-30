@@ -287,6 +287,17 @@ const PROGRESS_EVENT = {
 
 export async function notifyRequesterProgress(ar: AnyObj, kind: ProgressKind, note?: string) {
   await notifySafely(PROGRESS_EVENT[kind], { ar, reason: str(note) });
+  // Approval workflow (D13): a cancelled or closed case is also told to the
+  // watchers whose step lists "cancelled", the client's travel admins, and the
+  // approver when it was still waiting for their decision. Requests without a
+  // workflow: the requester only, as before.
+  if (kind === "cancelled" && ar?.workflow) {
+    const wasPending = str(ar?.status).toLowerCase() === "pending";
+    // The same reason the requester reads ("Cancelled by the client — note"), minus internal [TAG] markers.
+    const reason = str(note).replace(/\[[^\]]{1,80}\]/g, " ").replace(/\s{2,}/g, " ").trim();
+    await notifySafely("request_cancelled_fyi", { ar, reason, wasPending });
+    await notifySafely("request_watcher_fyi", { ar, reason, wasPending, watcherEvent: "cancelled" });
+  }
 }
 
 /** The requester hears that a proposal is ready (read-only, price-free view). */

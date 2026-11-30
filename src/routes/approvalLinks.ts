@@ -30,7 +30,7 @@ import {
 } from "../services/approvalDecisions.js";
 import { stripPriceText, setNoStore } from "./approvals.security.js";
 import { pickTripSummary } from "./approvals.email.js";
-import { hasWorkflow, linkRecipients, stepClaim, currentStepOf } from "../services/approvalWorkflow/engine.js";
+import { awaitingReply, hasWorkflow, linkRecipients, stepClaim, currentStepOf } from "../services/approvalWorkflow/engine.js";
 
 /**
  * Approval workflow requests: a link decides ONE step (its claim,
@@ -92,6 +92,8 @@ async function requestView(ar: AnyObj, email: string, link: { step?: string } = 
   const deciders = hasWorkflow(ar) ? linkRecipients(ar) : await requestDeciders(ar);
   const allowed = actionable ? deciders.includes(email) : false;
   const wfStep = hasWorkflow(ar) ? currentStepOf(ar).step : null;
+  // F5: a workflow request with an open question is waiting on the requester, not decided.
+  const waiting = !stale && hasWorkflow(ar) && awaitingReply(ar);
   return {
     kind: "request",
     ticketId: str(ar.ticketId) || String(ar._id).slice(-6).toUpperCase(),
@@ -100,9 +102,9 @@ async function requestView(ar: AnyObj, email: string, link: { step?: string } = 
     tripSummary: stripPriceText(pickTripSummary(ar.cartItems || []).seg),
     travellers: travellerNames(ar.cartItems || []),
     comments: stripPriceText(str(ar.comments)) || undefined,
-    state: actionable ? (allowed ? "OPEN" : "NOT_ALLOWED") : "DECIDED",
+    state: actionable ? (allowed ? "OPEN" : "NOT_ALLOWED") : waiting ? "AWAITING_REPLY" : "DECIDED",
     ...(hasWorkflow(ar) ? { step: wfStep && !stale ? wfStep.label : undefined, ...(stale ? { stale: true } : {}) } : {}),
-    decided: actionable ? undefined : publicDecided(decidedBy(ar)),
+    decided: actionable || waiting ? undefined : publicDecided(decidedBy(ar)),
     actions: actionable && allowed ? ["approve", "decline", "clarify"] : [],
     clarifications: (Array.isArray(ar.clarifications) ? ar.clarifications : []).map((c: any) => ({
       kind: c.kind,

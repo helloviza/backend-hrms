@@ -65,7 +65,7 @@ import travelDeskRouter from "./approvals.travelDesk.js";
 import { assignCase, TravelDeskError, flagNeedsReassignment } from "../services/travelDesk.js";
 import ApprovalSelectionSnapshot from "../models/ApprovalSelectionSnapshot.js";
 import { markRequestDone, notifyRequesterProgress, latestProposalsFor, closedCaseRefusal } from "../services/approvalProgress.js";
-import { requestDocumentsVisibleTo, sendRequestDocument } from "../services/bookingDocuments.js";
+import { FinishError, finishPartlyBooked, requestDocumentsVisibleTo, sendRequestDocument } from "../services/bookingDocuments.js";
 import { actsAsWorkspaceLeader, getActiveMembership } from "../services/activeMembership.js";
 import { travelRequestInboxQuery, TRAVEL_INBOX_SORT, type TravelInboxScope } from "../services/approvalInbox.service.js";
 import {
@@ -92,6 +92,7 @@ import {
   hasWorkflow,
   isWorkflowParticipant,
   resubmitReset,
+  stopWorkflowSet,
   workflowViewFor,
 } from "../services/approvalWorkflow/engine.js";
 
@@ -1742,6 +1743,31 @@ router.put("/admin/:id/done", requireApprovalsAdminWrite, async (req: AnyObj, re
 });
 
 /**
+ * Mark done (rest not needed) — D11 / F1. A partly booked approval-workflow
+ * request (completion ALL_SERVICES_BOOKED) whose remaining services the client
+ * no longer needs: completes it with a required note. See
+ * services/bookingDocuments.ts finishPartlyBooked.
+ */
+router.put("/admin/:id/finish-partly-booked", requireApprovalsAdminWrite, async (req: AnyObj, res, next) => {
+  try {
+    setNoStore(res);
+    const id = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+    const doc: any = await ApprovalRequest.findOne(queueCaseFilter(req, id));
+    if (!doc) return res.status(404).json({ error: "Request not found" });
+    try {
+      const out = await finishPartlyBooked(doc, req.user || {}, req.body?.note);
+      return res.json({ ok: true, request: forViewer(out.doc, req), notNeeded: out.notNeeded, message: out.message });
+    } catch (e: any) {
+      if (e instanceof FinishError) return res.status(e.status).json({ error: e.message, code: e.code });
+      throw e;
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
  * Mark Processed — outcomes WITHOUT a booking (cancelled by the client, not
  * available, duplicate, handled elsewhere). Reason + note only: no prices, no
  * upload. The request closes as Cancelled with that reason, and the requester
@@ -1943,6 +1969,13 @@ router.put("/admin/:id/cancel", requireApprovalsAdminWrite, async (req: AnyObj, 
 
     doc.adminState = "cancelled";
     doc.stage = "BOOKING_CANCELLED";
+    // Approval workflow (D13): a request cancelled while a step was still
+    // waiting is no longer pending for anyone (inbox, reminders, Resend).
+    const stop = stopWorkflowSet(doc.toObject ? doc.toObject() : doc, "CANCELLED");
+    if (Object.keys(stop).length) {
+      for (const [path, value] of Object.entries(stop)) doc.set(path, value);
+      doc.markModified("workflow");
+    }
 
     doc.history = Array.isArray(doc.history) ? doc.history : [];
     doc.history.push({
@@ -1990,10 +2023,13 @@ router.put("/requests/:id/revoke", requireAuth, requireWorkspace, async (req: An
     const sub = String(req.user?.sub || req.user?._id || "");
     const comment = normStr(req.body?.comment || "");
 
+    // Approval workflow (F4): the waiting step is marked WITHDRAWN and nobody is
+    // pending any more. {} for a request without a workflow (unchanged).
+    const stop = stopWorkflowSet(doc.toObject ? doc.toObject() : doc, "WITHDRAWN");
     const updated = await ApprovalRequest.findOneAndUpdate(
       { _id: id, workspaceId: req.workspaceObjectId },
       {
-        $set: { status: "declined", stage: "REQUEST_DECLINED", adminState: "cancelled", "meta.revoked": true },
+        $set: { status: "declined", stage: "REQUEST_DECLINED", adminState: "cancelled", "meta.revoked": true, ...stop },
         $push: {
           history: {
             action: "revoked",
@@ -2007,6 +2043,17 @@ router.put("/requests/:id/revoke", requireAuth, requireWorkspace, async (req: An
       },
       { new: true }
     );
+
+    // Approval workflow (D13): the approver who was waiting to decide, and the
+    // watchers whose step lists "withdrawn". Requests without a workflow: no
+    // email, as before.
+    if (updated && hasWorkflow(updated)) {
+      const ar = updated.toObject ? updated.toObject() : updated;
+      const actorName = normStr(req.user?.name || req.user?.firstName || "") || normStr(ar.frontlinerName);
+      const ctx = { ar, actorEmail: normEmail(req.user?.email), actorName, reason: comment, wasPending: true };
+      await notifySafely("request_withdrawn", ctx);
+      await notifySafely("request_watcher_fyi", { ...ctx, watcherEvent: "withdrawn" });
+    }
 
     res.json({ ok: true, request: forViewer(updated, req), message: "Request revoked" });
   } catch (err) {
