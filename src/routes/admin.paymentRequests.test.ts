@@ -664,3 +664,45 @@ describe("refresh", () => {
     expect((await subjectStatuses()).booking).toBe("PENDING");
   });
 });
+
+/* ── POST /summary: the same read with the ids in the body (2026-11-30) ──
+ * A full page of 100 ids is ~2,500 bytes of query string, over the prod WAF's
+ * 2,048-byte limit (a bare 403 with no CORS headers). */
+describe("POST /summary (ids in the body)", () => {
+  const S = "/api/admin/payment-requests/summary";
+  const page = (n: number, keep: unknown[]) =>
+    [...keep.map(String), ...Array.from({ length: n - keep.length }, () => String(new mongoose.Types.ObjectId()))];
+
+  it("a full page of 100 booking ids: same answer as the GET, which would be over the WAF limit", async () => {
+    const r = (await create(bookingBody())).body.request;
+    const ids = page(100, [BOOKING, BOOKING_STUDENT]);
+    expect(`bookingIds=${ids.join(",")}`.length).toBeGreaterThan(2048);
+    const res = await request(app).post(S).set("x-test-user", staff()).send({ bookingIds: ids });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(Object.keys(res.body.summaries)).toEqual([String(BOOKING)]);
+    expect(res.body.summaries[String(BOOKING)]).toMatchObject({ requestId: r.id, status: "OPEN" });
+    const g = await request(app).get(`${S}?bookingIds=${ids.join(",")}`).set("x-test-user", staff());
+    expect(res.body).toEqual(g.body);
+  });
+
+  it("guards unchanged: staff-only, 100 cap, OWN scope leaves out what the caller can't reach", async () => {
+    await create(bookingBody());
+    expect((await request(app).post(S).set("x-test-user", tenantAdmin).send({ bookingIds: [String(BOOKING)] })).status).toBe(403);
+    expect((await request(app).post(S).set("x-test-user", staff()).send({ bookingIds: page(101, []) })).body.code).toBe("TOO_MANY");
+    const own = await request(app).post(S).set("x-test-user", staff(STAFF_OWN)).send({ bookingIds: [String(BOOKING)] });
+    expect(own.status).toBe(200);
+    expect(own.body.summaries).toEqual({});
+    expect((await request(app).post(S).set("x-test-user", staff()).send({})).body).toEqual({ summaries: {} });
+  });
+
+  it("invoiceIds in the body: same answer as the GET; staff-only; 100 cap", async () => {
+    const i = (await create({ subject: "INVOICE", subjectId: String(INVOICE), split: { mode: "EQUAL", parts: 1 }, recipient: { email: "ap@client.com" } })).body.request;
+    const ids = page(100, [INVOICE]);
+    const res = await request(app).post(S).set("x-test-user", staff()).send({ invoiceIds: ids });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.summaries[String(INVOICE)]).toMatchObject({ requestId: i.id });
+    expect(res.body).toEqual((await request(app).get(`${S}?invoiceIds=${ids.join(",")}`).set("x-test-user", staff())).body);
+    expect((await request(app).post(S).set("x-test-user", tenantAdmin).send({ invoiceIds: [String(INVOICE)] })).status).toBe(403);
+    expect((await request(app).post(S).set("x-test-user", staff()).send({ invoiceIds: page(101, []) })).body.code).toBe("TOO_MANY");
+  });
+});

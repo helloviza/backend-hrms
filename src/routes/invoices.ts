@@ -274,8 +274,17 @@ router.use(requireBillingStaff);
 // requireAdmin) is READ-ONLY here, on its own workspace's invoices: every
 // write — generate / bulk-generate (the Plumtrips invoice series), edit,
 // status, cancel, reverts, bulk marks, PDF — is Plumtrips staff only.
+//
+// READ_ONLY_POSTS are reads, not writes: the POST twins of GET /reservations
+// and GET /reservations/check. They take the booking id list in the body
+// because the prod WAF (AWSManagedRulesCommonRuleSet → SizeRestrictions_
+// QUERYSTRING) refuses a query string over 2,048 bytes — about 74 booking ids
+// — with a bare 403 that has no CORS headers ("Failed to fetch", 2026-11-30).
+// They keep the GETs' gate exactly, so they skip this write gate like a GET.
+const READ_ONLY_POSTS = new Set(["/reservations/list", "/reservations/check"]);
 router.use((req, res, next) => {
   if (req.method === "GET" || req.method === "HEAD") return next();
+  if (req.method === "POST" && READ_ONLY_POSTS.has(req.path)) return next();
   return requirePlatformStaff(req, res, next);
 });
 
@@ -1718,17 +1727,30 @@ async function renderReissuedPdf(inv: any): Promise<{ invoiceNo: string; pdfUrl?
 
 const actorOf = (req: any) => ({ id: String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? ""), email: req.user?.email });
 
+/** Booking ids from a query string ("a,b") or a JSON body (["a","b"] or "a,b"). */
 const idList = (raw: unknown) =>
-  String(raw ?? "").split(",").map((s) => s.trim()).filter((s) => mongoose.Types.ObjectId.isValid(s));
+  (Array.isArray(raw) ? raw.map((s) => String(s ?? "")) : String(raw ?? "").split(","))
+    .map((s) => s.trim())
+    .filter((s) => mongoose.Types.ObjectId.isValid(s));
 
-// GET /api/admin/invoices/reservations?bookingIds=a,b
+/** The reservation reads' inputs: the GET's query string or the POST's body. */
+type ReservationQuery = { bookingIds?: unknown; sellerGstin?: unknown; invoiceDate?: unknown };
+
+// GET  /api/admin/invoices/reservations?bookingIds=a,b
+// POST /api/admin/invoices/reservations/list  { bookingIds: [...] }
 // RESERVED numbers only — the booking-list badges and the /admin/invoices
-// count chip.
-router.get("/reservations", requirePermission("invoices", "READ"), async (req: any, res: any) => {
+// count chip. The POST is the same read with the ids in the body (see
+// READ_ONLY_POSTS: the WAF refuses long query strings).
+router.get("/reservations", requirePermission("invoices", "READ"), (req: any, res: any) =>
+  listReservationsRoute(req, res, req.query));
+router.post("/reservations/list", requirePermission("invoices", "READ"), (req: any, res: any) =>
+  listReservationsRoute(req, res, req.body ?? {}));
+
+async function listReservationsRoute(req: any, res: any, q: ReservationQuery) {
   try {
     const gate = invoiceTenantClause(req);
     const filter: Record<string, any> = { status: "RESERVED" };
-    const ids = idList(req.query.bookingIds);
+    const ids = idList(q.bookingIds);
     if (ids.length) filter.bookingIds = { $in: ids.map((id) => new mongoose.Types.ObjectId(id)) };
     if (gate) filter.$and = [gate];
     const rows = await InvoiceNumberReservation.find(filter).sort({ createdAt: -1 }).limit(500).lean();
@@ -1736,15 +1758,23 @@ router.get("/reservations", requirePermission("invoices", "READ"), async (req: a
   } catch (err: any) {
     sendReissueError(res, err, "reservations");
   }
-});
+}
 
-// GET /api/admin/invoices/reservations/check?bookingIds=a,b&sellerGstin=&invoiceDate=YYYY-MM-DD
+// GET  /api/admin/invoices/reservations/check?bookingIds=a,b&sellerGstin=&invoiceDate=YYYY-MM-DD
+// POST /api/admin/invoices/reservations/check  { bookingIds: [...], sellerGstin?, invoiceDate? }
 // The generate popup: which reserved number these bookings hold, and whether
 // it may be reused under the seller GSTIN + invoice date chosen (decision D1).
-// The generate call re-checks all of it server-side.
-router.get("/reservations/check", requirePermission("invoices", "READ"), async (req: any, res: any) => {
+// The generate call re-checks all of it server-side. The POST is the same read
+// with the ids in the body (see READ_ONLY_POSTS); the GET stays for clients
+// already loaded.
+router.get("/reservations/check", requirePermission("invoices", "READ"), (req: any, res: any) =>
+  checkReservationsRoute(req, res, req.query));
+router.post("/reservations/check", requirePermission("invoices", "READ"), (req: any, res: any) =>
+  checkReservationsRoute(req, res, req.body ?? {}));
+
+async function checkReservationsRoute(req: any, res: any, q: ReservationQuery) {
   try {
-    const ids = idList(req.query.bookingIds);
+    const ids = idList(q.bookingIds);
     if (!ids.length) return res.json({ ok: true, reservations: [] });
     if (await bookingsOutsideTenantScope(req, ids)) return res.status(404).json({ error: "One or more booking IDs not found" });
 
@@ -1758,14 +1788,14 @@ router.get("/reservations/check", requirePermission("invoices", "READ"), async (
     let issuerError: string | null = null;
     try {
       issuerGstin = resolveSellerGstProfile({
-        overrideGstin: String(req.query.sellerGstin || "") || undefined,
+        overrideGstin: String(q.sellerGstin || "") || undefined,
         customerDefaultGstin: customer?.defaultSellerGstin,
         companySettings,
       }).gstin;
     } catch (err: any) {
       issuerError = err?.message || "Seller GSTIN could not be resolved";
     }
-    const dateStr = String(req.query.invoiceDate || "");
+    const dateStr = String(q.invoiceDate || "");
     const invoiceDate = /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? new Date(`${dateStr}T00:00:00Z`) : null;
     const indexAvailable = await reservedIndexAvailable();
 
@@ -1790,7 +1820,7 @@ router.get("/reservations/check", requirePermission("invoices", "READ"), async (
   } catch (err: any) {
     sendReissueError(res, err, "reservations/check");
   }
-});
+}
 
 // POST /api/admin/invoices/reservations/:id/release  { reason }
 router.post("/reservations/:id/release", requireGrant("invoiceReissue"), requirePermission("invoices", "WRITE"), async (req: any, res: any) => {

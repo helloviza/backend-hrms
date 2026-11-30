@@ -188,11 +188,28 @@ router.get("/preview", async (req: Request, res: Response) => {
  * One query for a whole page (≤ 100 ids). Bookings the caller can't reach are
  * left out of the answer, exactly as if they had no request. */
 const SUMMARY_MAX = 100;
-router.get("/summary", async (req: Request, res: Response) => {
+/** Ids from a query string ("a,b") or a JSON body (["a","b"] or "a,b"), de-duplicated. */
+const summaryIds = (raw: unknown) =>
+  [...new Set(
+    (Array.isArray(raw) ? raw.map((s) => String(s ?? "")) : String(raw ?? "").split(","))
+      .map((s) => s.trim())
+      .filter((s) => mongoose.Types.ObjectId.isValid(s)),
+  )];
+type SummaryQuery = { bookingIds?: unknown; invoiceIds?: unknown };
+
+/* POST /summary { bookingIds } | { invoiceIds } — the same read with the ids in
+ * the body. A full page of 100 ids is ~2,500 bytes of query string, over the
+ * prod WAF's 2,048-byte SizeRestrictions_QUERYSTRING block (a bare 403 with no
+ * CORS headers). No write limiter: it writes nothing. The GET stays for
+ * clients already loaded. */
+router.get("/summary", (req: Request, res: Response) => summaryRoute(req, res, req.query));
+router.post("/summary", (req: Request, res: Response) => summaryRoute(req, res, req.body ?? {}));
+
+async function summaryRoute(req: Request, res: Response, q: SummaryQuery) {
   try {
-    if (req.query.invoiceIds !== undefined) return invoiceSummary(req, res);
-    const raw = String(req.query.bookingIds || "");
-    const ids = [...new Set(raw.split(",").map((s) => s.trim()).filter((s) => mongoose.Types.ObjectId.isValid(s)))];
+    // awaited so an invoice-summary failure lands in this catch, not unhandled
+    if (q.invoiceIds !== undefined) return await invoiceSummary(req, res, q);
+    const ids = summaryIds(q.bookingIds);
     if (ids.length > SUMMARY_MAX) return res.status(400).json({ error: `At most ${SUMMARY_MAX} bookings at a time.`, code: "TOO_MANY" });
     if (!(await gate(req, res, "BOOKING", "READ"))) return;
     if (!ids.length) return res.json({ summaries: {} });
@@ -203,14 +220,14 @@ router.get("/summary", async (req: Request, res: Response) => {
   } catch (err) {
     sendError(res, err, "summary");
   }
-});
+}
 
-/* GET /summary?invoiceIds=a,b,c — the invoice list's Payment chips: each
- * invoice's own request, plus what its bookings already collected by booking
- * link (R6). Invoices outside the caller's scope are left out. */
-async function invoiceSummary(req: Request, res: Response) {
-  const raw = String(req.query.invoiceIds || "");
-  const ids = [...new Set(raw.split(",").map((s) => s.trim()).filter((s) => mongoose.Types.ObjectId.isValid(s)))];
+/* GET /summary?invoiceIds=a,b,c (or POST { invoiceIds }) — the invoice list's
+ * Payment chips: each invoice's own request, plus what its bookings already
+ * collected by booking link (R6). Invoices outside the caller's scope are left
+ * out. */
+async function invoiceSummary(req: Request, res: Response, q: SummaryQuery) {
+  const ids = summaryIds(q.invoiceIds);
   if (ids.length > SUMMARY_MAX) return res.status(400).json({ error: `At most ${SUMMARY_MAX} invoices at a time.`, code: "TOO_MANY" });
   if (!(await gate(req, res, "INVOICE", "READ"))) return;
   if (!ids.length) return res.json({ summaries: {} });

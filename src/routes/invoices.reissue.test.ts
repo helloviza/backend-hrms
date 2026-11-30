@@ -854,3 +854,123 @@ describe("reserved-number index missing", () => {
     expect(reused.body.invoice.invoiceNo).toBe(inv.invoiceNo);
   });
 });
+
+/* ── the id-list reads in a POST body (WAF query-string limit, 2026-11-30) ──
+ * The prod WAF refuses a query string over 2,048 bytes (~74 booking ids) with
+ * a bare 403. POST /reservations/check and POST /reservations/list are the
+ * same reads with the ids in the body: same answer, same gates. */
+describe("reservation reads by POST body", () => {
+  async function reservedFor(n: number) {
+    const ids: string[] = [];
+    for (let i = 0; i < n; i++) ids.push(await booking());
+    const inv = await generated(ids);
+    expect((await cancelForReissue(inv)).status).toBe(200);
+    const res: any = await col("invoice_number_reservations").findOne({ number: inv.invoiceNo });
+    return { ids, inv, res };
+  }
+  async function tenantAdmin() {
+    const cws: any = await col("customerworkspaces").findOne({ customerId: String(CUST) });
+    const ws = String(cws._id);
+    const id = oid();
+    const email = `${id}@tenant.test`;
+    await col("users").insertOne({ _id: id, email, name: "Tenant Admin", roles: ["ADMIN"], workspaceId: ws } as any);
+    await UserPermission.create({
+      userId: String(id), email, workspaceId: ws, universe: "STAFF", roleType: "SUPERADMIN",
+      level: { code: "L8", name: "Workspace Admin" }, modules: { invoices: { access: "FULL", scope: "ALL" } }, grantedBy: "test",
+    } as any);
+    return { user: { _id: String(id), id: String(id), sub: String(id), roles: ["ADMIN"], workspaceId: ws, email }, ws };
+  }
+  // As prod's requireWorkspace: the tenant's CustomerWorkspace id AND its
+  // customerId (bookings carry the Customer id), so the tenant gate is real.
+  const tenantApp = express();
+  tenantApp.use(express.json());
+  tenantApp.use("/api/admin/invoices", (req: any, _res: any, next: any) => {
+    req.workspaceId = String(req.headers["x-test-ws"]);
+    req.workspaceObjectId = oid(req.workspaceId);
+    req.workspace = { _id: req.workspaceObjectId, customerId: String(CUST) };
+    next();
+  }, invoicesRouter);
+  const tpost = (who: { user: any; ws: string }, path: string, body: any) =>
+    request(tenantApp).post(`/api/admin/invoices${path}`).set("x-test-user", JSON.stringify(who.user)).set("x-test-ws", who.ws).send(body);
+  const tget = (who: { user: any; ws: string }, path: string) =>
+    request(tenantApp).get(`/api/admin/invoices${path}`).set("x-test-user", JSON.stringify(who.user)).set("x-test-ws", who.ws);
+
+  it("200 booking ids: POST /reservations/check answers in full, the same as the GET", async () => {
+    const { ids, inv } = await reservedFor(200);
+    // The query string the browser would have sent: 27 bytes per id, over the WAF's 2,048.
+    expect(new URLSearchParams({ bookingIds: ids.join(","), invoiceDate: TODAY }).toString().length).toBeGreaterThan(2048);
+
+    const r = await post("/reservations/check", { bookingIds: ids, invoiceDate: TODAY });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.reservations).toHaveLength(1);
+    expect(r.body.reservations[0]).toMatchObject({ number: inv.invoiceNo, coversAll: true, reuseOffered: true, whyCode: null });
+    expect(r.body.reservations[0].bookingIds).toHaveLength(200);
+
+    const g = await get(`/reservations/check?bookingIds=${ids.join(",")}&invoiceDate=${TODAY}`);
+    expect(g.status).toBe(200);
+    expect(r.body).toEqual(g.body);
+  }, 120_000);
+
+  it("POST /reservations/check: sellerGstin and invoiceDate are read from the body", async () => {
+    const { ids } = await reservedFor(1);
+    const mh = await post("/reservations/check", { bookingIds: ids, sellerGstin: MH, invoiceDate: TODAY });
+    expect(mh.body.reservations[0]).toMatchObject({ reuseOffered: false, whyCode: "RESERVATION_SERIES_MISMATCH" });
+    // A comma string in the body works like the query string's.
+    const csv = await post("/reservations/check", { bookingIds: ids.join(","), invoiceDate: TODAY });
+    expect(csv.body.reservations[0]).toMatchObject({ reuseOffered: true });
+    expect((await post("/reservations/check", {})).body).toEqual({ ok: true, reservations: [] });
+  });
+
+  it("200 booking ids: POST /reservations/list returns the badge data, the same as the GET", async () => {
+    const { ids, inv } = await reservedFor(200);
+    const other = await reservedFor(1); // held by a booking NOT in the list
+    const r = await post("/reservations/list", { bookingIds: ids });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.count).toBe(1);
+    expect(r.body.reservations[0].number).toBe(inv.invoiceNo);
+    const g = await get(`/reservations?bookingIds=${ids.join(",")}`);
+    expect(r.body).toEqual(g.body);
+    // No ids = every RESERVED number, as the GET without ids.
+    expect((await post("/reservations/list", {})).body.count).toBe(2);
+    expect(other.res.status).toBe("RESERVED");
+  }, 120_000);
+
+  it("guards unchanged: no invoices grant / non-staff → 403 on POST as on GET", async () => {
+    const { ids } = await reservedFor(1);
+    const noGrant = await staff({ manualBookings: "FULL" });
+    const customer = { _id: String(oid()), roles: ["CUSTOMER"], workspaceId: HOUSE, email: "c@test.local" };
+    for (const user of [noGrant, customer]) {
+      for (const path of ["/reservations/check", "/reservations/list"]) {
+        const p = await post(path, { bookingIds: ids, invoiceDate: TODAY }, user);
+        expect(p.status, `${path} POST ${JSON.stringify(p.body)}`).toBe(403);
+      }
+      expect((await get(`/reservations/check?bookingIds=${ids[0]}&invoiceDate=${TODAY}`, user)).status).toBe(403);
+      expect((await get(`/reservations?bookingIds=${ids[0]}`, user)).status).toBe(403);
+    }
+    // A read-only grant is enough, exactly as for the GET.
+    const reader = await staff({ invoices: "READ" });
+    expect((await post("/reservations/check", { bookingIds: ids, invoiceDate: TODAY }, reader)).status).toBe(200);
+    expect((await post("/reservations/list", { bookingIds: ids }, reader)).status).toBe(200);
+  });
+
+  it("tenant admin: own bookings read by POST (not the write gate); another tenant's booking → 404", async () => {
+    const { ids, inv } = await reservedFor(3);
+    const ta = await tenantAdmin();
+    const own = await tpost(ta, "/reservations/check", { bookingIds: ids, invoiceDate: TODAY });
+    expect(own.status, JSON.stringify(own.body)).toBe(200);
+    expect(own.body.reservations[0].number).toBe(inv.invoiceNo);
+    expect((await tget(ta, `/reservations/check?bookingIds=${ids.join(",")}&invoiceDate=${TODAY}`)).body).toEqual(own.body);
+    expect((await tpost(ta, "/reservations/list", { bookingIds: ids })).body.count).toBe(1);
+
+    const otherCust: any = await Customer.create({ name: "Other", legalName: "Other Pvt Ltd", gstRegisteredState: "Karnataka" });
+    const foreign = await booking({ workspaceId: otherCust._id });
+    const out = await tpost(ta, "/reservations/check", { bookingIds: [...ids, foreign], invoiceDate: TODAY });
+    expect(out.status, JSON.stringify(out.body)).toBe(404);
+    expect((await tget(ta, `/reservations/check?bookingIds=${[...ids, foreign].join(",")}&invoiceDate=${TODAY}`)).status).toBe(404);
+
+    // The exemption is exactly these two reads: other POSTs stay platform-staff only.
+    const rel = await tpost(ta, `/reservations/${inv._id}/release`, { reason: "Tenant admin trying to release" });
+    expect(rel.status).toBe(403);
+    expect((await tpost(ta, "/reservations/check/", { bookingIds: ids })).status).toBe(403); // trailing slash is not on the list
+  });
+});
