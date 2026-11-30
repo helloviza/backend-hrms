@@ -39,6 +39,7 @@ import {
 import { collectPendingWork, summarizePendingWork } from "../services/pendingWork.service.js";
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
 import { actorName } from "../services/actorNames.js";
+import logger from "../utils/logger.js";
 
 const router = Router();
 
@@ -132,6 +133,10 @@ function sanitise(user: AnyUser) {
   if (!user) return user;
   const obj = user.toObject ? user.toObject() : { ...user };
   delete (obj as any).passwordHash;
+  // The reset-token hash is a credential: never hand it to the client (the
+  // /profile/team form would also PUT it back on its next save).
+  delete (obj as any).resetTokenHash;
+  delete (obj as any).resetTokenExpiry;
   delete (obj as any).__v;
   return obj;
 }
@@ -1249,7 +1254,9 @@ router.post("/", requireAuth, requireWorkspace, async (req: any, res, next) => {
       });
     }
 
-    const roleRefusal = roleAssignmentRefusal(req, [...(Array.isArray(body.roles) ? body.roles : []), body.role, body.hrmsAccessRole]);
+    // Every role-like field, raw: the helper flattens arrays and catches every
+    // spelling of SUPERADMIN (only a Super Admin may assign it).
+    const roleRefusal = roleAssignmentRefusal(req, [body.roles, body.role, body.hrmsAccessRole, body.hrmsAccessLevel]);
     if (roleRefusal) return res.status(403).json({ error: roleRefusal });
 
     // Try to find existing user by company email — scoped to workspace to prevent cross-tenant contamination
@@ -1609,6 +1616,70 @@ router.patch("/:id/status", validateObjectId("id"), requireAuth, requireWorkspac
   }
 });
 
+/**
+ * PUT /employees/:id — the ONLY User paths a profile save may write through
+ * the generic copy (privilege audit F2, 2026-11-30). This replaced a blacklist
+ * that left the reset-token hash, demo-impersonation rights, login closure,
+ * WhatsApp identity, SBT / billing flags etc. writable by any admin.
+ *
+ * Built from what /profile/team (TeamProfiles.tsx) edits and round-trips,
+ * plus the HR-data block of models/User.ts. Anything else in the body is
+ * ignored (debug-logged by name only). Handled explicitly in the route, not
+ * here: email / officialEmail / personalEmail, employeeCode (unique per
+ * workspace), managerId / managerL2Id / managerL3Id (validated), and
+ * hrmsAccessRole (F1-checked, synced into roles).
+ */
+const PUT_EMPLOYEE_USER_FIELDS: readonly string[] = [
+  // Name & job
+  "name", "firstName", "middleName", "lastName",
+  "department", "designation", "employeeType", "employmentStatus", "jobLocation",
+  "reportingL1", "reportingL2", "reportingL3", "managerName",
+  // Contact & personal
+  "phone", "personalContact", "photoUrl",
+  "dateOfBirth", "gender", "maritalStatus", "nationality", "bloodGroup",
+  "permanentAddress", "currentAddress", "address",
+  "emergencyContactName", "emergencyContactNumber", "emergencyContactRelation",
+  // Identity documents
+  "pan", "aadhaar", "passportNumber", "passportExpiry", "voterId", "disabilityStatus",
+  // Employment dates & terms
+  "dateOfJoining", "dateOfConfirmation", "shiftDetails", "probationPeriod",
+  "contractStartDate", "contractEndDate", "exitDate", "exitReason", "supervisorDetails",
+  // Compensation, bank & payroll
+  "salaryStructure", "payGrade", "ctc",
+  "bankName", "bankAccountNumber", "bankIfsc", "bankBranch",
+  "taxPan", "tanOrTdsDetails", "pfNumber", "esiNumber", "professionalTaxNumber", "uanNumber",
+  "salaryPaymentMode", "salaryComponents", "payrollCycle", "bonusDetails", "overtimeDetails",
+  "leaveEncashmentPolicy", "deductions", "investmentDeclarationsLegacy",
+  "taxRegimePreference", "taxFormRecords",
+  // Attendance & leave notes
+  "attendanceNotes", "leaveEntitlements", "leaveHistoryNotes", "wfhRecords",
+  "shiftPatterns", "timesheetDetails", "holidayCalendarReference",
+  // Education, skills & HR records
+  "educationalQualifications", "highestDegree", "institution", "professionalCertifications",
+  "trainingHistory", "skills", "performanceAppraisals", "promotionsTransfers",
+  "disciplinaryRecords", "rewardsRecognition", "employmentContracts", "ndaOrNonCompete",
+  "backgroundVerification", "medicalHealthRecords", "workPermits", "legalNotices",
+  "companyAssets", "assetReturnRecords", "employeeNotes", "portalAccessDetails",
+  "bankLoanDetails", "travelExpenseRecords", "exitInterviewDetails", "documentRepository",
+  // Role-like, checked by roleAssignmentRefusal above the copy
+  "hrmsAccessLevel",
+];
+
+/** Super Admin only: moving a person between companies or changing their
+ *  persona (decision 2026-11-30, after audit F2). Ignored — like any other
+ *  non-whitelisted field — for everyone else, HOUSE ADMIN / HR included. */
+const PUT_EMPLOYEE_PLATFORM_FIELDS: readonly string[] = [
+  "workspaceId", "customerId", "businessId", "vendorId", "accountType", "userType",
+];
+
+/** Body keys the route reads itself (explicit handling / Employee doc /
+ *  request flags) — not "ignored", so not logged as such. */
+const PUT_EMPLOYEE_HANDLED_KEYS = new Set([
+  "email", "officialEmail", "personalEmail", "employeeCode",
+  "managerId", "managerL2Id", "managerL3Id", "managerL1",
+  "hrmsAccessRole", "relationshipManager", "acknowledgedPendingWork",
+]);
+
 router.put("/:id", validateObjectId("id"), requireAuth, requireWorkspace, async (req: any, res, next) => {
   try {
     if (!isAdminish(req.user)) {
@@ -1618,19 +1689,14 @@ router.put("/:id", validateObjectId("id"), requireAuth, requireWorkspace, async 
     const { id } = req.params;
     const body = { ...(req.body || {}) };
 
-    // Never allow passwordHash updates from this endpoint
-    delete (body as any).passwordHash;
-
-    // A customer company's admin edits people inside its own workspace only:
-    // it may not move them to another workspace / customer (HOUSE included)
-    // or give them a Plumtrips role. Super Admin and HOUSE staff unchanged.
-    if (!isPlatformStaff(req)) {
-      for (const k of ["workspaceId", "customerId", "businessId", "vendorId", "accountType", "userType", "isSuperAdmin", "staff", "isStaff"]) {
-        delete (body as any)[k];
-      }
-      const refusal = roleAssignmentRefusal(req, body.hrmsAccessRole);
-      if (refusal) return res.status(403).json({ error: refusal });
-    }
+    // The role-like fields this route can write: hrmsAccessRole (synced into
+    // roles below) and hrmsAccessLevel (whitelisted copy). roles / role are
+    // stripped before any write, so they are not checked — the profile form
+    // round-trips the GET row's roles, which would refuse an ordinary save of
+    // a Super Admin's profile. Applies to every caller: only a Super Admin may
+    // assign SUPERADMIN, HOUSE staff included.
+    const refusal = roleAssignmentRefusal(req, [body.hrmsAccessRole, body.hrmsAccessLevel]);
+    if (refusal) return res.status(403).json({ error: refusal });
 
     // First try to find by Employee doc to get ownerId
     const empQuery: any = { _id: id };
@@ -1669,49 +1735,41 @@ router.put("/:id", validateObjectId("id"), requireAuth, requireWorkspace, async 
       (existing as any).personalEmail = body.personalEmail;
     }
 
-    if (body.employeeCode) existing.employeeCode = body.employeeCode;
+    if (body.employeeCode) {
+      // Unique within the person's workspace (audit F2). Only checked when it
+      // CHANGES, so a legacy duplicate never blocks an unrelated profile save.
+      const code = String(body.employeeCode).trim();
+      if (code && code !== String(existing.employeeCode ?? "").trim()) {
+        const clash = await User.exists({
+          _id: { $ne: existing._id },
+          workspaceId: (existing as any).workspaceId ?? req.workspaceObjectId,
+          employeeCode: code,
+        });
+        if (clash) {
+          return res.status(409).json({ error: `Employee ID ${code} is already used by another person in this company.`, code: "EMPLOYEE_CODE_TAKEN" });
+        }
+      }
+      existing.employeeCode = code || existing.employeeCode;
+    }
 
-    const {
-      _id: _employeeId,
-      id: _id,
-      __v: _v,
-      email: _email,
-      officialEmail: _officialEmail,
-      passwordHash: _passwordHash,
-      refreshToken: _refreshToken,
-      roles: _roles,
-      role: _role,
-      ownerId: _ownerId,
-      onboardingId: _onboardingId,
-      onboardingSnapshot: _onboardingSnapshot,
-      // Reporting-line join keys are validated and written below — never let
-      // the blanket Object.assign set an unresolved id.
-      managerId: _managerId,
-      managerL2Id: _managerL2Id,
-      managerL3Id: _managerL3Id,
-      /* Read-only mirrors of those ids that GET /employees returns for the
-       * picker. The form PUTs its whole state back, so they arrive on every
-       * save. Today they are dropped anyway because User is a strict schema —
-       * but that is implicit protection: the day someone adds a matching path
-       * to the schema, Object.assign below would start writing an unvalidated,
-       * possibly stale id straight onto the User doc. Dropped explicitly here
-       * so that can never happen. */
-      managerUserId: _managerUserId,
-      managerL2UserId: _managerL2UserId,
-      managerL3UserId: _managerL3UserId,
-      /* Active/inactive is canonical on User.status and mirrored onto the
-       * Employee row ONLY via PATCH /:id/status (utils/userActiveStatus).
-       * The /profile/team form PUTs its whole row back — including the
-       * `status` / `isActive` it was handed by GET — so letting these through
-       * would let an ordinary profile save silently (re)activate someone. */
-      status: _status,
-      isActive: _isActive,
-      /* Per-user visible Header groups: written ONLY by the SUPERADMIN,
-       * audit-logged services/navPreference.service.ts. Without this, the
-       * Object.assign below would let any admin set it here, unaudited. */
-      visibleNavGroups: _visibleNavGroups,
-      ...safeBody
-    } = body;
+    /* Whitelisted copy (audit F2). Only PUT_EMPLOYEE_USER_FIELDS — plus, for
+     * a Super Admin, PUT_EMPLOYEE_PLATFORM_FIELDS — reach the User doc.
+     * Everything else is ignored, not refused: the /profile/team form PUTs its
+     * whole state back, which after one save is the full User doc. */
+    const writable = new Set<string>([
+      ...PUT_EMPLOYEE_USER_FIELDS,
+      ...(isSuperAdmin(req) ? PUT_EMPLOYEE_PLATFORM_FIELDS : []),
+    ]);
+    const safeBody: Record<string, any> = {};
+    const ignored: string[] = [];
+    for (const [k, v] of Object.entries(body)) {
+      if (writable.has(k)) safeBody[k] = v;
+      else if (!PUT_EMPLOYEE_HANDLED_KEYS.has(k)) ignored.push(k);
+    }
+    if (ignored.length) {
+      // Names only — never values (bank, PAN, tokens …).
+      logger.debug(`[PUT /employees/:id] ignored fields not editable here: ${ignored.sort().join(", ")}`);
+    }
 
     Object.assign(existing, safeBody);
 
@@ -1787,9 +1845,9 @@ router.put("/:id", validateObjectId("id"), requireAuth, requireWorkspace, async 
       if (safeBody.managerName !== undefined && !safeBody.reportingL1) {
         existing.reportingL1 = safeBody.managerName;
       }
-      if (safeBody.managerL1 !== undefined) {
-        existing.reportingL1 = safeBody.managerL1;
-        existing.managerName = safeBody.managerL1;
+      if (body.managerL1 !== undefined) {
+        existing.reportingL1 = body.managerL1;
+        existing.managerName = body.managerL1;
       }
     }
 
@@ -1832,8 +1890,8 @@ router.put("/:id", validateObjectId("id"), requireAuth, requireWorkspace, async 
     // Update Employee doc for fields that live on Employee schema
     const employeeFields: any = {};
 
-    if (safeBody.relationshipManager !== undefined) {
-      employeeFields.relationshipManager = safeBody.relationshipManager;
+    if (body.relationshipManager !== undefined) {
+      employeeFields.relationshipManager = body.relationshipManager;
     }
 
     // Mirror the primary reporting line into Employee.managerId — the join key

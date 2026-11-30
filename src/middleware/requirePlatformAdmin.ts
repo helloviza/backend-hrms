@@ -134,11 +134,45 @@ const TENANT_ASSIGNABLE_ROLES = new Set(
 );
 
 /**
+ * Every role-like string inside `value`: nested arrays are flattened and a
+ * string is also split on commas / semicolons / pipes, so "EMPLOYEE,SUPERADMIN"
+ * yields both. Used only for the SUPERADMIN check below.
+ */
+function roleTokens(value: unknown, out: string[] = [], depth = 0): string[] {
+  if (value == null || depth > 5) return out;
+  if (Array.isArray(value)) {
+    for (const v of value) roleTokens(v, out, depth + 1);
+    return out;
+  }
+  if (typeof value === "object") return out;
+  for (const part of String(value).split(/[,;|]/)) {
+    if (part.trim()) out.push(part.trim());
+  }
+  return out;
+}
+
+/**
+ * Is this role string a spelling of SUPERADMIN? Case and every non-letter are
+ * ignored: SUPERADMIN, SUPER_ADMIN, "super admin", "SuperAdmin", "super-admin",
+ * "Super.Admin" all match.
+ */
+export function isSuperAdminRoleName(role: unknown): boolean {
+  return String(role ?? "").toUpperCase().replace(/[^A-Z]/g, "") === "SUPERADMIN";
+}
+
+/**
  * null when the caller may assign every role in `roles`; otherwise a refusal
- * message naming the first role it may not. Super Admin and HOUSE staff are
- * unchanged (no restriction here).
+ * message naming the first role it may not.
+ *
+ * SUPERADMIN (any spelling, anywhere in `roles`) is assignable only by a
+ * Super Admin — not HOUSE ADMIN, not HR (decision 2026-11-30, audit F1).
+ * Apart from that, HOUSE staff may assign any role, and a customer company's
+ * admin only TENANT_ASSIGNABLE_ROLES.
  */
 export function roleAssignmentRefusal(req: any, roles: unknown): string | null {
+  if (!isSuperAdmin(req) && roleTokens(roles).some(isSuperAdminRoleName)) {
+    return "Only a Super Admin can assign the SUPERADMIN role";
+  }
   if (isPlatformStaff(req)) return null;
   const list = (Array.isArray(roles) ? roles : [roles]).filter((r) => r != null && String(r).trim() !== "");
   for (const r of list) {

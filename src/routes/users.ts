@@ -30,6 +30,7 @@ import { activeUserFilter } from "../utils/userActiveStatus.js";
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
 import { renameUser } from "../services/personNames.js";
 import { personName } from "../services/actorNames.js";
+import { ONBOARDED_WITHOUT_ACCESS_FILTER } from "../services/pendingAccess.js";
 
 const r = Router();
 
@@ -541,6 +542,9 @@ r.post(
 
 /* ─────────────── GET /admin/onboarded-without-access ─────────────── */
 
+// Who counts as "onboarded without access": services/pendingAccess.ts (one
+// definition shared with grant-access Path A and the SuperAdmin user list).
+
 r.get(
   "/admin/onboarded-without-access",
   requireAuth,
@@ -549,11 +553,7 @@ r.get(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const users = await User.find({
-        $or: [
-          { tempPassword: true },
-          { tempPassword: { $exists: false } },
-        ],
-        roles: { $in: ["EMPLOYEE", "MANAGER", "HR"] },
+        ...ONBOARDED_WITHOUT_ACCESS_FILTER,
         workspaceId: (req as any).workspaceObjectId,
       })
         .select("name email officialEmail roles employeeCode createdAt tempPassword activatedByAdmin")
@@ -633,9 +633,32 @@ r.post(
 
       // Path A: grant access to an existing User doc (from tempPassword flow)
       if (userId) {
+        const me = (req as any).user;
+        const callerIds = [me?._id, me?.id, me?.sub].filter(Boolean).map(String);
+        if (callerIds.includes(String(userId))) {
+          return res.status(403).json({ error: "You cannot grant access to your own account.", code: "GRANT_ACCESS_SELF" });
+        }
         const target = await scopedFindById(User, userId, (req as any).workspaceObjectId);
         if (!target) return res.status(404).json({ error: "User not found." });
-        Object.assign(target, activation, ...(officialEmail ? [{ officialEmail }] : []));
+        // Same filter as GET /admin/onboarded-without-access, run against
+        // this one user: anyone it would not list already has (or had) a
+        // working login. Re-sending a link is forgot-password's job.
+        const eligible = await User.exists({
+          _id: target._id,
+          workspaceId: (req as any).workspaceObjectId,
+          ...ONBOARDED_WITHOUT_ACCESS_FILTER,
+        });
+        if (!eligible) {
+          return res.status(409).json({
+            error: "This person already has a working login. Ask them to use “Forgot password” instead.",
+            code: "ALREADY_HAS_ACCESS",
+          });
+        }
+        // The link goes to the address on file. The body may only supply one
+        // when the person has none yet.
+        const storedOfficial = String((target as any).officialEmail ?? "").trim();
+        const bodyOfficial = String(officialEmail ?? "").trim().toLowerCase();
+        Object.assign(target, activation, ...(!storedOfficial && bodyOfficial ? [{ officialEmail: bodyOfficial }] : []));
         await (target as any).save();
         sendStaffSetPasswordEmail(target, (target as any).officialEmail || (target as any).email, (req as any).workspaceObjectId);
         return res.json({

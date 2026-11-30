@@ -172,4 +172,32 @@ describe("level ceiling on the other two role-writing paths", () => {
     const after = await User.findOne({ _id: u._id }).lean();
     expect((after as any)?.roles).toEqual(["EMPLOYEE"]);
   });
+
+  // The /update sync re-writes User.roles from the doc's FINAL level on every
+  // edit, so an L8 doc whose user's roles were lowered elsewhere would be
+  // re-promoted by a plain designation edit from a non-superadmin.
+  it("REFUSES a non-superadmin /update of an L8 doc with no level change — roles not re-synced", async () => {
+    const u = await seedGrant("t3@plumtrips.com", "L8");
+    const res = await request(makeApp()).patch("/update").send({ userId: String(u._id), designation: "Ops" });
+    expect(res.status).toBe(403);
+    const after = await User.findOne({ _id: u._id }).lean();
+    expect((after as any)?.roles).toEqual(["EMPLOYEE"]);
+    const perm = await UserPermission.findOne({ userId: String(u._id) }).lean();
+    expect((perm as any)?.level?.designation).toBe("");
+  });
+
+  it("ALLOWS a non-superadmin /update of an ordinary doc with no level change", async () => {
+    const u = await seedGrant("t4@plumtrips.com", "L1");
+    const res = await request(makeApp()).patch("/update").send({ userId: String(u._id), designation: "Ops" });
+    expect(res.status).toBe(200);
+  });
+
+  it("ALLOWS a platform SuperAdmin /update of an L8 doc", async () => {
+    caller = { isPlatformSuperAdmin: true };
+    const u = await seedGrant("t5@plumtrips.com", "L8");
+    const res = await request(makeApp()).patch("/update").send({ userId: String(u._id), designation: "Owner" });
+    expect(res.status).toBe(200);
+    const after = await User.findOne({ _id: u._id }).lean();
+    expect((after as any)?.roles).toEqual(["SUPERADMIN"]);
+  });
 });

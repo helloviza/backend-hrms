@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express'
 import { UserPermission, hasAccess } from '../models/UserPermission.js'
+import { ACTIVE_PERMISSION_FILTER } from '../utils/permissionStatus.js'
 import { isSuperAdmin } from './isSuperAdmin.js'
 import logger from '../utils/logger.js'
 
@@ -49,7 +50,7 @@ export function requireAnyPermission(
       return next()
     }
 
-    const perm = await UserPermission.findOne({ userId }).lean()
+    const perm = await UserPermission.findOne({ userId, ...ACTIVE_PERMISSION_FILTER }).lean()
     if (!perm) {
       return res.status(403).json({
         success: false,
@@ -99,7 +100,7 @@ export async function hasModulePermission(
   const userId = String(user?._id || user?.id || user?.sub || '')
   if (!userId) return false
   if (Array.isArray(user.roles) && user.roles.includes('SUPERADMIN')) return true
-  const perm = await UserPermission.findOne({ userId }).lean()
+  const perm = await UserPermission.findOne({ userId, ...ACTIVE_PERMISSION_FILTER }).lean()
   if (!perm) return false
   const mod = (perm.modules as any)?.[module]
   if (!mod || mod.access === 'NONE') return false
@@ -144,7 +145,7 @@ export async function decideModulePermission(
     return { ok: true, via: 'superadmin-role', context: { permissionScope: 'ALL', permissionAccess: 'FULL' } }
   }
 
-  const perm = await UserPermission.findOne({ userId }).lean()
+  const perm = await UserPermission.findOne({ userId, ...ACTIVE_PERMISSION_FILTER }).lean()
 
   if (!perm) {
     return { ok: false, status: 403, body: { success: false, message: 'Access not granted', module, required: minAccess } }

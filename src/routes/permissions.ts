@@ -6,6 +6,7 @@ import { requireAccessConsole, requireAccessConsoleWrite } from '../middleware/r
 import { requireWorkspace } from '../middleware/requireWorkspace.js'
 import { isSuperAdmin } from '../middleware/isSuperAdmin.js'
 import { UserPermission, PermissionTier } from '../models/UserPermission.js'
+import { isPermissionActive } from '../utils/permissionStatus.js'
 import { LEVEL_TEMPLATES, LEVEL_METADATA } from '../config/levelTemplates.js'
 import BillingPermission from '../models/BillingPermission.js'
 import User from '../models/User.js'
@@ -15,6 +16,7 @@ import { MODULE_GROUP_MAP } from '../utils/moduleGroups.js'
 import CustomerWorkspace from '../models/CustomerWorkspace.js'
 import { allowedModuleKeysFor } from '../utils/featureToModules.js'
 import { syncMembershipFromUser } from '../services/workspaceMembership.service.js'
+import { endUserSessions } from '../services/sessionRevocation.js'
 
 // The login a UserPermission row belongs to, for the role / SBT sync writes:
 // by its userId (and workspace), never by bare email — duplicate-email User
@@ -112,6 +114,12 @@ router.get('/my-access', requireAuth, async (req: any, res: any) => {
     }
 
     const perm = await UserPermission.findOne({ userId }).lean()
+
+    // A suspended / revoked row grants nothing — not even the roleType
+    // SUPERADMIN synthesis below (audit F5). Rows with no status stay admitted.
+    if (perm && !isPermissionActive(perm)) {
+      return res.json({ notGranted: true, status: (perm as any).status })
+    }
 
     if (!perm) {
       const userDoc = await User.findById(userId, 'roles').lean() as any
@@ -520,8 +528,12 @@ router.patch('/update', requireAccessConsoleWrite, async (req: any, res: any) =>
     // Accept levelCode as a top-level field (sent by AccessConsole frontend)
     const resolvedLevelCode = levelCodeBody || levelChanges?.code
     // This path syncs User.roles from the resolved level (see below), so it
-    // is a third way to mint a SUPERADMIN and needs the same ceiling.
-    if (resolvedLevelCode && refuseSuperAdminLevel(req, res, resolvedLevelCode)) return
+    // is a third way to mint a SUPERADMIN and needs the same ceiling. The
+    // sync runs on EVERY update — a designation or module edit too — from the
+    // level the doc ends up with, so an L8 doc left in place would re-write
+    // roles: ['SUPERADMIN'] (e.g. after that user's roles were lowered
+    // elsewhere). Check the final level, not only a newly sent one.
+    if (refuseSuperAdminLevel(req, res, resolvedLevelCode || existing.level?.code)) return
     if (resolvedLevelCode) {
       existing.level.code = resolvedLevelCode
       const levelMeta = LEVEL_METADATA.find(l => l.code === resolvedLevelCode)
@@ -846,10 +858,53 @@ router.post('/revoke', requireAccessConsoleWrite, async (req: any, res: any) => 
       return res.status(403).json({ success: false, message: 'Cannot revoke access outside your workspace' })
     }
 
+    const target: any = await User.findOne(userSyncFilter(existing)).select('_id roles').lean()
+
+    // Never yourself (audit F5): checked against the row AND the login it syncs to.
+    const callerIds = [req.user?._id, req.user?.id, req.user?.sub].filter(Boolean).map(String)
+    if (callerIds.includes(String(existing.userId)) || (target && callerIds.includes(String(target._id)))) {
+      return res.status(403).json({ success: false, message: 'You cannot revoke your own access' })
+    }
+
+    // A SuperAdmin's access is revoked only by a platform SuperAdmin — the
+    // same ceiling as granting L8 (refuseSuperAdminLevel).
+    const targetIsSuper =
+      levelToRole(String(existing.level?.code || '')) === 'SUPERADMIN' ||
+      String((existing as any).roleType || '').toUpperCase() === 'SUPERADMIN' ||
+      (Array.isArray(target?.roles) && target.roles.map((r: any) => String(r).toUpperCase()).includes('SUPERADMIN'))
+    if (targetIsSuper && !isSuper) {
+      return res.status(403).json({ success: false, message: 'Only a platform SuperAdmin can revoke SuperAdmin access' })
+    }
+
     await UserPermission.deleteOne({ _id: existing._id })
 
+    // Back to a plain employee (decision 2026-11-30, audit F5): the role the
+    // grant synced onto the User goes, and so do the HOUSE SBT flags the grant
+    // set (sbtEnabled + its inverse canRaiseRequest, back to their defaults).
+    // Customer / vendor rows keep their persona roles — only the row goes.
+    const isStaffRow = !['CUSTOMER', 'VENDOR'].includes(String((existing as any).universe || 'STAFF').toUpperCase())
+    if (target && isStaffRow) {
+      const isHouseRow = String(existing.workspaceId) === HOUSE_WORKSPACE_ID
+      await User.updateOne(
+        { _id: target._id },
+        {
+          $set: {
+            roles: ['EMPLOYEE'],
+            hrmsAccessRole: 'EMPLOYEE',
+            hrmsAccessLevel: 'EMPLOYEE',
+            ...(isHouseRow ? { sbtEnabled: false, canRaiseRequest: true } : {}),
+          },
+        },
+      )
+      await syncMembershipForPermission(existing, 'permissions/revoke')
+    }
+
+    // …and the current session ends now: the next /auth/refresh (and API call)
+    // with a token minted before this is refused — services/sessionRevocation.ts.
+    const sessionsEnded = target ? await endUserSessions(target._id) : 0
+
     const adminEmail = String(req.user?.email || req.user?._id || 'unknown')
-    logger.info(`[PERMISSION] REVOKE ${existing.email} by ${adminEmail}`)
+    logger.info(`[PERMISSION] REVOKE ${existing.email} by ${adminEmail} (roles reset: ${!!(target && isStaffRow)}, memberships bumped: ${sessionsEnded})`)
 
     return res.json({ success: true })
   } catch (err: any) {

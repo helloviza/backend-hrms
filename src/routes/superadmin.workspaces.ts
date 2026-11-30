@@ -19,6 +19,7 @@ import {
 import logger, { sbtLogger } from "../utils/logger.js";
 import { seedTaskAutomations } from "../services/taskAutomationSeed.js";
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
+import { ONBOARDED_WITHOUT_ACCESS_FILTER } from "../services/pendingAccess.js";
 import requireAuth from "../middleware/auth.js";
 import { env } from "../config/env.js";
 import {
@@ -934,10 +935,22 @@ router.get("/users", async (req, res) => {
       workspaces.map((w: any) => [w._id.toString(), w.companyName || "Unknown"]),
     );
 
+    // pendingAccess: no working login yet, by the SAME rule grant-access
+    // enforces (services/pendingAccess.ts) — WorkspaceManager shows its
+    // "Grant Access" button only for these. Never re-implemented client-side.
+    const pendingIds = new Set(
+      (
+        await User.find({ _id: { $in: users.map((u: any) => u._id) }, ...ONBOARDED_WITHOUT_ACCESS_FILTER })
+          .select("_id")
+          .lean()
+      ).map((u: any) => String(u._id)),
+    );
+
     return res.json({
       users: users.map((u: any) => ({
         ...u,
         workspaceName: wsMap[u.workspaceId?.toString() || ""] || "No workspace",
+        pendingAccess: pendingIds.has(String(u._id)),
       })),
       total,
       page,
