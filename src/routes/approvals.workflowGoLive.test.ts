@@ -417,6 +417,31 @@ describe("D15 / F6 and F5", () => {
   });
 });
 
+describe("revoke after an ops cancel", () => {
+  it("a request ops cancelled before a decision (status still pending) cannot be revoked, and nobody is emailed", async () => {
+    await publishStatusNeoLike();
+    const rid = await submit();
+    expect((await as(request(app).put(`/api/approvals/admin/${rid}/cancel`), OPS).send({ comment: "Duplicate" })).status).toBe(200);
+    expect((await getDoc(rid)).status).toBe("pending");
+    mails.length = 0;
+    const r = await as(request(app).put(`/api/approvals/requests/${rid}/revoke`), ASHA).send({ comment: "changed my mind" });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("ALREADY_CANCELLED");
+    expect(mails).toHaveLength(0);
+    const doc = await getDoc(rid);
+    expect(doc).toMatchObject({ status: "pending", stage: "BOOKING_CANCELLED", adminState: "cancelled" });
+    expect(doc.meta?.revoked).toBeUndefined();
+  });
+
+  it("the same for a request without a workflow", async () => {
+    const rid = await submit();
+    await as(request(app).put(`/api/approvals/admin/${rid}/cancel`), OPS).send({ comment: "Duplicate" });
+    const r = await as(request(app).put(`/api/approvals/requests/${rid}/revoke`), ASHA).send({});
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("ALREADY_CANCELLED");
+  });
+});
+
 describe("requests without a workflow are unchanged", () => {
   it("withdraw sends nothing; cancel tells the requester only; a decision during a question is still ALREADY_DECIDED", async () => {
     const rid = await submit();

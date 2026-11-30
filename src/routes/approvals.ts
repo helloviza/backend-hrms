@@ -2019,6 +2019,12 @@ router.put("/requests/:id/revoke", requireAuth, requireWorkspace, async (req: An
     if (statusNow !== "pending") {
       return res.status(400).json({ error: "Only pending requests can be revoked" });
     }
+    // Ops cancelling a request before it was decided leaves its status pending
+    // (PUT /admin/:id/cancel); it is closed all the same, so there is nothing to
+    // revoke — and nobody must be told it was "withdrawn".
+    if (String(doc.adminState || "").toLowerCase() === "cancelled" || String(doc.stage || "").toUpperCase() === "BOOKING_CANCELLED") {
+      return res.status(400).json({ error: "This request was cancelled by the travel desk; there is nothing to revoke.", code: "ALREADY_CANCELLED" });
+    }
 
     const sub = String(req.user?.sub || req.user?._id || "");
     const comment = normStr(req.body?.comment || "");
