@@ -16,6 +16,7 @@ import { generateHotelVoucher, getBookingDetail } from "../services/tbo.hotel.se
 import User from "../models/User.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import { sendMail } from "../utils/mailer.js";
+import { haversineDistanceKm, type LocationSearch } from "../utils/haversine.js";
 import { logTBOCall } from "../utils/tboFileLogger.js";
 import { scopedFindById } from "../middleware/scopedFindById.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
@@ -817,15 +818,58 @@ router.get("/cities", async (req: any, res: any) => {
 
 // ─── 2. POST /search ─────────────────────────────────────────────────────────
 
+/**
+ * Filter TBO hotel results by distance from a location-search center point,
+ * sort nearest-first, and annotate each surviving hotel with distanceKm.
+ * Hotels with missing/invalid coordinates are dropped when location search
+ * is active (we cannot place them on the map).
+ */
+function applyLocationFilter(hotels: any[], locationSearch: LocationSearch): any[] {
+  const { Latitude, Longitude, RadiusKm } = locationSearch;
+  return hotels
+    .map((h) => {
+      const lat = Number(h?.Latitude);
+      const lng = Number(h?.Longitude);
+      const distanceKm = haversineDistanceKm(Latitude, Longitude, lat, lng);
+      if (distanceKm == null || distanceKm > RadiusKm) return null;
+      return { ...h, distanceKm };
+    })
+    .filter((h): h is any => h !== null)
+    .sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
+}
+
 router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any) => {
   try {
+    // LocationSearch is application-level only — validated here, stripped before
+    // TBO, never part of the supplier request schema.
+    const rawLocationSearch = req.body?.LocationSearch;
+    let locationSearch: LocationSearch | null = null;
+    if (rawLocationSearch) {
+      const ls = rawLocationSearch as LocationSearch;
+      if (
+        ls.SearchType !== "Nearby" ||
+        !ls.LocationName ||
+        !Number.isFinite(ls.Latitude) ||
+        !Number.isFinite(ls.Longitude) ||
+        !Number.isFinite(ls.RadiusKm) ||
+        ls.RadiusKm < 1 ||
+        ls.RadiusKm > 20
+      ) {
+        return res.status(400).json({ error: "Invalid location search parameters." });
+      }
+      locationSearch = ls;
+    }
+
     if (process.env.TBO_ENV === "mock") {
       const searchId = Math.random().toString(36).slice(2, 10);
+      let hotels = MOCK_HOTEL_RESULTS;
+      if (locationSearch) hotels = applyLocationFilter(hotels, locationSearch);
       return res.json({
         success: true,
         searchId,
-        hotels: MOCK_HOTEL_RESULTS,
+        hotels,
         source: "mock",
+        ...(locationSearch ? { locationName: locationSearch.LocationName } : {}),
       });
     }
 
@@ -852,12 +896,19 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       return res.status(502).json({ message: result.message, code: result.code });
     }
 
+    // Apply location-based distance filter + nearest-first sort when a
+    // LocationSearch was provided. TBO schema is unchanged — LocationSearch
+    // is never forwarded to searchHotels.
+    let responseHotels: any[] = result.hotels;
+    if (locationSearch) {
+      responseHotels = applyLocationFilter(result.hotels, locationSearch);
+    }
+
     // Register BookingCodes for 40-minute session-age validation used by
-    // /prebook and /book. Concierge's read-only search path does not need
-    // this — it never proceeds to prebook on its own endpoint.
-    searchCache.set(result.searchId, { data: result.hotels, ts: result.searchTs });
+    // /prebook and /book.
+    searchCache.set(result.searchId, { data: responseHotels, ts: result.searchTs });
     if (hotelCodeInternational.size > 50_000) hotelCodeInternational.clear();
-    for (const h of result.hotels as any[]) {
+    for (const h of responseHotels) {
       if (typeof h?._isInternational === "boolean" && h?.HotelCode) hotelCodeInternational.set(String(h.HotelCode), h._isInternational);
       if (Array.isArray(h?.Rooms)) {
         for (const r of h.Rooms) {
@@ -874,9 +925,10 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
     // hotel is priced at the percent the search service resolved for it.
     res.json({
       TraceId: "",
-      Hotels: customerHotelResults(result.hotels, result.marginPct),
+      Hotels: customerHotelResults(responseHotels, result.marginPct),
       SearchId: result.searchId,
       CityName: result.cityName,
+      ...(locationSearch ? { locationName: locationSearch.LocationName } : {}),
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Hotel search failed";

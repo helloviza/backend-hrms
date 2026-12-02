@@ -139,6 +139,85 @@ router.post("/hotels/search", async (req, res) => {
 });
 
 /**
+ * POST /api/places/locations/search
+ * Proxy for Places API (New): places:searchText — location autocomplete for
+ * any place type (sectors, landmarks, addresses, etc.), NOT limited to hotels.
+ *
+ * Body: { query: "Sector 29, Gurugram" }
+ * Returns: { locations: [{ placeId, name, formattedAddress, lat, lng, addressComponents, city, country }] }
+ */
+router.post("/locations/search", async (req, res) => {
+  try {
+    if (!API_KEY) return res.status(500).json({ message: "Places key not configured" });
+
+    const queryRaw = req.body?.query;
+    const query = requireString(queryRaw, "query");
+
+    const url = "https://places.googleapis.com/v1/places:searchText";
+
+    const body = {
+      textQuery: query,
+      regionCode: REGION_CODE,
+      languageCode: LANGUAGE_CODE,
+    };
+
+    const r = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": API_KEY,
+        "X-Goog-FieldMask":
+          "places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents",
+      },
+      body: JSON.stringify(body),
+    });
+
+    const data: any = await r.json();
+
+    if (!r.ok) {
+      return res.status(400).json({
+        message: data?.error?.message || "Places searchText failed",
+        raw: data?.error || data,
+      });
+    }
+
+    const places: any[] = Array.isArray(data?.places) ? data.places : [];
+
+    const locations = places.slice(0, 12).map((p: any) => {
+      const lat = typeof p?.location?.latitude === "number" ? p.location.latitude : null;
+      const lng = typeof p?.location?.longitude === "number" ? p.location.longitude : null;
+      const addressComponents: any[] = Array.isArray(p?.addressComponents) ? p.addressComponents : [];
+
+      // Derive city + country from addressComponents for display + TBO resolution.
+      let city = "";
+      let country = "";
+      for (const comp of addressComponents) {
+        const types: string[] = Array.isArray(comp?.types) ? comp.types : [];
+        const short = strOrEmpty(comp?.shortText);
+        const long = strOrEmpty(comp?.longText);
+        if (types.includes("locality")) city = short || long;
+        if (types.includes("country")) country = short || long;
+      }
+
+      return {
+        placeId: strOrEmpty(p?.id),
+        name: strOrEmpty(p?.displayName?.text),
+        formattedAddress: strOrEmpty(p?.formattedAddress),
+        lat,
+        lng,
+        addressComponents,
+        city,
+        country,
+      };
+    });
+
+    return res.json({ locations });
+  } catch (e: any) {
+    return res.status(400).json({ message: e?.message || "Bad request" });
+  }
+});
+
+/**
  * GET /api/places/hotels/details?id=<placeId>
  * Fetch full details for the selected hotel (phone, website, maps URL, lat/lng etc.)
  *

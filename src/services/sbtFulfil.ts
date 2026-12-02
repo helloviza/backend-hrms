@@ -43,6 +43,7 @@ import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import UnifiedFlightSearchSession from "../models/UnifiedFlightSearchSession.js";
 import { getUnifiedFlightProviderAdapter } from "./unifiedFlightProviders.js";
+import { getBookingDetails } from "../bonton/component/flightService.js";
 
 type AnyObj = Record<string, any>;
 type Handler = (req: any, res: any) => unknown;
@@ -459,6 +460,21 @@ export async function fulfilCheckout(
       const bookingId = firstId(raw?.bookingId, raw?.BookingId, bookingCode);
       const detailId = String(request.dId || request.quoteContext?.detailId || "");
       const traceId = String(providerContext.context?.sId || "");
+
+      // Retrieve full booking details from Bonton using the booking code
+      // This provides segments, passengers, pricing, SSR, and amendments for PDF/ticket generation
+      let bontonRetrieveData: any = null;
+      try {
+        const retrieveResult = await getBookingDetails(bookingCode);
+        bontonRetrieveData = retrieveResult;
+      } catch (retrieveErr: any) {
+        // Log but don't fail the booking if retrieve fails - we'll use the book response data
+        sbtLogger.warn("[sbtFulfil] Bonton retrieve failed after booking", {
+          bookingCode,
+          error: retrieveErr?.message,
+        });
+      }
+
       const save = await invokeHandler("flightSave", await fakeRequest(row, {
         ...(f.save || {}),
         provider: "BONTON",
@@ -470,6 +486,8 @@ export async function fulfilCheckout(
         traceId,
         resultIndex: detailId,
         raw,
+        // Pass Bonton retrieve data for storage and PDF generation
+        bontonRetrieveData,
       }, { sbtFulfil: { paymentRowId: String(row._id) } }));
       const bookingDocId = String(save.body?.booking?._id || "");
       if (save.status >= 400 || !bookingDocId) {
@@ -503,6 +521,8 @@ export async function fulfilCheckout(
             bookingCode,
             ticketId: String(raw?.ticketId || raw?.TicketId || ""),
             bookingDocId,
+            // Include Bonton retrieve data for PDF/ticket generation
+            bontonRetrieveData: save.body?.booking?.bontonRetrieveData || bontonRetrieveData,
           },
         },
       });
