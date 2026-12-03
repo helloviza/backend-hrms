@@ -105,6 +105,8 @@ export type EmailCtx = {
    * actorEmail, else the requester for the events the requester caused.
    */
   sender?: { name: string; email: string } | null;
+  /** booking_done (§25 B): who booked what, one row per requested service (opt-in requests only). */
+  serviceRows?: Array<{ label: string; text: string }>;
 };
 
 export type Rendered = { subject: string; html: string; kind: MailKind };
@@ -349,7 +351,9 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
   // D13: the approver who no longer needs to decide, and the travel admins of a cancelled case.
   const forApprover = event === "request_withdrawn";
   const forCancel = event === "request_cancelled_fyi";
-  const moment = forAdmins ? "approved" : forApprover ? "withdrawn" : forCancel ? "cancelled" : ctx.watcherEvent || "submitted";
+  // §25 D: the approver hears what the travel desk sent to Plumtrips, with its edits.
+  const forDeskApprover = event === "travel_desk_sent_approver";
+  const moment = forAdmins ? "approved" : forApprover ? "withdrawn" : forCancel ? "cancelled" : forDeskApprover ? "sent_to_plumtrips" : ctx.watcherEvent || "submitted";
   const by = safe(ctx.actorName) || "the approver";
   const step = (ar?.workflow?.steps || []).find((s: AnyObj) => s?.role === "WATCHER" && s?.status === "WATCHING");
   const as = step
@@ -405,7 +409,9 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
   // request_cancelled_fyi is one email per recipient: the approver it was
   // waiting on reads the approver line, the travel admins the admin line.
   const toPendingApprover = forCancel && !!ctx.wasPending && !!recipient && str(recipient).toLowerCase() === str(ar?.managerEmail).toLowerCase();
-  const note = forAdmins || (forCancel && !toPendingApprover)
+  const note = forDeskApprover
+    ? "You approved this request. Your company's travel desk has now sent it to Plumtrips — what they added or changed is below. No action is needed."
+    : forAdmins || (forCancel && !toPendingApprover)
     ? "You get this as a travel admin for your company. No action is needed."
     : forApprover && ctx.toDesk
     ? "You no longer need to book it or send it to Plumtrips."
@@ -420,6 +426,7 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
       ? [noteBox("Reason", safe(reasonText))]
       : []),
     ...notNeededNotes(ar, moment),
+    ...(moment === "sent_to_plumtrips" ? deskEditNotes(ar) : []),
     ...purposeNotes(ar),
   ];
   return doc({
@@ -497,7 +504,7 @@ function deskNewCaseHtml(event: ApprovalEmailEvent, ctx: EmailCtx) {
     hero,
     staff: true,
     blocks: body(ar, t, href, {
-      notes: cancelled ? [noteBox("Reason", safe(ctx.reason))] : [requestNote(ar), ...purposeNotes(ar)],
+      notes: cancelled ? [noteBox("Reason", safe(ctx.reason))] : [requestNote(ar), ...deskEditNotes(ar), ...purposeNotes(ar)],
       after: [factsCard("Case", facts), viewButton(href)],
     }),
   });
@@ -746,6 +753,20 @@ function travelDeskPendingHtml(ctx: EmailCtx, recipient = "") {
   });
 }
 
+/**
+ * §25 A: what the client's travel admin added when sending it to Plumtrips —
+ * the note, and the preference changes / added services / services not
+ * needed. Nothing when they added nothing (every other email unchanged).
+ */
+function deskEditNotes(ar: AnyObj): string[] {
+  const td = ar?.meta?.travelDesk || {};
+  const out: string[] = [];
+  if (str(td.note)) out.push(noteBox("Travel desk note", safe(td.note)));
+  const list: string[] = Array.isArray(td.changes) ? td.changes.map((c: AnyObj) => str(c?.text)).filter(Boolean) : [];
+  if (list.length) out.push(noteBox("Travel desk changes", list.map((t) => safe(t)).join("<br>")));
+  return out;
+}
+
 /** travel_desk_sent: the requester hears their travel desk sent it to Plumtrips. */
 function travelDeskSentHtml(ctx: EmailCtx) {
   const ar = ctx.ar;
@@ -759,7 +780,7 @@ function travelDeskSentHtml(ctx: EmailCtx) {
       headline: `${yours(t)} is with the ${TRAVEL_DESK_NAME}`,
       instruction: `${safe(ctx.actorName) || "Your travel desk"} sent it to the ${TRAVEL_DESK_NAME}, who will book it and send you the tickets.`,
     },
-    blocks: body(ar, t, myRequestsUrl(), { notes: purposeNotes(ar), after: [viewButton(myRequestsUrl())] }),
+    blocks: body(ar, t, myRequestsUrl(), { notes: [...deskEditNotes(ar), ...purposeNotes(ar)], after: [viewButton(myRequestsUrl())] }),
   });
 }
 
@@ -793,7 +814,12 @@ function bookingDoneHtml(ctx: EmailCtx) {
           ? noteBox("Booking reference", safe(str(ar?.meta?.travelDesk?.reference)))
           : noteBox(`Message from the ${TRAVEL_DESK_NAME}`, safe(sanitizeAdminCommentForEmail(ctx.doneComment))),
       ],
-      after: [docs, href ? viewButton(href) : ""],
+      after: [
+        // §25 B: who booked what — one row per requested service.
+        ctx.serviceRows?.length ? factsCard("Who booked what", ctx.serviceRows.map((r) => ({ label: escapeHtml(r.label), value: escapeHtml(r.text) }))) : "",
+        docs,
+        href ? viewButton(href) : "",
+      ],
     }),
   });
 }
@@ -907,6 +933,8 @@ function subjectFor(event: ApprovalEmailEvent, ctx: EmailCtx): string {
       return `Ready for your travel desk — ${requesterName(ar)}'s travel request — ${code}`;
     case "travel_desk_sent":
       return `Sent to Plumtrips for booking — ${code}`;
+    case "travel_desk_sent_approver":
+      return `FYI: ${requesterName(ar)}'s travel request was sent to Plumtrips — ${code}`;
     case "request_withdrawn":
       return `Withdrawn — ${requesterName(ar)}'s travel request — ${code}`;
     case "request_cancelled_fyi":
@@ -926,6 +954,7 @@ const KIND: Partial<Record<ApprovalEmailEvent, MailKind>> = {
   request_travel_admin_fyi: "APPROVALS",
   travel_desk_pending: "APPROVALS",
   travel_desk_sent: "APPROVALS",
+  travel_desk_sent_approver: "APPROVALS",
   request_withdrawn: "APPROVALS",
   request_cancelled_fyi: "APPROVALS",
   request_submitted_approver: "REQUESTS",
@@ -1024,6 +1053,9 @@ export function renderApprovalEmail(event: ApprovalEmailEvent, ctx: EmailCtx, re
       break;
     case "travel_desk_sent":
       html = travelDeskSentHtml(ctx);
+      break;
+    case "travel_desk_sent_approver":
+      html = workflowFyiHtml(event, ctx, recipient);
       break;
     case "documents_ready":
       html = documentsReadyHtml(ctx);

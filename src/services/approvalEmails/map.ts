@@ -270,6 +270,16 @@ export const APPROVAL_EMAIL_MAP = {
     subject: "Sent to Plumtrips for booking — {code}",
     notes: "§24.3 b. The watchers hear through \"For your information\" (sent_to_plumtrips); ops through \"New case\".",
   },
+  travel_desk_sent_approver: {
+    label: "Sent to Plumtrips by the travel desk (approver)",
+    flows: BOTH,
+    trigger: "Approval workflow travel desk with the per-service options on (§25 D): a travel admin sends it (or splits it) — the approver sees the note and the changes",
+    to: ["approver"], cc: [], exclude: ["requester"], excludeActor: true,
+    replyTo: "desk", audience: "customer", perRecipient: false, link: "login",
+    template: "workflowFyiHtml",
+    subject: "FYI: {requester}'s travel request was sent to Plumtrips — {code}",
+    notes: "§25 D. Only when travelDesk.options edits / split is on. Carries the travel desk's note, preference changes, added services and services not needed.",
+  },
   request_withdrawn: {
     label: "Request withdrawn (approver)",
     flows: BOTH,

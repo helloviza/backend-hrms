@@ -118,7 +118,7 @@ export interface WorkflowSnapshot {
   /** D1: snapshot of email.travelAdminEmails. */
   travelAdminEmails: string[];
   /** §24.3 b: snapshot of travelDesk — who may book / send the approved request. Absent on older snapshots = off. */
-  travelDesk?: { enabled: boolean; adminEmails: string[] };
+  travelDesk?: { enabled: boolean; adminEmails: string[]; options?: { edits: boolean; split: boolean } };
   purpose: { code: string; text: string } | null;
   steps: SnapshotStep[];
   overrides: Array<{ stepKey: string; action: "approved" | "declined"; byEmail: string; byName: string; reason: string; at: Date }>;
@@ -351,7 +351,16 @@ export async function buildWorkflowSnapshot(opts: {
     watcherEmails: Array.from(new Set(steps.filter((s) => s.status === "WATCHING").flatMap((s) => s.assignees.map((a) => a.email)))),
     travelAdminEmails: [...(opts.version.email?.travelAdminEmails || [])],
     ...(opts.version.travelDesk?.enabled && (opts.version.travelDesk.adminEmails || []).length
-      ? { travelDesk: { enabled: true, adminEmails: opts.version.travelDesk.adminEmails.map(norm) } }
+      ? {
+          travelDesk: {
+            enabled: true,
+            adminEmails: opts.version.travelDesk.adminEmails.map(norm),
+            // §25: only when one is on — older snapshots and plain desks stay as they were.
+            ...(opts.version.travelDesk.options?.edits || opts.version.travelDesk.options?.split
+              ? { options: { edits: !!opts.version.travelDesk.options.edits, split: !!opts.version.travelDesk.options.split } }
+              : {}),
+          },
+        }
       : {}),
     purpose: opts.purpose || null,
     steps,

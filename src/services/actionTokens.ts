@@ -30,7 +30,12 @@ const norm = (v: any) => str(v).toLowerCase();
 
 export const TOKEN_RX = /^[A-Za-z0-9_-]{22}$/;
 export const DESK_STEP = "travel_desk";
-export const DESK_ACTIONS: RequestAction[] = ["travel_desk_send", "travel_desk_booked"];
+export const DESK_ACTIONS: RequestAction[] = ["travel_desk_send", "travel_desk_booked", "travel_desk_split"];
+
+/** A link that may book may also split (§25 B; links issued before split existed carry send + booked). */
+export function tokenAllows(actions: string[], action: RequestAction): boolean {
+  return actions.includes(action) || (action === "travel_desk_split" && actions.includes("travel_desk_booked"));
+}
 
 export class ActionTokenError extends Error {
   status: number;
@@ -107,7 +112,7 @@ export async function loadActionToken(token: string, opts: { allowUsed?: boolean
 /** Atomically mark the token used for `action`; refuses a used, expired or wrong-action token. */
 export async function claimActionToken(token: string, action: RequestAction): Promise<ActionTokenDoc> {
   const row = await loadActionToken(token);
-  if (!row.actions.includes(action)) throw new ActionTokenError(400, "ACTION_NOT_ALLOWED", "This link cannot do that.");
+  if (!tokenAllows(row.actions, action)) throw new ActionTokenError(400, "ACTION_NOT_ALLOWED", "This link cannot do that.");
   const claimed: any = await ActionToken.findOneAndUpdate(
     { _id: token, usedAt: null, expiresAt: { $gt: new Date() } },
     { $set: { usedAt: new Date(), usedAction: action } },

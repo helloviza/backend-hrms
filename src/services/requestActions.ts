@@ -50,6 +50,7 @@ export type RequestAction =
   | "acknowledge"
   | "travel_desk_send"
   | "travel_desk_booked"
+  | "travel_desk_split"
   | "withdraw";
 
 export type ActionChannel = "app" | "email" | "whatsapp";
@@ -74,6 +75,14 @@ export type ActionInput = {
   reference?: string;
   /** travel_desk_booked: uploaded files (S3), already stored by the route. */
   files?: Array<{ filename: string; s3Key: string; contentType?: string; size?: number }>;
+  /** travel_desk_send (§25 A, option edits): a note, preference changes, added services, services not needed. */
+  desk?: import("./travelDeskEdits.js").DeskEditsInput;
+  /** travel_desk_split (§25 B, option split): a choice per service; files (already stored) name their service. */
+  split?: {
+    items: Array<{ key: string; choice: string; reference?: string; reason?: string }>;
+    files?: Array<{ key: string; filename: string; s3Key: string; contentType?: string; size?: number }>;
+    note?: string;
+  };
 };
 
 /**
@@ -86,8 +95,17 @@ export const ACTION_RULES: Record<RequestAction, { who: string; from: string; in
   clarify: { who: "the current step's approver", from: "as approve", input: "question (required)" },
   answer: { who: "the requester", from: "pending, question open", input: "reply (required)" },
   acknowledge: { who: "a watcher of the request", from: "any state", input: "none" },
-  travel_desk_send: { who: "a travel admin named on the request", from: "approved, waiting for the travel desk", input: "none" },
+  travel_desk_send: {
+    who: "a travel admin named on the request",
+    from: "approved, waiting for the travel desk",
+    input: "none; with the edits option: an optional note, preference changes, added services, services not needed (with a reason)",
+  },
   travel_desk_booked: { who: "a travel admin named on the request", from: "approved, waiting for the travel desk", input: "booking reference (required), files (optional)" },
+  travel_desk_split: {
+    who: "a travel admin named on the request (option split)",
+    from: "approved, waiting for the travel desk",
+    input: "per service: booked by us (reference, files), send to Plumtrips, or not needed (reason)",
+  },
   withdraw: { who: "the requester (or Plumtrips staff)", from: "pending", input: "optional comment" },
 };
 
@@ -137,7 +155,8 @@ export async function performRequestAction(opts: {
     case "withdraw":
       return withdraw(opts.requestId, opts.workspaceId, actor, input);
     case "travel_desk_send":
-    case "travel_desk_booked": {
+    case "travel_desk_booked":
+    case "travel_desk_split": {
       const { travelDeskAction } = await import("./travelDeskPhase.js");
       return travelDeskAction(action, opts.requestId, opts.workspaceId, actor, input);
     }

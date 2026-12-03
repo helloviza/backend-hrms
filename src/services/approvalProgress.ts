@@ -197,6 +197,10 @@ export async function markRequestDone(opts: {
     attachmentNames: emailAtts.map((a) => a.filename || "attachment.pdf"),
     // Booked by the client's travel admin: from them under sender mode ACTOR; ops: the workspace sender.
     sender: byClient ? { name: adminName, email: adminEmail } : null,
+    // §25 B: who booked what, per service — only for requests with the per-service travel desk on.
+    ...(doc.workflow?.travelDesk?.options?.split || doc.workflow?.travelDesk?.options?.edits
+      ? { serviceRows: await import("./bookingDocuments.js").then((m) => m.serviceTableRows(doc)).catch(() => undefined) }
+      : {}),
   };
   const who = await recipientsFor("booking_done", ctx);
   const row = { by, userEmail: adminEmail, userName: adminName, ...staffActor };

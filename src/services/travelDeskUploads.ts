@@ -49,3 +49,35 @@ export async function storeDeskFiles(ar: AnyObj, files: any[] | undefined, creat
   }
   return out;
 }
+
+/* §25 B: the per-service split — up to 10 files, each named by a service key (fileKeys). */
+const splitUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_DESK_FILE_BYTES, files: 10 },
+  fileFilter: (_req, file, cb) => cb(null, DESK_FILE_TYPES.includes(String(file.mimetype || "").toLowerCase())),
+});
+
+export function deskSplitUploadMiddleware(req: AnyObj, res: any, next: any) {
+  return splitUpload.array("files", 10)(req as any, res, (err: any) => {
+    if (!err) return next();
+    const msg =
+      err?.code === "LIMIT_FILE_SIZE"
+        ? "Each file must be 10 MB or smaller."
+        : err?.code === "LIMIT_FILE_COUNT" || err?.code === "LIMIT_UNEXPECTED_FILE"
+        ? "Attach at most 10 files in all."
+        : "Upload failed.";
+    return res.status(400).json({ ok: false, error: msg, code: "UPLOAD_REFUSED" });
+  });
+}
+
+/** The split body: items (JSON string or array), fileKeys (JSON string or array), note. Null when unreadable. */
+export function splitBody(b: AnyObj): { items: any[]; fileKeys: string[]; note: string } | null {
+  try {
+    const items = typeof b?.items === "string" ? JSON.parse(b.items) : b?.items;
+    const fileKeys = b?.fileKeys === undefined || b?.fileKeys === "" ? [] : typeof b.fileKeys === "string" ? JSON.parse(b.fileKeys) : b.fileKeys;
+    if (!Array.isArray(items) || !Array.isArray(fileKeys)) return null;
+    return { items, fileKeys: fileKeys.map((k: any) => String(k ?? "")), note: typeof b?.note === "string" ? b.note : "" };
+  } catch {
+    return null;
+  }
+}

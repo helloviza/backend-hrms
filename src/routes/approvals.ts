@@ -27,7 +27,9 @@ import {
   staffQueueFilter,
   CLIENT_DESK,
 } from "../services/travelDeskPhase.js";
-import { deskUploadMiddleware, storeDeskFiles } from "../services/travelDeskUploads.js";
+import { deskUploadMiddleware, deskSplitUploadMiddleware, storeDeskFiles, splitBody } from "../services/travelDeskUploads.js";
+import { checkSplit } from "../services/travelDeskEdits.js";
+import { withItemKeys } from "../services/requestItems.js";
 import { notifySafely } from "../services/approvalEmails/dispatch.js";
 import { listEmailFailures } from "../services/emailOutbox.js";
 
@@ -685,7 +687,8 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
       status: isSelfApproval ? "approved" : "pending",
       adminState: isSelfApproval ? (selfToDesk ? "client_desk" : "pending") : undefined,
       stage: !isSelfApproval ? "REQUEST_RAISED" : isDirectFlow ? "REQUEST_APPROVED" : "PROPOSAL_PENDING",
-      cartItems,
+      // Service keys only under an approval workflow; without one a service's key is its position.
+      cartItems: workflowBuilt ? withItemKeys(cartItems) : cartItems,
       comments: comments ? String(comments) : undefined,
 
       ...(isSelfApproval
@@ -1189,7 +1192,8 @@ router.put("/requests/:id", requireAuth, async (req: AnyObj, res, next) => {
     }
 
     const hadOptionRefs = cartHasOptionRefs(doc.cartItems);
-    doc.cartItems = prepared.cartItems;
+    // Each service keeps its key (services/requestItems.ts) when the client sends it back.
+    doc.cartItems = doc.workflow ? withItemKeys(prepared.cartItems, doc.cartItems || []) : prepared.cartItems;
     if (typeof comments === "string") doc.comments = comments;
 
     doc.history = Array.isArray(doc.history) ? doc.history : [];
@@ -1435,6 +1439,14 @@ const deskActor = (req: AnyObj) => ({
   via: "app" as const,
 });
 
+/** §25 A: the travel admin's edits from a request body (the service validates them). */
+const deskEditsOf = (b: AnyObj) => ({
+  note: typeof b?.note === "string" ? b.note : undefined,
+  changes: Array.isArray(b?.changes) ? b.changes : undefined,
+  added: Array.isArray(b?.added) ? b.added : undefined,
+  notNeeded: Array.isArray(b?.notNeeded) ? b.notNeeded : undefined,
+});
+
 const sendDecisionError = (res: any, e: any) => res.status(e.status).json({ error: e.message, code: e.code || undefined });
 
 router.get("/client-desk/me", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
@@ -1457,7 +1469,7 @@ router.put("/requests/:id/travel-desk/send", requireAuth, requireWorkspace, asyn
     const id = String(req.params.id || "");
     if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
     try {
-      const out = await performRequestAction({ requestId: id, workspaceId: req.workspaceObjectId, action: "travel_desk_send", actor: deskActor(req) });
+      const out = await performRequestAction({ requestId: id, workspaceId: req.workspaceObjectId, action: "travel_desk_send", actor: deskActor(req), input: { desk: deskEditsOf(req.body) } });
       return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
     } catch (e) {
       if (e instanceof DecisionError) return sendDecisionError(res, e);
@@ -1504,6 +1516,45 @@ router.post(
     }
   },
 );
+
+/**
+ * §25 B: POST /requests/:id/travel-desk/split (multipart) — per service:
+ * booked by us (reference + files), send to Plumtrips, or not needed.
+ *   items     JSON [{ key, choice: "booked" | "send" | "not_needed", reference?, reason? }]
+ *   fileKeys  JSON [key, …] — the service each uploaded file (files[i]) is for
+ *   note      optional note for Plumtrips
+ * Refused before any file is stored (who, state, every choice).
+ */
+router.post("/requests/:id/travel-desk/split", requireAuth, requireWorkspace, deskSplitUploadMiddleware, async (req: AnyObj, res, next) => {
+  try {
+    const id = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+    const parsed = splitBody(req.body);
+    if (!parsed) return res.status(400).json({ error: "The choices could not be read", code: "INVALID_SPLIT" });
+    const actor = deskActor(req);
+    const base = { requestId: id, workspaceId: req.workspaceObjectId, action: "travel_desk_split" as const, actor };
+    try {
+      const ar: any = await ApprovalRequest.findOne({ _id: id, workspaceId: req.workspaceObjectId }).lean();
+      if (!ar) return res.status(404).json({ error: "Request not found", code: "NOT_FOUND" });
+      const uploads = Array.isArray(req.files) ? (req.files as any[]) : [];
+      if (uploads.length !== parsed.fileKeys.length) return res.status(400).json({ error: "Say which service each file is for", code: "INVALID_SPLIT" });
+      // Who / state refusals come from the action itself (no file stored); then every choice.
+      if (!isDeskAdmin(ar, actor.email) || String(ar.adminState) !== CLIENT_DESK) {
+        await performRequestAction({ ...base, input: { split: { items: parsed.items } } });
+      }
+      checkSplit(ar, parsed.items, parsed.fileKeys);
+      const stored = await storeDeskFiles(ar, uploads, actor.userId);
+      const files = stored.map((f, i) => ({ ...f, key: parsed.fileKeys[i] }));
+      const out = await performRequestAction({ ...base, input: { split: { items: parsed.items, files, note: parsed.note } } });
+      return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
+    } catch (e) {
+      if (e instanceof DecisionError) return sendDecisionError(res, e);
+      throw e;
+    }
+  } catch (err) {
+    next(err);
+  }
+});
 
 /* ────────────────────────────────────────────────────────────────
  * Admin: queues (READ)
@@ -2277,9 +2328,9 @@ router.put("/requests/:id/resubmit", requireAuth, requireWorkspace, requireTrave
           workspaceId: req.workspaceObjectId,
           requestId: id,
         });
-        setFields.cartItems = preparedResubmit.cartItems;
+        setFields.cartItems = doc.workflow ? withItemKeys(preparedResubmit.cartItems, storedCart) : preparedResubmit.cartItems;
       } else {
-        setFields.cartItems = withTravellers;
+        setFields.cartItems = doc.workflow ? withItemKeys(withTravellers, storedCart) : withTravellers;
       }
     } catch (e) {
       if (e instanceof TravellerError) return sendTravellerError(res, e);

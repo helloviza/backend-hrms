@@ -120,6 +120,11 @@ const ApprovalWorkflowVersionSchema = new Schema<IApprovalWorkflowVersion>(
     travelDesk: {
       enabled: { type: Boolean, default: false },
       adminEmails: { type: [String], default: [] },
+      // §25: per-service travel desk options (off by default).
+      options: {
+        edits: { type: Boolean, default: false },
+        split: { type: Boolean, default: false },
+      },
     },
 
     createdBy: { type: ActorSchema, required: true },

@@ -522,7 +522,7 @@ describe("P3 travel desk", () => {
 
   it("config: enabled needs a travel admin; defaults to email.travelAdminEmails", () => {
     expect(() => sanitizeWorkflowConfig({ ...BASE, email: { travelAdminEmails: [] }, travelDesk: { enabled: true } })).toThrow(/name at least one travel admin/);
-    expect(sanitizeWorkflowConfig({ ...BASE, travelDesk: { enabled: true } }).travelDesk).toEqual({ enabled: true, adminEmails: [TA.email] });
+    expect(sanitizeWorkflowConfig({ ...BASE, travelDesk: { enabled: true } }).travelDesk).toEqual({ enabled: true, adminEmails: [TA.email], options: { edits: false, split: false } });
   });
 });
 
@@ -717,7 +717,7 @@ describe("P6 one-time action links (travel desk email)", () => {
     expect(ta).not.toBe(ta2);
     expect(taBooked).toBe(ta);
     const row: any = await col("actiontokens").findOne({ _id: ta as any });
-    expect(row).toMatchObject({ step: "travel_desk", email: TA.email, userId: TA.sub, actions: ["travel_desk_send", "travel_desk_booked"], usedAt: null });
+    expect(row).toMatchObject({ step: "travel_desk", email: TA.email, userId: TA.sub, actions: ["travel_desk_send", "travel_desk_booked", "travel_desk_split"], usedAt: null });
     expect(String(row.requestId)).toBe(String(id));
     const hours = (new Date(row.expiresAt).getTime() - Date.now()) / 3600_000;
     expect(hours).toBeGreaterThan(71);
@@ -809,5 +809,401 @@ describe("P6 one-time action links (travel desk email)", () => {
     expect(parseActionPayload(`ra.${t}.b`)).toEqual({ token: t, action: "travel_desk_booked" });
     expect(parseActionPayload(`ra.${t}.z`)).toBeNull();
     expect(parseActionPayload("ra.short.s")).toBeNull();
+  });
+});
+
+/* ───────────────────────── §25 C ───────────────────────── */
+
+describe("§25 C per-service options and the queue's per-service data", () => {
+  const PER = (options: any, extra: any = {}) => ({ ...DESK, completion: "ALL_SERVICES_BOOKED", travelDesk: { enabled: true, adminEmails: [TA.email], options }, ...extra });
+
+  beforeEach(async () => {
+    await col("customerworkspaces").insertOne({ _id: HOUSE, customerId: "PLUMTRIPS-HOUSE", name: "Plumtrips", status: "ACTIVE", config: { features: {} } } as any);
+    await col("userpermissions").insertOne({
+      userId: OPS.sub, email: OPS.email, workspaceId: String(HOUSE), universe: "STAFF", status: "active", source: "manual",
+      level: { code: "L1", name: "Employee", designation: "" }, modules: { adminQueue: { access: "FULL", scope: "ALL" } },
+    } as any);
+    await col("users").insertOne({ _id: oidOf(OPS), email: OPS.email, firstName: "Ops", lastName: "Person", roles: ["EMPLOYEE"], status: "ACTIVE" } as any);
+  });
+
+  it("config: off by default; split needs ALL_SERVICES_BOOKED; either needs the travel desk on", () => {
+    expect(sanitizeWorkflowConfig(DESK).travelDesk.options).toEqual({ edits: false, split: false });
+    expect(sanitizeWorkflowConfig(PER({ edits: true, split: true })).travelDesk.options).toEqual({ edits: true, split: true });
+    expect(() => sanitizeWorkflowConfig(PER({ split: true }, { completion: "FIRST_BOOKING" }))).toThrow(/split: needs completion ALL_SERVICES_BOOKED/);
+    expect(() => sanitizeWorkflowConfig({ ...BASE, travelDesk: { enabled: false, options: { edits: true } } })).toThrow(/turn the travel desk on first/);
+    expect(() => sanitizeWorkflowConfig(PER({ edits: "yes" }))).toThrow(/options.edits: must be true or false/);
+  });
+
+  it("the request's snapshot carries the options only when one is on (plain desks unchanged)", async () => {
+    await publish(PER({ edits: true, split: false }));
+    const on = await approvedToDesk();
+    expect((await getReq(on)).workflow.travelDesk).toEqual({ enabled: true, adminEmails: [TA.email], options: { edits: true, split: false } });
+    await publish(DESK);
+    const plain = await approvedToDesk();
+    expect((await getReq(plain)).workflow.travelDesk).toEqual({ enabled: true, adminEmails: [TA.email] });
+  });
+
+  it("staff rows: the snapshot, each service's key, and each booking's service + handler", async () => {
+    await publish(PER({ edits: true, split: true }));
+    const id = await approvedToDesk();
+    await as(request(app).put(`/api/approvals/requests/${id}/travel-desk/send`), TA).send({});
+    const ar = await getReq(id);
+    const key = ar.cartItems[0].itemKey;
+    expect(key).toMatch(/^s[0-9a-f]{10}$/);
+    await col("manualbookings").insertOne({
+      source: "ADMIN_QUEUE", sourceBookingId: ar._id, sourceItemKey: key, type: "FLIGHT", status: "WIP", bookingRef: "MB-QC1",
+      assignPersonName: "Ops Person", isActive: true, workspaceId: "x", createdAt: new Date(),
+    } as any);
+    const r = await asStaff(request(app).get("/api/approvals/admin/approved?adminState=any&includeClosed=1"));
+    const row = (r.body.rows || []).find((x: any) => String(x._id) === String(id));
+    expect(row.workflow.travelDesk.options).toEqual({ edits: true, split: true });
+    expect(row.cartItems[0].itemKey).toBe(key);
+    expect(row._bookings[0]).toMatchObject({ bookingRef: "MB-QC1", sourceItemKey: key, assignPersonName: "Ops Person", status: "WIP" });
+  });
+});
+
+/* ───────────────────────── §25 A ───────────────────────── */
+
+describe("§25 A travel admin: note, preferences, added service, not needed (on Send to Plumtrips)", () => {
+  const EDITS = { ...DESK, completion: "ALL_SERVICES_BOOKED", travelDesk: { enabled: true, adminEmails: [TA.email], options: { edits: true, split: false } } };
+  const trav = [{ kind: "manual", firstName: "Asha", lastName: "Rao" }];
+  const hotelA = { type: "hotel", title: "Delhi hotel", qty: 1, price: 0, meta: { city: "Delhi", travelScope: "domestic", checkIn: "2027-03-12", checkOut: "2027-03-14", rooms: 1, adults: 1, starRating: "3 Star", travellers: trav } };
+  const cabA = { type: "cab", title: "Airport → hotel", qty: 1, price: 0, meta: { city: "Delhi", travelScope: "domestic", tripType: "oneway", pickup: "DEL T1", drop: "Aerocity", pickupDate: "2027-03-12", pickupTime: "10:30", travellers: trav } };
+
+  beforeEach(async () => {
+    await col("customerworkspaces").insertOne({ _id: HOUSE, customerId: "PLUMTRIPS-HOUSE", name: "Plumtrips", status: "ACTIVE", config: { features: {} } } as any);
+  });
+
+  /** Flight + hotel, approved by the project lead, waiting at the desk. */
+  async function twoServicesAtDesk() {
+    await col("travellerprofiles").updateOne({ claimedBy: oidOf(EMP) }, { $set: { projectLeadId: oidOf(PL) } });
+    const sub = await as(request(app).post("/api/approvals/requests"), EMP).send({ cartItems: [flight, hotelA] });
+    expect(sub.status, JSON.stringify(sub.body)).toBe(200);
+    const id = sub.body.request._id;
+    expect((await act(id, PL, "approved")).status).toBe(200);
+    expect((await getReq(id)).adminState).toBe("client_desk");
+    mails.length = 0;
+    return id;
+  }
+  const send = (id: any, body: any) => as(request(app).put(`/api/approvals/requests/${id}/travel-desk/send`), TA).send(body);
+
+  it("option off: edits are refused (nothing changes); a plain send works as before", async () => {
+    await publish({ ...EDITS, travelDesk: { enabled: true, adminEmails: [TA.email] } });
+    const id = await twoServicesAtDesk();
+    const r = await send(id, { note: "Prefer morning flights" });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("EDITS_NOT_ENABLED");
+    expect((await getReq(id)).adminState).toBe("client_desk");
+    expect((await send(id, {})).status).toBe(200);
+  });
+
+  it("note + a preference + an added cab + a service not needed: stored beside the requester's values, in the history and the emails", async () => {
+    await publish(EDITS);
+    const id = await twoServicesAtDesk();
+    const before = await getReq(id);
+    const [fKey, hKey] = before.cartItems.map((i: any) => i.itemKey);
+    const r = await send(id, {
+      note: "Client meeting moved to 11 am; please book close to Aerocity.",
+      changes: [{ key: hKey, preferences: { starRating: "5 Star", locationPreference: "Aerocity" } }],
+      added: [cabA],
+      notNeeded: [{ key: fKey, reason: "Travelling by company car" }],
+    });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const ar = await getReq(id);
+    expect(["pending", "assigned"]).toContain(ar.adminState);
+    expect(ar.meta.travelDesk).toMatchObject({ state: "SENT", note: "Client meeting moved to 11 am; please book close to Aerocity." });
+    // The requester's values stay; the travel desk's sit beside them.
+    expect(ar.cartItems[1].meta.starRating).toBe("3 Star");
+    expect(ar.cartItems[1].meta.deskPreferences).toEqual({ starRating: "5 Star", locationPreference: "Aerocity" });
+    expect(ar.cartItems).toHaveLength(3);
+    expect(ar.cartItems[2]).toMatchObject({ type: "cab", itemKey: expect.stringMatching(/^s[0-9a-f]{10}$/), meta: expect.objectContaining({ addedBy: expect.objectContaining({ email: TA.email, name: "Tara Admin" }) }) });
+    expect(ar.meta.services[fKey]).toMatchObject({ status: "NOT_NEEDED", reason: "Travelling by company car", via: "travel_desk" });
+    expect(ar.cartItems[0].itemKey).toBe(fKey); // never deleted
+    const h = ar.history.at(-1);
+    expect(h.action).toBe("travel_desk_sent");
+    expect(h.comment).toMatch(/Note: Client meeting moved.*Star rating: 5 Star.*Added: Cab.*Not needed: Flight · BLR → BOM — Travelling by company car/);
+    const ops = mails.find((m) => /^(New case|Unassigned)/.test(String(m.subject)))!;
+    expect(String(ops.html)).toMatch(/Travel desk note/);
+    expect(String(ops.html)).toMatch(/Star rating: 5 Star/);
+    expect(String(ops.html)).toMatch(/Added: Cab/);
+    expect(String(mailsTo(EMP.email).find((m) => /^Sent to Plumtrips/.test(String(m.subject)))!.html)).toMatch(/Client meeting moved to 11 am/);
+    expect(String(mailsTo(RM.email)[0].html)).toMatch(/Travel desk changes/);
+    // Completion counts the not-needed flight: hotel + cab booked = done.
+    const { serviceCoverage } = await import("../services/bookingDocuments.js");
+    await col("manualbookings").insertMany([
+      { source: "ADMIN_QUEUE", sourceBookingId: ar._id, sourceItemKey: hKey, type: "HOTEL", status: "CONFIRMED", isActive: true },
+      { source: "ADMIN_QUEUE", sourceBookingId: ar._id, sourceItemKey: ar.cartItems[2].itemKey, type: "CAB", status: "CONFIRMED", isActive: true },
+    ] as any[]);
+    const cover = await serviceCoverage(ar, {});
+    expect(cover.missing).toEqual([]);
+    expect(cover.lines.map((l: any) => l.state)).toEqual(["NOT_NEEDED", "BOOKED", "BOOKED"]);
+  });
+
+  it("refused with nothing changed: a field it can't set, a service not on the request, every service not needed, a bad added service", async () => {
+    await publish(EDITS);
+    const id = await twoServicesAtDesk();
+    const [fKey, hKey] = (await getReq(id)).cartItems.map((i: any) => i.itemKey);
+    const cases: Array<[any, string]> = [
+      [{ changes: [{ key: hKey, preferences: { price: "100" } }] }, "INVALID_PREFERENCE"],
+      [{ changes: [{ key: "s0000000000", preferences: { notes: "x" } }] }, "ITEM_NOT_ON_REQUEST"],
+      [{ notNeeded: [{ key: fKey, reason: "no" }] }, "REASON_REQUIRED"],
+      [{ notNeeded: [{ key: fKey, reason: "Not going" }, { key: hKey, reason: "Not going" }] }, "NOTHING_TO_SEND"],
+      [{ added: [{ type: "hotel", meta: { city: "" } }] }, ""],
+      [{ note: "x".repeat(1001) }, "NOTE_TOO_LONG"],
+    ];
+    for (const [body, code] of cases) {
+      const r = await send(id, body);
+      expect(r.status, JSON.stringify(body)).toBe(400);
+      if (code) expect(r.body.code).toBe(code);
+    }
+    const ar = await getReq(id);
+    expect(ar.adminState).toBe("client_desk");
+    expect(ar.cartItems).toHaveLength(2);
+    expect(ar.meta.services).toBeUndefined();
+    expect(mails).toHaveLength(0);
+  });
+
+  it("the one-time link carries the same edits; its page lists the services (no prices)", async () => {
+    await publish(EDITS);
+    const id = await twoServicesAtDesk();
+    // The approval issued the links; take Tara's.
+    const tok: any = await col("actiontokens").findOne({ email: TA.email, requestId: new mongoose.Types.ObjectId(String(id)) });
+    const view = await request(app).get(`/api/public/action-links/${tok._id}`);
+    expect(view.body.link.edits).toBe(true);
+    expect(view.body.link.services.map((s: any) => [s.type, s.label])).toEqual([
+      ["FLIGHT", "Flight · BLR → BOM · 2027-03-12"],
+      ["HOTEL", "Hotel · Delhi · 2027-03-12"],
+    ]);
+    expect(view.body.link.services[1].preferences).toEqual({ starRating: "3 Star" });
+    const hKey = view.body.link.services[1].key;
+    const r = await request(app).post(`/api/public/action-links/${tok._id}`).send({ action: "send", note: "By link", changes: [{ key: hKey, preferences: { mealPlan: "Breakfast" } }] });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const ar = await getReq(id);
+    expect(ar.meta.travelDesk.note).toBe("By link");
+    expect(ar.cartItems[1].meta.deskPreferences).toEqual({ mealPlan: "Breakfast" });
+    expect(ar.history.at(-1)).toMatchObject({ action: "email_travel_desk_sent" });
+  });
+});
+
+/* ───────────────────────── §25 B ───────────────────────── */
+
+describe("§25 B per-service split: booked by us / send to Plumtrips / not needed", () => {
+  const SPLIT = { ...DESK, completion: "ALL_SERVICES_BOOKED", travelDesk: { enabled: true, adminEmails: [TA.email], options: { edits: true, split: true } } };
+  const trav = [{ kind: "manual", firstName: "Asha", lastName: "Rao" }];
+  const hotelB = { type: "hotel", title: "Delhi hotel", qty: 1, price: 0, meta: { city: "Delhi", travelScope: "domestic", checkIn: "2027-03-12", checkOut: "2027-03-14", rooms: 1, adults: 1, travellers: trav } };
+  const cabB = { type: "cab", title: "Airport → hotel", qty: 1, price: 0, meta: { city: "Delhi", travelScope: "domestic", tripType: "oneway", pickup: "DEL T1", drop: "Aerocity", pickupDate: "2027-03-12", pickupTime: "10:30", travellers: trav } };
+
+  beforeEach(async () => {
+    s3.clear();
+    await col("customerworkspaces").insertOne({ _id: HOUSE, customerId: "PLUMTRIPS-HOUSE", name: "Plumtrips", status: "ACTIVE", config: { features: {} } } as any);
+    await col("userpermissions").insertOne({
+      userId: OPS.sub, email: OPS.email, workspaceId: String(HOUSE), universe: "STAFF", status: "active", source: "manual",
+      level: { code: "L1", name: "Employee", designation: "" }, modules: { adminQueue: { access: "FULL", scope: "ALL" } },
+    } as any);
+    await col("users").insertOne({ _id: oidOf(OPS), email: OPS.email, firstName: "Ops", lastName: "Person", roles: ["EMPLOYEE"], status: "ACTIVE" } as any);
+    await publish(SPLIT);
+  });
+
+  async function threeAtDesk() {
+    await col("travellerprofiles").updateOne({ claimedBy: oidOf(EMP) }, { $set: { projectLeadId: oidOf(PL) } });
+    const sub = await as(request(app).post("/api/approvals/requests"), EMP).send({ cartItems: [flight, hotelB, cabB] });
+    expect(sub.status, JSON.stringify(sub.body)).toBe(200);
+    const id = sub.body.request._id;
+    expect((await act(id, PL, "approved")).status).toBe(200);
+    const keys = (await getReq(id)).cartItems.map((i: any) => i.itemKey);
+    mails.length = 0;
+    return { id, keys };
+  }
+  const split = (id: any, items: any[], files: Array<[string, string]> = [], note = "") => {
+    let r = as(request(app).post(`/api/approvals/requests/${id}/travel-desk/split`), TA).field("items", JSON.stringify(items)).field("fileKeys", JSON.stringify(files.map(([k]) => k)));
+    if (note) r = r.field("note", note);
+    for (const [, name] of files) r = r.attach("files", Buffer.from(`%PDF ${name}`), { filename: name, contentType: "application/pdf" });
+    return r;
+  };
+
+  it("mixed: the flight booked by us, the hotel sent, the cab not needed — ops gets only the hotel; its booking completes it; the closure lists who booked what", async () => {
+    const { id, keys } = await threeAtDesk();
+    const [f, h, c] = keys;
+    const r = await split(id, [
+      { key: f, choice: "booked", reference: "6E-SPLIT1" },
+      { key: h, choice: "send" },
+      { key: c, choice: "not_needed", reason: "Office car" },
+    ], [[f, "eticket.pdf"]], "Hotel near the office please");
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    let ar = await getReq(id);
+    expect(["pending", "assigned"]).toContain(ar.adminState);
+    expect(ar.meta.travelDesk).toMatchObject({ state: "SENT", split: true, note: "Hotel near the office please" });
+    expect(ar.meta.services[f]).toMatchObject({ status: "CLIENT_BOOKED", reference: "6E-SPLIT1", by: expect.objectContaining({ name: "Tara Admin" }) });
+    expect(ar.meta.services[c]).toMatchObject({ status: "NOT_NEEDED", reason: "Office car" });
+    expect(ar.meta.services[h]).toBeUndefined();
+    expect(ar.meta.bookingDocuments).toEqual([expect.objectContaining({ filename: "eticket.pdf", itemKey: f, manualBookingId: "travel-desk", source: "TRAVEL_DESK" })]);
+    expect(ar.history.at(-1)).toMatchObject({ action: "travel_desk_split", comment: expect.stringMatching(/Booked by the travel desk: Flight · BLR → BOM — 6E-SPLIT1; Sent to Plumtrips: Hotel · Delhi; Not needed: Cab · Delhi — Office car/) });
+    // In the ops queue (staff lists), with only the hotel to book.
+    const { serviceCoverage, syncRequestFromManualBooking } = await import("../services/bookingDocuments.js");
+    expect((await serviceCoverage(ar, {})).missingKeys).toEqual([h]);
+    expect(String(mails.find((m) => /^(New case|Unassigned)/.test(String(m.subject)))!.html)).toMatch(/Sent to Plumtrips: Hotel · Delhi/);
+    // Ops books the hotel → complete, closure with the table and both files.
+    await col("approvalrequests").updateOne({ _id: ar._id }, { $set: { stage: "BOOKING_IN_PROGRESS", adminState: "in_progress" } });
+    const bookingId = new mongoose.Types.ObjectId();
+    const booking = {
+      _id: bookingId, source: "ADMIN_QUEUE", sourceBookingId: ar._id, sourceItemKey: h, type: "HOTEL", status: "CONFIRMED", isActive: true, bookingRef: "MB-HTL1", supplierName: "Taj",
+      attachments: [{ _id: new mongoose.Types.ObjectId(), type: "voucher", originalFilename: "voucher.pdf", s3Key: "test/voucher.pdf", mimeType: "application/pdf" }],
+    };
+    await col("manualbookings").insertOne(booking as any);
+    mails.length = 0;
+    const out = await syncRequestFromManualBooking(booking, { sub: OPS.sub, email: OPS.email, name: "Ops Person" });
+    expect(out).toBe("completed");
+    ar = await getReq(id);
+    expect(ar.stage).toBe("COMPLETED");
+    expect(ar.meta.bookingDocuments.map((d: any) => d.filename).sort()).toEqual(["eticket.pdf", "voucher.pdf"]);
+    const done = mails.find((m) => /Your Booking has been Processed/.test(String(m.subject)))!;
+    const html = String(done.html);
+    expect(html).toMatch(/Who booked what/);
+    expect(html).toMatch(/Booked by StatusNeo&#39;s travel desk \(Tara Admin, 6E-SPLIT1\)|Booked by StatusNeo's travel desk \(Tara Admin, 6E-SPLIT1\)/);
+    expect(html).toMatch(/Booked by Plumtrips \(MB-HTL1, Taj\)/);
+    expect(html).toMatch(/Not needed — Office car/);
+    expect((done.attachments || []).map((a: any) => a.filename).sort()).toEqual(["eticket.pdf", "voucher.pdf"]);
+  });
+
+  it("nothing sent: all booked by us (or not needed) — complete now, not in any staff queue, closure lists each service", async () => {
+    const { id, keys } = await threeAtDesk();
+    const [f, h, c] = keys;
+    const r = await split(id, [
+      { key: f, choice: "booked", reference: "PNR-A" },
+      { key: h, choice: "booked", reference: "HTL-B" },
+      { key: c, choice: "not_needed", reason: "Office car" },
+    ], [[f, "ticket.pdf"], [h, "voucher.pdf"]]);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const ar = await getReq(id);
+    expect(ar).toMatchObject({ stage: "COMPLETED", adminState: "done" });
+    expect(ar.meta.travelDesk).toMatchObject({ state: "BOOKED", reference: "PNR-A, HTL-B" });
+    expect(await staffListIds()).not.toContain(String(id));
+    const done = mails.find((m) => /Your Booking has been Processed/.test(String(m.subject)))!;
+    expect(done.attachments).toHaveLength(2);
+    expect(String(done.html)).toMatch(/Who booked what/);
+    expect(String(done.html)).toMatch(/Not needed — Office car/);
+    expect(await col("travelbookings").countDocuments({ reference: ar._id })).toBe(0);
+  });
+
+  it("refused before any file is stored: option off, a missing choice, no reference, a file for a sent service, everything not needed", async () => {
+    const { id, keys } = await threeAtDesk();
+    const [f, h, c] = keys;
+    const all = (over: any = {}) => [{ key: f, choice: "booked", reference: "X" }, { key: h, choice: "send" }, { key: c, choice: "send" }].map((x) => ({ ...x, ...(over[x.key] || {}) }));
+    const cases: Array<[any[], Array<[string, string]>, string]> = [
+      [[{ key: f, choice: "send" }, { key: h, choice: "send" }], [], "CHOICE_REQUIRED"],
+      [all({ [f]: { reference: "" } }), [], "REFERENCE_REQUIRED"],
+      [all(), [[h, "x.pdf"]], "FILE_NOT_FOR_BOOKED"],
+      [[{ key: f, choice: "not_needed", reason: "no trip" }, { key: h, choice: "not_needed", reason: "no trip" }, { key: c, choice: "not_needed", reason: "no trip" }], [], "NOTHING_TO_SEND"],
+      [[...all(), { key: "s0000000000", choice: "send" }], [], "ITEM_NOT_ON_REQUEST"],
+    ];
+    for (const [items, files, code] of cases) {
+      const r = await split(id, items, files);
+      expect(r.status, code).toBe(400);
+      expect(r.body.code).toBe(code);
+    }
+    expect(s3.size).toBe(0);
+    expect((await getReq(id)).adminState).toBe("client_desk");
+    await publish({ ...SPLIT, travelDesk: { enabled: true, adminEmails: [TA.email], options: { edits: true, split: false } } });
+    const two = await threeAtDesk();
+    const off = await split(two.id, two.keys.map((k: string) => ({ key: k, choice: "send" })));
+    expect(off.body.code).toBe("SPLIT_NOT_ENABLED");
+  });
+
+  it("the one-time link can split too (links issued before split also work); only the travel admin", async () => {
+    const { id, keys } = await threeAtDesk();
+    const tok: any = await col("actiontokens").findOne({ email: TA.email, requestId: new mongoose.Types.ObjectId(String(id)) });
+    const view = await request(app).get(`/api/public/action-links/${tok._id}`);
+    expect(view.body.link).toMatchObject({ split: true, actions: ["send", "booked", "split"] });
+    // An older link (send + booked only) may split.
+    await col("actiontokens").updateOne({ _id: tok._id }, { $set: { actions: ["travel_desk_send", "travel_desk_booked"] } });
+    const r = await request(app)
+      .post(`/api/public/action-links/${tok._id}`)
+      .field("action", "split")
+      .field("items", JSON.stringify([{ key: keys[0], choice: "booked", reference: "LINK-1" }, { key: keys[1], choice: "send" }, { key: keys[2], choice: "send" }]))
+      .field("fileKeys", JSON.stringify([keys[0]]))
+      .attach("files", Buffer.from("%PDF link"), { filename: "link.pdf", contentType: "application/pdf" });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const ar = await getReq(id);
+    expect(ar.meta.services[keys[0]]).toMatchObject({ status: "CLIENT_BOOKED", reference: "LINK-1" });
+    expect(ar.history.at(-1).action).toBe("email_travel_desk_split");
+    const other = await as(request(app).post(`/api/approvals/requests/${id}/travel-desk/split`), PL).field("items", "[]").field("fileKeys", "[]");
+    expect(other.status).toBe(403);
+  });
+});
+
+/* ───────────────────────── §25 D ───────────────────────── */
+
+describe("§25 D the project lead sees the travel desk's edits", () => {
+  const OPT = (options: any) => ({ ...DESK, completion: "ALL_SERVICES_BOOKED", travelDesk: { enabled: true, adminEmails: [TA.email], options } });
+  const trav = [{ kind: "manual", firstName: "Asha", lastName: "Rao" }];
+  const hotelD = { type: "hotel", title: "Delhi hotel", qty: 1, price: 0, meta: { city: "Delhi", travelScope: "domestic", checkIn: "2027-03-12", checkOut: "2027-03-14", rooms: 1, adults: 1, starRating: "3 Star", travellers: trav } };
+  const cabD = { type: "cab", meta: { city: "Delhi", pickup: "DEL T1", drop: "Aerocity", pickupDate: "2027-03-12", pickupTime: "10:30", tripType: "oneway", travelScope: "domestic" } };
+
+  beforeEach(async () => {
+    s3.clear();
+    await col("customerworkspaces").insertOne({ _id: HOUSE, customerId: "PLUMTRIPS-HOUSE", name: "Plumtrips", status: "ACTIVE", config: { features: {} } } as any);
+  });
+  async function atDesk() {
+    await col("travellerprofiles").updateOne({ claimedBy: oidOf(EMP) }, { $set: { projectLeadId: oidOf(PL) } });
+    const sub = await as(request(app).post("/api/approvals/requests"), EMP).send({ cartItems: [flight, hotelD] });
+    expect(sub.status, JSON.stringify(sub.body)).toBe(200);
+    const id = sub.body.request._id;
+    expect((await act(id, PL, "approved")).status).toBe(200);
+    mails.length = 0;
+    return { id, keys: (await getReq(id)).cartItems.map((i: any) => i.itemKey) };
+  }
+
+  it("send with edits: the project lead gets the FYI with the note and every change", async () => {
+    await publish(OPT({ edits: true, split: false }));
+    const { id, keys } = await atDesk();
+    const r = await as(request(app).put(`/api/approvals/requests/${id}/travel-desk/send`), TA).send({
+      note: "Moved to 11 am",
+      changes: [{ key: keys[1], preferences: { starRating: "5 Star" } }],
+      added: [cabD],
+      notNeeded: [{ key: keys[0], reason: "Company car" }],
+    });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const toPl = mailsTo(PL.email);
+    expect(toPl.map((m) => m.subject)).toEqual([expect.stringMatching(/^FYI: Esha Employee's travel request was sent to Plumtrips — /)]);
+    const html = String(toPl[0].html);
+    expect(html).toMatch(/You approved this request/);
+    expect(html).toMatch(/Moved to 11 am/);
+    expect(html).toMatch(/Star rating: 5 Star/);
+    expect(html).toMatch(/Added: Cab · Delhi/);
+    expect(html).toMatch(/Not needed: Flight · BLR → BOM — Company car/);
+    expect(toPl[0].to).toEqual(PL.email);
+  });
+
+  it("split: the project lead gets the FYI too; the closure table marks the added service and the changed preferences", async () => {
+    await publish(OPT({ edits: true, split: true }));
+    const { id, keys } = await atDesk();
+    // Edits first? A split is its own action: here the travel admin books the flight and sends the hotel.
+    const r = await as(request(app).post(`/api/approvals/requests/${id}/travel-desk/split`), TA)
+      .field("items", JSON.stringify([{ key: keys[0], choice: "booked", reference: "6E-D1" }, { key: keys[1], choice: "send" }]))
+      .field("fileKeys", "[]");
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(mailsTo(PL.email).map((m) => m.subject)).toEqual([expect.stringMatching(/was sent to Plumtrips/)]);
+    expect(String(mailsTo(PL.email)[0].html)).toMatch(/Booked by the travel desk: Flight · BLR → BOM — 6E-D1/);
+    // The closure table: an added service and changed preferences (set directly, as a send with edits leaves them).
+    const ar = await getReq(id);
+    await col("approvalrequests").updateOne({ _id: ar._id }, { $set: { "cartItems.1.meta.deskPreferences": { starRating: "5 Star" }, stage: "BOOKING_IN_PROGRESS", adminState: "in_progress" } } as any);
+    await col("approvalrequests").updateOne({ _id: ar._id }, { $push: { cartItems: { type: "cab", itemKey: "sadded00001", meta: { city: "Delhi", addedBy: { name: "Tara Admin" } } } } } as any);
+    await col("manualbookings").insertMany([
+      { source: "ADMIN_QUEUE", sourceBookingId: ar._id, sourceItemKey: keys[1], type: "HOTEL", status: "CONFIRMED", isActive: true, bookingRef: "MB-H", supplierName: "Taj" },
+      { source: "ADMIN_QUEUE", sourceBookingId: ar._id, sourceItemKey: "sadded00001", type: "CAB", status: "CONFIRMED", isActive: true, bookingRef: "MB-C" },
+    ] as any[]);
+    const { serviceTableRows } = await import("../services/bookingDocuments.js");
+    expect(await serviceTableRows(await getReq(id))).toEqual([
+      { label: "Flight · BLR → BOM", text: "Booked by StatusNeo's travel desk (Tara Admin, 6E-D1)" },
+      { label: "Hotel · Delhi", text: "Booked by Plumtrips (MB-H, Taj). Travel desk changed: Star rating: 3 Star → 5 Star" },
+      { label: "Cab · Delhi (added by travel desk)", text: "Booked by Plumtrips (MB-C)" },
+    ]);
+  });
+
+  it("options off: no FYI to the project lead (a plain travel desk stays as it was)", async () => {
+    await publish(OPT({ edits: false, split: false }));
+    const { id } = await atDesk();
+    expect((await as(request(app).put(`/api/approvals/requests/${id}/travel-desk/send`), TA).send({})).status).toBe(200);
+    expect(mailsTo(PL.email)).toHaveLength(0);
   });
 });

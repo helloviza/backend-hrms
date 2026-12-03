@@ -445,7 +445,7 @@ for (const [kind, makeCase] of [...CASES, ["Flow 2", flow2Case] as [string, () =
       await bookNowClick(c.rid);
       const first = await createBooking(c);
       expect((await queueRow(c.rid))._bookings).toEqual([
-        { _id: String(first._id), bookingRef: first.bookingRef, type: "FLIGHT", status: "PENDING", subStatus: "", createdAt: expect.any(String) },
+        { _id: String(first._id), bookingRef: first.bookingRef, type: "FLIGHT", status: "PENDING", subStatus: "", createdAt: expect.any(String), sourceItemKey: "", assignPersonName: "" },
       ]);
 
       // Book Now again → the start-booking is a no-op, and a new booking is refused.

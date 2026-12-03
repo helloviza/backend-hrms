@@ -60,6 +60,7 @@ import { departTimeGateErrors } from "../utils/departTimeGate.js";
 import { HOTEL_TYPES, SUPPLIER_NAME_REQUIRED, GIVEN_BY_REQUIRED, CHECKOUT_REQUIRED, statusGatedRequiredErrors } from "../utils/bookingStatusGate.js";
 import { countedBookingMatch, countedStatusClause, countsInMetrics } from "../utils/bookingMetrics.js";
 import { cancelLinksAfterBookingCancelled } from "../services/paymentRequests.js";
+import { itemKeyOf } from "../services/requestItems.js";
 
 /** Who cancelled a booking's payment links (services/paymentRequests.ts). */
 const paymentLinkActor = (req: any) => ({ id: String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? ""), email: req.user?.email });
@@ -279,11 +280,22 @@ function validateBookingRequired(b: any): string[] {
  * handlers — because a client sending them is a client bug worth surfacing,
  * not a value to quietly ignore.
  */
+/**
+ * A Book Now booking's service (§25 F): empty, or one of the linked request's
+ * service keys (services/requestItems.ts; old requests: "i<n>").
+ */
+function sourceItemKeyError(request: any, raw: any): { error: string; code: string } | null {
+  const key = String(raw ?? "").trim();
+  if (!key) return null;
+  const keys = (Array.isArray(request?.cartItems) ? request.cartItems : []).map((it: any, i: number) => itemKeyOf(it, i));
+  return keys.includes(key) ? null : { error: "That service is not on this request", code: "ITEM_NOT_ON_REQUEST" };
+}
+
 const CREATE_BODY_FIELDS = [
   "workspaceId",
   "bookingDate", "travelDate", "returnDate", "reqDate",
   "givenBy", "sector", "priceBenefits",
-  "type", "status", "subStatus", "source", "sourceBookingId",
+  "type", "status", "subStatus", "source", "sourceBookingId", "sourceItemKey",
   "itinerary", "passengers", "lineItems", "pricing",
   "supplierName", "supplierPNR", "notes",
   "assignPerson", "assignPersonName",
@@ -976,7 +988,7 @@ async function createBooking(req: any, res: any, enquiry: boolean) {
     // Book Now: the request this booking is for (checked below).
     const linkedRid = source === "ADMIN_QUEUE" && body.sourceBookingId ? String(body.sourceBookingId) : "";
     const linked: any = linkedRid && mongoose.isValidObjectId(linkedRid)
-      ? await ApprovalRequest.findById(linkedRid).select("customerId meta.source stage adminState").lean()
+      ? await ApprovalRequest.findById(linkedRid).select("customerId meta.source stage adminState cartItems.itemKey cartItems.type").lean()
       : null;
     // A partner lead case's booking (writes case history rows below).
     const isPartnerBooking = !!linked && isPartnerLeadCase(linked) && String(linked.customerId || "") === String(body.workspaceId);
@@ -1005,6 +1017,9 @@ async function createBooking(req: any, res: any, enquiry: boolean) {
       if (String(linked.customerId || "") !== String(body.workspaceId)) {
         return res.status(400).json({ error: "The client must be the request's company", code: "CLIENT_MISMATCH" });
       }
+      // Which requested service this booking covers (§25 F): one of the request's own.
+      const itemErr = sourceItemKeyError(linked, body.sourceItemKey);
+      if (itemErr) return res.status(400).json(itemErr);
       // One booking per request, unless another one is asked for on purpose
       // ("+ Add another booking": additional: true) — a second Book Now click
       // opens the existing booking instead (409 names it). A booked request
@@ -2372,6 +2387,14 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
       String(body.sourceBookingId ?? "") !== String(booking.sourceBookingId ?? "")
     ) {
       return res.status(400).json({ error: "A booking's request can't be changed after it is created", code: "LINKED_CASE_LOCKED" });
+    }
+    // Re-pointing a booking at another service of the SAME request is allowed (a booking made for the wrong service).
+    if (Object.prototype.hasOwnProperty.call(body, "sourceItemKey") && String(body.sourceItemKey ?? "") !== String((booking as any).sourceItemKey ?? "")) {
+      const linkedReq: any = booking.sourceBookingId
+        ? await ApprovalRequest.findById(booking.sourceBookingId).select("cartItems.itemKey cartItems.type").lean()
+        : null;
+      const itemErr = linkedReq ? sourceItemKeyError(linkedReq, body.sourceItemKey) : { error: "Only a booking made for an approval request names a service", code: "ITEM_NOT_ON_REQUEST" };
+      if (itemErr) return res.status(400).json(itemErr);
     }
     const partnerCase = await partnerCaseForBooking(booking);
 

@@ -38,5 +38,5 @@
     "events": {}
   },
   "channels": { "email": true, "whatsapp": false },
-  "travelDesk": { "enabled": true, "adminEmails": [] }
+  "travelDesk": { "enabled": true, "adminEmails": [], "options": { "edits": true, "split": true } }
 }

@@ -34,6 +34,9 @@ import { notifySafely } from "./approvalEmails/dispatch.js";
 import { markRequestDone } from "./approvalProgress.js";
 import { hasWorkflow } from "./approvalWorkflow/engine.js";
 import type { ActionActor, ActionInput, ActionResult } from "./requestActions.js";
+import { deskEditsSummary, hasDeskEdits, planDeskEdits, checkSplit, serviceText, type DeskChange } from "./travelDeskEdits.js";
+import { bookingTypeOfRequestItem } from "./bookingDocuments.js";
+import { itemKeyOf } from "./requestItems.js";
 
 type AnyObj = Record<string, any>;
 const str = (v: any) => String(v ?? "").trim();
@@ -57,6 +60,12 @@ export const DESK_FILE_TYPES = ["application/pdf", "image/jpeg", "image/png"];
 export function deskAdminsOf(ar: AnyObj): string[] {
   if (!hasWorkflow(ar) || !ar.workflow.travelDesk?.enabled) return [];
   return (ar.workflow.travelDesk.adminEmails || []).map(norm).filter(Boolean);
+}
+
+/** §25: the request's travel desk has the per-service options (edits / split) on. */
+export function perServiceDesk(ar: AnyObj): boolean {
+  const o = ar?.workflow?.travelDesk?.options;
+  return !!(o?.edits || o?.split);
 }
 
 /** Does an approval of this request go to the client's travel desk instead of the ops queue? */
@@ -110,7 +119,7 @@ function deskRefusal(ar: AnyObj): DecisionError {
 }
 
 export async function travelDeskAction(
-  action: "travel_desk_send" | "travel_desk_booked",
+  action: "travel_desk_send" | "travel_desk_booked" | "travel_desk_split",
   requestId: string,
   workspaceId: any,
   actor: ActionActor,
@@ -135,12 +144,26 @@ export async function travelDeskAction(
   const prefix = actor.via === "app" ? "" : `${actor.via}_`;
   const by = actor.via === "app" ? str(actor.userId) || "unknown" : `${actor.via}:${email}`;
 
+  if (action === "travel_desk_split") return splitAction(ar, actor, input, { email, name, who, prefix, by, now });
+
   if (action === "travel_desk_send") {
+    // §25 A: the travel admin's note / preference changes / added services / not needed, validated first.
+    const edits = hasDeskEdits(input.desk) ? await planDeskEdits(ar, input.desk!, { email, name }, now) : null;
+    const summary = edits ? deskEditsSummary(edits.note, edits.changes) : "";
     const claimed = await ApprovalRequest.findOneAndUpdate(
       { _id: ar._id, status: "approved", adminState: CLIENT_DESK },
       {
-        $set: { adminState: "pending", "meta.travelDesk.state": "SENT", "meta.travelDesk.sentAt": now, "meta.travelDesk.by": who },
-        $push: { history: { action: `${prefix}travel_desk_sent`, at: now, by, comment: "Sent to Plumtrips by the travel desk", userEmail: email, userName: name } },
+        $set: { adminState: "pending", "meta.travelDesk.state": "SENT", "meta.travelDesk.sentAt": now, "meta.travelDesk.by": who, ...(edits?.set || {}) },
+        $push: {
+          history: {
+            action: `${prefix}travel_desk_sent`,
+            at: now,
+            by,
+            comment: summary ? `Sent to Plumtrips by the travel desk. ${summary}` : "Sent to Plumtrips by the travel desk",
+            userEmail: email,
+            userName: name,
+          },
+        },
       },
       { new: true },
     ).exec();
@@ -150,6 +173,8 @@ export async function travelDeskAction(
     await Promise.all([
       notifySafely("travel_desk_sent", ctx),
       notifySafely("request_watcher_fyi", { ...ctx, watcherEvent: "sent_to_plumtrips" }),
+      // §25 D: the approver sees the travel desk's note and changes (per-service options only).
+      ...(perServiceDesk(doc) ? [notifySafely("travel_desk_sent_approver", ctx)] : []),
     ]);
     // Now it is in the ops queue: auto-allocation and the desk hears, exactly as an approval today.
     await enterOpsQueue(doc, name);
@@ -203,6 +228,133 @@ export async function travelDeskAction(
     await ApprovalRequest.updateOne(
       { _id: ar._id, "history.action": "travel_desk_booked" },
       { $set: { "history.$.action": `${prefix}travel_desk_booked`, "history.$.by": by } },
+    ).exec();
+  }
+  return { doc: (await ApprovalRequest.findById(ar._id).exec()) || out.doc, message: "Marked as booked" };
+}
+
+/* ───────────────────────── §25 B: per-service split ───────────────────────── */
+
+/**
+ * The travel admin settles each service: booked by us (reference + files),
+ * send to Plumtrips, or not needed. Booked and not-needed services are
+ * recorded per service (meta.services[key]); their files join the request's
+ * documents, owned by "travel-desk" so a Plumtrips booking's re-sync never
+ * takes them. Anything sent → the request enters the ops queue with only
+ * those services to book; nothing sent → it is complete now (booking_done,
+ * the per-service table). Validated first (checkSplit), in one atomic claim.
+ */
+async function splitAction(
+  ar: AnyObj,
+  actor: ActionActor,
+  input: ActionInput,
+  c: { email: string; name: string; who: AnyObj; prefix: string; by: string; now: Date },
+): Promise<ActionResult> {
+  const files = Array.isArray(input.split?.files) ? input.split!.files : [];
+  const choices = checkSplit(ar, input.split?.items, files.map((f) => str(f.key)));
+  const items: AnyObj[] = (Array.isArray(ar.cartItems) ? ar.cartItems : []).map((it: AnyObj, i: number) => ({ ...it, itemKey: itemKeyOf(it, i) }));
+  const itemOf = (k: string) => items.find((it) => it.itemKey === k)!;
+  const docs = files.map((f, i) => ({
+    attachmentId: `td-${c.now.getTime()}-${i}`,
+    type: "document",
+    filename: str(f.filename) || `document-${i + 1}.pdf`,
+    s3Key: str(f.s3Key),
+    size: Number(f.size) || 0,
+    mime: str(f.contentType) || "application/pdf",
+    uploadedAt: c.now,
+    source: "TRAVEL_DESK",
+    itemKey: str(f.key),
+    manualBookingId: "travel-desk",
+  }));
+  const services: AnyObj = { ...(ar.meta?.services || {}) };
+  const changes: DeskChange[] = [];
+  for (const ch of choices) {
+    const it = itemOf(ch.key);
+    const service = bookingTypeOfRequestItem(it.type);
+    if (ch.choice === "booked") {
+      services[ch.key] = {
+        status: "CLIENT_BOOKED",
+        reference: ch.reference,
+        files: docs.filter((d) => d.itemKey === ch.key).map((d) => d.attachmentId),
+        by: { email: c.email, name: c.name },
+        at: c.now,
+        via: "travel_desk",
+      };
+      changes.push({ key: ch.key, service, kind: "client_booked", text: `Booked by the travel desk: ${serviceText(it)} — ${ch.reference}` });
+    } else if (ch.choice === "not_needed") {
+      services[ch.key] = { status: "NOT_NEEDED", reason: ch.reason, by: { email: c.email, name: c.name }, at: c.now, via: "travel_desk" };
+      changes.push({ key: ch.key, service, kind: "not_needed", text: `Not needed: ${serviceText(it)} — ${ch.reason}` });
+    } else {
+      changes.push({ key: ch.key, service, kind: "sent", text: `Sent to Plumtrips: ${serviceText(it)}` });
+    }
+  }
+  const sending = choices.filter((ch) => ch.choice === "send");
+  const summary = changes.map((x) => x.text).join("; ");
+  const note = str((input as AnyObj).split?.note).slice(0, 1000);
+  const common: AnyObj = {
+    "meta.services": services,
+    "meta.travelDesk.split": true,
+    "meta.travelDesk.changes": changes,
+    ...(note ? { "meta.travelDesk.note": note } : {}),
+  };
+  const push = docs.length ? { "meta.bookingDocuments": { $each: docs } } : {};
+
+  if (sending.length) {
+    const claimed = await ApprovalRequest.findOneAndUpdate(
+      { _id: ar._id, status: "approved", adminState: CLIENT_DESK },
+      {
+        $set: { adminState: "pending", "meta.travelDesk.state": "SENT", "meta.travelDesk.sentAt": c.now, "meta.travelDesk.by": c.who, ...common },
+        $push: {
+          ...push,
+          history: { action: `${c.prefix}travel_desk_split`, at: c.now, by: c.by, comment: `Split by the travel desk. ${summary}`, userEmail: c.email, userName: c.name },
+        },
+      },
+      { new: true },
+    ).exec();
+    if (!claimed) throw deskRefusal((await ApprovalRequest.findById(ar._id).lean().exec()) || ar);
+    const doc: any = claimed.toObject ? claimed.toObject() : claimed;
+    const ctx = { ar: doc, actorEmail: c.email, actorName: c.name };
+    await Promise.all([
+      notifySafely("travel_desk_sent", ctx),
+      notifySafely("request_watcher_fyi", { ...ctx, watcherEvent: "sent_to_plumtrips" }),
+      notifySafely("travel_desk_sent_approver", ctx),
+    ]);
+    await enterOpsQueue(doc, c.name);
+    return { doc: (await ApprovalRequest.findById(ar._id).exec()) || claimed, message: `Sent ${sending.length} service${sending.length === 1 ? "" : "s"} to Plumtrips` };
+  }
+
+  // Nothing to send: booked (and not needed) by the client — complete now.
+  const refs = choices.filter((ch) => ch.choice === "booked").map((ch) => ch.reference!);
+  const claimed = await ApprovalRequest.findOneAndUpdate(
+    { _id: ar._id, status: "approved", adminState: CLIENT_DESK },
+    {
+      $set: {
+        adminState: "done",
+        "meta.travelDesk.state": "BOOKED",
+        "meta.travelDesk.reference": refs.join(", "),
+        "meta.travelDesk.bookedAt": c.now,
+        "meta.travelDesk.bookedBy": c.who,
+        "meta.completedBy": "TRAVEL_DESK",
+        "meta.documentsEmailed": docs.map((d) => d.attachmentId),
+        ...common,
+      },
+      ...(docs.length ? { $push: push } : {}),
+    },
+    { new: true },
+  ).exec();
+  if (!claimed) throw deskRefusal((await ApprovalRequest.findById(ar._id).lean().exec()) || ar);
+  const doc: any = await ApprovalRequest.findById(ar._id).exec();
+  const out = await markRequestDone({
+    doc,
+    admin: { sub: str(actor.userId) || undefined, email: c.email, name: c.name },
+    comment: `Booked by the travel desk. ${summary}`,
+    extraAttachments: docs.map((d) => ({ filename: d.filename, s3Key: d.s3Key, contentType: d.mime })),
+    byClient: true,
+  });
+  if (c.prefix) {
+    await ApprovalRequest.updateOne(
+      { _id: ar._id, "history.action": "travel_desk_booked" },
+      { $set: { "history.$.action": `${c.prefix}travel_desk_booked`, "history.$.by": c.by } },
     ).exec();
   }
   return { doc: (await ApprovalRequest.findById(ar._id).exec()) || out.doc, message: "Marked as booked" };

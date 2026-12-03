@@ -181,6 +181,8 @@ export interface IManualBooking extends Document {
   subStatus?: SubStatus;
   source: "MANUAL" | "SBT" | "ADMIN_QUEUE" | "SBT_AUTO";
   sourceBookingId?: Schema.Types.ObjectId;
+  /** Book Now: which requested service of that request this booking covers (ApprovalRequest cartItems[].itemKey). */
+  sourceItemKey?: string;
   sourceBookingRef?: string;
   itinerary: {
     origin?: string;
@@ -475,6 +477,7 @@ const ManualBookingSchema = new Schema<IManualBooking>(
     subStatus: { type: String, enum: [...ALL_SUB_STATUSES, ""], default: "" },
     source: { type: String, enum: ["MANUAL", "SBT", "ADMIN_QUEUE", "SBT_AUTO"], default: "MANUAL" },
     sourceBookingId: { type: Schema.Types.ObjectId },
+    sourceItemKey: { type: String },
     sourceBookingRef: { type: String },
     itinerary: {
       origin: String,

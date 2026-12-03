@@ -1,6 +1,7 @@
 // apps/backend/src/models/ApprovalRequest.ts
 import mongoose, { Schema, type Document, type Model } from "mongoose";
 import { workspaceScopePlugin } from "../plugins/workspaceScope.plugin.js";
+import { ITEM_KEY_RX, newItemKey } from "../services/requestItems.js";
 
 /**
  * Legacy fields kept for backward compatibility with current UI/routes
@@ -86,6 +87,8 @@ export interface ApprovalFSM {
 
 export interface ApprovalCartItem {
   type: string; // flight/hotel/visa/...
+  /** Stable key of this requested service (services/requestItems.ts); old requests: none ("i<n>"). */
+  itemKey?: string;
   title?: string;
   description?: string;
   qty?: number;
@@ -379,6 +382,7 @@ function deriveFsmCurrent(fsm: ApprovalFSM, legacyStage: ApprovalStage | undefin
 const CartItemSchema = new Schema<ApprovalCartItem>(
   {
     type: { type: String, required: true },
+    itemKey: { type: String },
     title: { type: String },
     description: { type: String },
     qty: { type: Number },
@@ -532,6 +536,27 @@ const ApprovalRequestSchema = new Schema<ApprovalRequestDocument>(
     minimize: false,
   },
 );
+
+/**
+ * Under an approval workflow every requested service has a stored key
+ * (services/requestItems.ts): a new request gets fresh keys; an old one saved
+ * again gets its position keys ("i<n>"), the keys it was matched by before.
+ * Without a workflow nothing is stored — a service's key is its position.
+ */
+ApprovalRequestSchema.pre("save", function (this: any, next) {
+  try {
+    if (!this.workflow) return next();
+    const items: any[] = Array.isArray(this.cartItems) ? this.cartItems : [];
+    if (items.some((it) => !ITEM_KEY_RX.test(String(it?.itemKey ?? "")))) {
+      items.forEach((it, i) => {
+        if (!ITEM_KEY_RX.test(String(it?.itemKey ?? ""))) it.itemKey = this.isNew ? newItemKey() : `i${i}`;
+      });
+    }
+    next();
+  } catch (e: any) {
+    next(e);
+  }
+});
 
 /**
  * Keep stage consistent when status changes via legacy routes.

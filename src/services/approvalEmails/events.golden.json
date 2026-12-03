@@ -1503,6 +1503,39 @@
   ]
  },
  {
+  "event": "travel_desk_sent_approver",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "travel_desk_sent_approver",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "travel_desk_sent_approver",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
   "event": "request_withdrawn",
   "fixture": "plain",
   "variant": {},

@@ -45,6 +45,8 @@ import { isPartnerLeadCase } from "./partnerLeadCase.js";
 import { actsAsWorkspaceLeader } from "./activeMembership.js";
 import { isWorkflowParticipant } from "./approvalWorkflow/engine.js";
 import { isDeskAdmin } from "./travelDeskPhase.js";
+import { itemKeyOf } from "./requestItems.js";
+import { PREF_LABEL } from "./travelDeskEdits.js";
 
 export { requestDocuments, publicDocuments, type RequestDocument };
 
@@ -189,25 +191,135 @@ const SERVICE_NAME: Record<string, string> = {
 export const serviceName = (s: string) => SERVICE_NAME[s] || s;
 
 /**
- * Approval workflow completion ALL_SERVICES_BOOKED (D6): which requested
- * services (by type, from the cart) already have a CONFIRMED / INVOICED Book
- * Now booking, and which are still missing. `current` is the booking being
- * synced (counted even if its save is not visible to this read yet).
+ * The request's services with their keys (§25 F; services/requestItems.ts —
+ * old requests: the position key "i<n>").
  */
-export async function serviceCoverage(doc: AnyObj, current: AnyObj): Promise<{ booked: string[]; missing: string[] }> {
-  const required = Array.from(new Set((Array.isArray(doc?.cartItems) ? doc.cartItems : []).map((i: AnyObj) => bookingTypeOfRequestItem(i?.type))));
+export function requestServices(doc: AnyObj): Array<{ key: string; index: number; service: string; item: AnyObj }> {
+  return (Array.isArray(doc?.cartItems) ? doc.cartItems : []).map((item: AnyObj, index: number) => ({
+    key: itemKeyOf(item, index),
+    index,
+    service: bookingTypeOfRequestItem(item?.type),
+    item,
+  }));
+}
+
+/** One requested service's state: booked by Plumtrips, booked by the client's travel desk, not needed, or still to book. */
+export type ServiceState = "BOOKED" | "CLIENT_BOOKED" | "NOT_NEEDED" | "TO_BOOK";
+export type ServiceLine = { key: string; index: number; service: string; state: ServiceState; bookingId?: string };
+
+/**
+ * Per service, from the request's Done (Confirmed / Invoiced) Book Now
+ * bookings and its own record (meta.services[key]: CLIENT_BOOKED /
+ * NOT_NEEDED). A booking that names a service (sourceItemKey) covers that
+ * service only; a booking that names none — every booking made before keys
+ * existed — covers every service of its type, as before.
+ */
+export function serviceLines(doc: AnyObj, doneBookings: AnyObj[]): ServiceLine[] {
+  const items = requestServices(doc);
+  const keys = new Set(items.map((i) => i.key));
+  const byKey = new Map<string, string>();
+  const byType = new Map<string, string>();
+  for (const b of doneBookings) {
+    const k = str(b?.sourceItemKey);
+    if (k && keys.has(k)) {
+      if (!byKey.has(k)) byKey.set(k, str(b?._id));
+    } else {
+      const s = serviceOfBooking(b?.type);
+      if (!byType.has(s)) byType.set(s, str(b?._id));
+    }
+  }
+  const own: AnyObj = doc?.meta?.services && typeof doc.meta.services === "object" ? doc.meta.services : {};
+  return items.map(({ key, index, service }) => {
+    const rec = own[key] || {};
+    if (byKey.has(key)) return { key, index, service, state: "BOOKED" as const, bookingId: byKey.get(key) };
+    if (str(rec.status) === "CLIENT_BOOKED") return { key, index, service, state: "CLIENT_BOOKED" as const };
+    if (str(rec.status) === "NOT_NEEDED") return { key, index, service, state: "NOT_NEEDED" as const };
+    if (byType.has(service)) return { key, index, service, state: "BOOKED" as const, bookingId: byType.get(service) };
+    return { key, index, service, state: "TO_BOOK" as const };
+  });
+}
+
+const uniq = (list: string[]) => Array.from(new Set(list));
+
+/**
+ * Approval workflow completion ALL_SERVICES_BOOKED (D6), per service (§25 F).
+ * `current` is the booking being synced (counted even if its save is not
+ * visible to this read yet). `booked` / `missing` are service TYPES (the
+ * emails and "Book next: Hotel, Cab" name them); `missingKeys` are the
+ * services still to book, in request order.
+ */
+export async function serviceCoverage(
+  doc: AnyObj,
+  current: AnyObj,
+): Promise<{ booked: string[]; missing: string[]; missingKeys: string[]; lines: ServiceLine[] }> {
   const rows: AnyObj[] = await ManualBooking.find({
     source: "ADMIN_QUEUE",
     sourceBookingId: String(doc._id),
     isActive: { $ne: false },
     status: { $in: Array.from(DONE_STATUSES) },
   })
-    .select("type status")
+    .select("_id type status sourceItemKey")
     .lean()
     .exec();
-  const have = new Set(rows.map((r) => serviceOfBooking(r.type)));
-  if (DONE_STATUSES.has(str(current?.status).toUpperCase())) have.add(serviceOfBooking(current?.type));
-  return { booked: required.filter((s) => have.has(s)), missing: required.filter((s) => !have.has(s)) };
+  const done = rows.filter((r) => str(r._id) !== str(current?._id));
+  if (DONE_STATUSES.has(str(current?.status).toUpperCase())) done.push(current);
+  const lines = serviceLines(doc, done);
+  return {
+    booked: uniq(lines.filter((l) => l.state === "BOOKED" || l.state === "CLIENT_BOOKED").map((l) => l.service)),
+    missing: uniq(lines.filter((l) => l.state === "TO_BOOK").map((l) => l.service)),
+    missingKeys: lines.filter((l) => l.state === "TO_BOOK").map((l) => l.key),
+    lines,
+  };
+}
+
+/**
+ * §25 B: the closure's per-service table — one row per requested service:
+ * booked by Plumtrips (booking ref, supplier), booked by the client's travel
+ * desk (who, reference), not needed (reason). A request the travel desk
+ * booked whole reads "booked by the travel desk" on every row.
+ */
+export async function serviceTableRows(doc: AnyObj): Promise<Array<{ label: string; text: string }>> {
+  const rows: AnyObj[] = await ManualBooking.find({
+    source: "ADMIN_QUEUE",
+    sourceBookingId: String(doc._id),
+    isActive: { $ne: false },
+    status: { $in: Array.from(DONE_STATUSES) },
+  })
+    .select("_id type status sourceItemKey bookingRef supplierName")
+    .lean()
+    .exec();
+  const byId = new Map(rows.map((r) => [str(r._id), r]));
+  const lines = serviceLines(doc, rows);
+  const items = requestServices(doc);
+  const own: AnyObj = doc?.meta?.services || {};
+  const desk: AnyObj = doc?.meta?.travelDesk || {};
+  const deskWhole = str(desk.state) === "BOOKED" && !Object.values(own).some((s: any) => str(s?.status) === "CLIENT_BOOKED");
+  const company = str(doc?.customerName) || "your company";
+  return lines.map((l) => {
+    const it = items[l.index]?.item || {};
+    const m = it.meta || {};
+    const where = m.origin && m.destination ? `${m.origin} → ${m.destination}` : str(m.city?.name ?? m.city) || str(m.destination);
+    // §25 D: a service the travel desk added says so; changed preferences read "requested → travel desk".
+    const label = [serviceName(l.service), where].filter(Boolean).join(" · ") + (m.addedBy ? " (added by travel desk)" : "");
+    const dp: AnyObj = m.deskPreferences && typeof m.deskPreferences === "object" ? m.deskPreferences : {};
+    const shown = (v: any) => (v === true ? "yes" : v === false ? "no" : str(v) || "—");
+    const changed = Object.keys(dp)
+      .map((k) => `${PREF_LABEL[k] || k}: ${shown(m[k])} → ${shown(dp[k])}`)
+      .join(", ");
+    const withChanges = (text: string) => (changed ? `${text}. Travel desk changed: ${changed}` : text);
+    if (deskWhole) return { label, text: withChanges(`Booked by ${company}'s travel desk (${[str(desk.bookedBy?.name), str(desk.reference)].filter(Boolean).join(", ")})`) };
+    if (l.state === "BOOKED") {
+      const b: AnyObj = byId.get(str(l.bookingId)) || {};
+      const detail = [str(b.bookingRef), str(b.supplierName)].filter(Boolean).join(", ");
+      return { label, text: withChanges(`Booked by Plumtrips${detail ? ` (${detail})` : ""}`) };
+    }
+    if (l.state === "CLIENT_BOOKED") {
+      const s = own[l.key] || {};
+      return { label, text: withChanges(`Booked by ${company}'s travel desk (${[str(s.by?.name), str(s.reference)].filter(Boolean).join(", ")})`) };
+    }
+    if (l.state === "NOT_NEEDED") return { label, text: `Not needed${str(own[l.key]?.reason) ? ` — ${str(own[l.key].reason)}` : ""}` };
+    return { label, text: "Not booked" };
+  });
 }
 
 /** The customer documents of a document list that can be emailed (an S3 file of a customer type). */
@@ -294,7 +406,7 @@ export async function syncRequestFromManualBooking(
         const fresh = notify ? emailable(merged).filter((d) => !emailed.has(str(d.attachmentId))) : [];
         setDocs();
         const before = JSON.stringify(doc.meta.partlyBooked?.booked || []);
-        doc.meta.partlyBooked = { booked: cover.booked, missing: cover.missing, at: new Date() };
+        doc.meta.partlyBooked = { booked: cover.booked, missing: cover.missing, missingKeys: cover.missingKeys, at: new Date() };
         doc.meta.documentsEmailed = [...emailed, ...fresh.map((d) => str(d.attachmentId))];
         const startedNow = stage !== "BOOKING_IN_PROGRESS";
         if (startedNow) {
@@ -324,7 +436,7 @@ export async function syncRequestFromManualBooking(
       setDocs();
       if (doc.meta.partlyBooked) {
         const all = Array.from(new Set((doc.cartItems || []).map((i: AnyObj) => bookingTypeOfRequestItem(i?.type))));
-        doc.meta.partlyBooked = { ...doc.meta.partlyBooked, booked: all, missing: [], completedAt: new Date() };
+        doc.meta.partlyBooked = { ...doc.meta.partlyBooked, booked: all, missing: [], missingKeys: [], completedAt: new Date() };
       }
       const pricing = booking.pricing || {};
       const sell = Number(pricing.grandTotal) || Number(pricing.quotedPrice) || undefined;
@@ -414,10 +526,15 @@ export async function finishPartlyBooked(doc: any, actor: AnyObj, rawNote: any):
   const a = actorOf(actor);
   doc.meta = doc.meta || {};
   const merged: AnyObj[] = Array.isArray(doc.meta.bookingDocuments) ? doc.meta.bookingDocuments : [];
+  // Per service (§25 F): each one still to book is recorded as not needed, with the note.
+  const services: AnyObj = { ...(doc.meta.services || {}) };
+  for (const key of cover.missingKeys) services[key] = { ...(services[key] || {}), status: "NOT_NEEDED", reason: note, by: { email: a.email, name: a.name }, at: new Date() };
+  doc.meta.services = services;
   doc.meta.partlyBooked = {
     ...(doc.meta.partlyBooked || {}),
     booked: cover.booked,
     missing: [],
+    missingKeys: [],
     notNeeded: cover.missing,
     notNeededNote: note,
     completedAt: new Date(),

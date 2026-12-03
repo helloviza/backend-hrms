@@ -365,3 +365,90 @@ describe("today's first-booking rule stays", () => {
     expect((await getDoc(rid)).meta.partlyBooked).toBeUndefined();
   });
 });
+
+/* ── §25 F: each requested service has a key; completion is counted per service ── */
+
+describe("per-service completion (§25 F), on a plain workflow request (no travel desk)", () => {
+  beforeEach(() => publish("ALL_SERVICES_BOOKED"));
+  const keysOf = async (rid: string) => ((await getDoc(rid)).cartItems as any[]).map((i) => i.itemKey);
+
+  it("every service gets its own key at submit; an edit keeps the keys sent back", async () => {
+    const created = await as(request(app).post("/api/approvals/requests"), ASHA).send({ cartItems: [flightItem, { ...flightItem, title: "DEL → BLR" }, hotelItem] });
+    const rid = String(created.body.request._id);
+    const keys = await keysOf(rid);
+    expect(keys).toHaveLength(3);
+    for (const k of keys) expect(k).toMatch(/^s[0-9a-f]{10}$/);
+    expect(new Set(keys).size).toBe(3);
+    const doc = await getDoc(rid);
+    const edited = await as(request(app).put(`/api/approvals/requests/${rid}`), ASHA).send({ cartItems: [doc.cartItems[0], { ...hotelItem }] });
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    const after = await keysOf(rid);
+    expect(after[0]).toBe(keys[0]);
+    expect(after[1]).toMatch(/^s[0-9a-f]{10}$/);
+    expect(after[1]).not.toBe(keys[1]);
+  });
+
+  it("two flights are two services: a booking names the one it covers", async () => {
+    const rid = await approvedTrip([flightItem, { ...flightItem, title: "DEL → BLR", meta: { ...flightItem.meta, origin: "DEL", destination: "BLR" } }, hotelItem]);
+    const [out, back, hotel] = await keysOf(rid);
+    const f1 = await book(rid, "FLIGHT", { sourceItemKey: out });
+    let r = await confirm(f1._id);
+    expect(r.body.requestSync).toBe("partly_booked");
+    let pb = (await getDoc(rid)).meta.partlyBooked;
+    expect(pb).toMatchObject({ booked: ["FLIGHT"], missing: ["FLIGHT", "HOTEL"], missingKeys: [back, hotel] });
+    const f2 = await book(rid, "FLIGHT", { sourceItemKey: back });
+    expect((await confirm(f2._id)).body.requestSync).toBe("partly_booked");
+    pb = (await getDoc(rid)).meta.partlyBooked;
+    expect(pb).toMatchObject({ missing: ["HOTEL"], missingKeys: [hotel] });
+    const h = await book(rid, "HOTEL", { sourceItemKey: hotel, supplierName: "Taj" });
+    r = await confirm(h._id);
+    expect(r.body.requestSync).toBe("completed");
+    expect((await getDoc(rid)).meta.partlyBooked).toMatchObject({ missing: [], missingKeys: [] });
+  });
+
+  it("a booking that names no service keeps today's rule: it covers every service of its type", async () => {
+    const rid = await approvedTrip([flightItem, { ...flightItem, title: "DEL → BLR" }, hotelItem]);
+    const f = await book(rid, "FLIGHT");
+    await confirm(f._id);
+    const doc = await getDoc(rid);
+    expect(doc.meta.partlyBooked).toMatchObject({ booked: ["FLIGHT"], missing: ["HOTEL"], missingKeys: [doc.cartItems[2].itemKey] });
+  });
+
+  it("a service key must be one of the request's own; a booking can be moved to another service of the same request", async () => {
+    const rid = await approvedTrip([flightItem, hotelItem]);
+    const [flight, hotel] = await keysOf(rid);
+    const bad = await as(request(app).post("/api/admin/manual-bookings"), OPS).send(bookingBody(rid, { sourceItemKey: "s0000000000" }));
+    expect(bad.status).toBe(400);
+    expect(bad.body.code).toBe("ITEM_NOT_ON_REQUEST");
+    const f = await book(rid, "HOTEL", { sourceItemKey: flight, sector: "Delhi", returnDate: "2027-04-04" });
+    const moved = await as(request(app).put(`/api/admin/manual-bookings/${f._id}`), OPS).send({ sourceItemKey: hotel });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect((await col("manualbookings").findOne({ _id: new mongoose.Types.ObjectId(f._id) }))!.sourceItemKey).toBe(hotel);
+    const wrong = await as(request(app).put(`/api/admin/manual-bookings/${f._id}`), OPS).send({ sourceItemKey: "s9999999999" });
+    expect(wrong.body.code).toBe("ITEM_NOT_ON_REQUEST");
+  });
+
+  it("an old request without keys: position keys i0, i1 — a booking naming i1 covers the second service", async () => {
+    const rid = await approvedTrip([flightItem, hotelItem]);
+    await col("approvalrequests").updateOne({ _id: new mongoose.Types.ObjectId(rid) }, { $unset: { "cartItems.0.itemKey": "", "cartItems.1.itemKey": "" } });
+    const h = await book(rid, "HOTEL", { sourceItemKey: "i1", supplierName: "Taj", sector: "Delhi", returnDate: "2027-04-04" });
+    expect((await confirm(h._id)).body.requestSync).toBe("partly_booked");
+    const doc = await getDoc(rid);
+    expect(doc.meta.partlyBooked).toMatchObject({ booked: ["HOTEL"], missing: ["FLIGHT"], missingKeys: ["i0"] });
+    // Saved again, the old request keeps its position keys (no new random ones).
+    expect(doc.cartItems.map((i: any) => i.itemKey)).toEqual(["i0", "i1"]);
+  });
+
+  it("Mark done (rest not needed) records each unbooked service as not needed, with the note", async () => {
+    const rid = await approvedTrip([flightItem, hotelItem, cabItem]);
+    const [, hotel, cab] = await keysOf(rid);
+    const f = await book(rid, "FLIGHT", { sourceItemKey: (await keysOf(rid))[0] });
+    await confirm(f._id);
+    const r = await as(request(app).put(`/api/approvals/admin/${rid}/finish-partly-booked`), OPS).send({ note: "Client booked the stay themselves" });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const doc = await getDoc(rid);
+    expect(doc.meta.services[hotel]).toMatchObject({ status: "NOT_NEEDED", reason: "Client booked the stay themselves" });
+    expect(doc.meta.services[cab]).toMatchObject({ status: "NOT_NEEDED" });
+    expect(doc.meta.partlyBooked).toMatchObject({ notNeeded: ["HOTEL", "CAB"], missingKeys: [] });
+  });
+});

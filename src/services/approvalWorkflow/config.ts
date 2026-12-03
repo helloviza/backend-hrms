@@ -83,8 +83,18 @@ export interface WorkflowConfig {
    * it to Plumtrips, instead of entering the ops queue at once. Empty
    * adminEmails = email.travelAdminEmails.
    */
-  travelDesk: { enabled: boolean; adminEmails: string[] };
+  travelDesk: { enabled: boolean; adminEmails: string[]; options: TravelDeskOptions };
 }
+
+/**
+ * §25 per-service travel desk (opt-in, off by default):
+ *   edits  the travel admin adds a note, per-service preferences, services, or
+ *          marks one not needed, on "Send to Plumtrips";
+ *   split  per service: booked by us, or send to Plumtrips (needs completion
+ *          ALL_SERVICES_BOOKED).
+ * Either one shows the Admin Queue's one-line-per-service view for the request.
+ */
+export type TravelDeskOptions = { edits: boolean; split: boolean };
 
 export const SUPPORTED_STEP_TYPES: StepType[] = ["DEPARTMENT_HEAD", "REPORTING_MANAGER", "DEFAULT_APPROVER", "PROJECT_LEAD"];
 export const ALL_STEP_TYPES: StepType[] = [
@@ -296,7 +306,16 @@ export function sanitizeWorkflowConfig(raw: any): WorkflowConfig {
   const td = raw.travelDesk ?? {};
   if (td.enabled !== undefined && typeof td.enabled !== "boolean") problems.push("travelDesk.enabled: must be true or false");
   const deskAdmins = emails(td.adminEmails, "travelDesk.adminEmails", problems);
-  const travelDesk = { enabled: td.enabled === true, adminEmails: deskAdmins.length ? deskAdmins : [...travelAdminEmails] };
+  const tdo = td.options ?? {};
+  for (const k of ["edits", "split"] as const) {
+    if (tdo[k] !== undefined && typeof tdo[k] !== "boolean") problems.push(`travelDesk.options.${k}: must be true or false`);
+  }
+  const deskOptions: TravelDeskOptions = { edits: tdo.edits === true, split: tdo.split === true };
+  const travelDesk = { enabled: td.enabled === true, adminEmails: deskAdmins.length ? deskAdmins : [...travelAdminEmails], options: deskOptions };
+  if ((deskOptions.edits || deskOptions.split) && !travelDesk.enabled) problems.push("travelDesk.options: turn the travel desk on first (travelDesk.enabled)");
+  if (deskOptions.split && completion !== "ALL_SERVICES_BOOKED") {
+    problems.push("travelDesk.options.split: needs completion ALL_SERVICES_BOOKED (each service is booked by one side or the other)");
+  }
   if (travelDesk.enabled && !travelDesk.adminEmails.length) {
     problems.push("travelDesk.adminEmails: name at least one travel admin (or email.travelAdminEmails) when the travel desk is enabled");
   }
@@ -332,7 +351,13 @@ export function configOf(v: any): WorkflowConfig {
     groups: v?.groups || [],
     email: v?.email,
     channels: v?.channels ? { email: v.channels.email, whatsapp: v.channels.whatsapp } : undefined,
-    travelDesk: v?.travelDesk ? { enabled: v.travelDesk.enabled, adminEmails: v.travelDesk.adminEmails } : undefined,
+    travelDesk: v?.travelDesk
+      ? {
+          enabled: v.travelDesk.enabled,
+          adminEmails: v.travelDesk.adminEmails,
+          options: { edits: v.travelDesk.options?.edits === true, split: v.travelDesk.options?.split === true },
+        }
+      : undefined,
   });
 }
 

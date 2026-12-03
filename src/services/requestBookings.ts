@@ -20,6 +20,10 @@ export type RequestBookingSummary = {
   status: string;
   subStatus: string;
   createdAt: string | null;
+  /** The requested service it covers (§25 F); "" = matched by type (older bookings). */
+  sourceItemKey: string;
+  /** Who at Plumtrips is booking it (the booking's assignee), for the per-service lines (§25 C). */
+  assignPersonName: string;
 };
 
 const summary = (b: AnyObj): RequestBookingSummary => ({
@@ -29,6 +33,8 @@ const summary = (b: AnyObj): RequestBookingSummary => ({
   status: String(b.status || ""),
   subStatus: String(b.subStatus || ""),
   createdAt: b.createdAt ? new Date(b.createdAt).toISOString() : null,
+  sourceItemKey: String(b.sourceItemKey || ""),
+  assignPersonName: String(b.assignPersonName || ""),
 });
 
 /** sourceBookingId is stored as an ObjectId; match the string form too. */
@@ -44,7 +50,7 @@ export async function bookingsByRequest(requestIds: unknown[], extraFields = "")
     sourceBookingId: { $in: idForms(ids) },
     isActive: { $ne: false },
   })
-    .select(`_id bookingRef type status subStatus createdAt sourceBookingId ${extraFields}`.trim())
+    .select(`_id bookingRef type status subStatus createdAt sourceBookingId sourceItemKey assignPersonName ${extraFields}`.trim())
     .sort({ createdAt: 1, _id: 1 })
     .lean();
   for (const b of rows) {
