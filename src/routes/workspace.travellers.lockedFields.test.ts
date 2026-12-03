@@ -154,6 +154,53 @@ describe("Workspace Leader", () => {
   });
 });
 
+describe("project lead (StatusNeo v2, §24.3 a)", () => {
+  const LEAD = new mongoose.Types.ObjectId();
+  const OUTSIDER = new mongoose.Types.ObjectId();
+  beforeEach(async () => {
+    await col("users").insertMany([
+      { _id: LEAD, email: "lead@acme.test", firstName: "Priya", lastName: "Lead", workspaceId: WS, status: "ACTIVE" },
+      { _id: OUTSIDER, email: "lead@other.test", firstName: "Out", lastName: "Sider", workspaceId: new mongoose.Types.ObjectId(), status: "ACTIVE" },
+    ] as any[]);
+  });
+
+  it("a Workspace Leader sets and clears it; the detail names the lead", async () => {
+    const id = await requesterProfile();
+    const r = await request(appAs(LEADER)).put(`/${id}`).send({ projectLeadId: String(LEAD) });
+    expect(r.status).toBe(200);
+    let doc: any = await col("travellerprofiles").findOne({ _id: new mongoose.Types.ObjectId(id) });
+    expect(String(doc.projectLeadId)).toBe(String(LEAD));
+    const detail = await request(appAs(LEADER)).get(`/${id}`);
+    expect(detail.body.projectLeadName).toBe("Priya Lead");
+    expect(detail.body.projectLeadInUse).toBe(true);
+    expect(detail.body.editableFields).toContain("projectLeadId");
+    await request(appAs(LEADER)).put(`/${id}`).send({ projectLeadId: "" });
+    doc = await col("travellerprofiles").findOne({ _id: new mongoose.Types.ObjectId(id) });
+    expect(doc.projectLeadId ?? null).toBeNull();
+  });
+
+  it("must be a login in this workspace", async () => {
+    const id = await requesterProfile();
+    const r = await request(appAs(LEADER)).put(`/${id}`).send({ projectLeadId: String(OUTSIDER) });
+    expect(r.status).toBe(400);
+    expect(r.body.error).toMatch(/project lead is not a user in this workspace/);
+  });
+
+  it("is admin-only: a requester cannot set their own project lead", async () => {
+    const id = await requesterProfile();
+    const r = await request(appAs(REQUESTER)).put(`/${id}`).send({ projectLeadId: String(LEAD) });
+    expect(r.status).toBe(403);
+    expect(r.body.fields).toEqual(["projectLeadId"]);
+  });
+
+  it("a workspace with no PROJECT_LEAD workflow and no lead set: the form hides the field", async () => {
+    const id = await requesterProfile();
+    const detail = await request(appAs(LEADER)).get(`/${id}`);
+    expect(detail.body.projectLeadName).toBeNull();
+    expect(detail.body.projectLeadInUse).toBe(false);
+  });
+});
+
 describe("approval request 'You' card", () => {
   it("picks up the profile the requester just saved", async () => {
     const id = await requesterProfile();

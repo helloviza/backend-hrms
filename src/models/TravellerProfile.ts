@@ -263,6 +263,8 @@ export interface TravellerProfileDocument extends Document {
   workLocation?: string;
 
   reportingManagerId?: mongoose.Types.ObjectId; // ref User
+  /** The traveller's project lead (approval workflow PROJECT_LEAD step, §24.3 a). A login in this workspace. */
+  projectLeadId?: mongoose.Types.ObjectId; // ref User
 
   /**
    * The ORG's own employee number, ADMIN/WORKSPACE_LEADER-set (2026-08-11).
@@ -512,6 +514,7 @@ const TravellerProfileSchema = new Schema<TravellerProfileDocument>(
     costCenterId: { type: String, trim: true },
     workLocation: { type: String, trim: true },
     reportingManagerId: { type: Schema.Types.ObjectId, ref: "User" },
+    projectLeadId: { type: Schema.Types.ObjectId, ref: "User" },
     employeeId: { type: String, trim: true },
     bandNumber: { type: Number, min: 1, max: 10 },
 

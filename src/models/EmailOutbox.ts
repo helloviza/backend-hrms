@@ -66,6 +66,12 @@ const EmailOutboxSchema = new Schema(
      */
     transport: { type: String, enum: ["DEFAULT", "CSTEP"], default: "DEFAULT" },
     workspaceId: { type: Schema.Types.ObjectId, default: null },
+    /**
+     * The workspace person whose action caused this email (approval workflow
+     * sender mode ACTOR): read at send time by customerSenderFor. "" = none.
+     */
+    actorName: { type: String, default: "" },
+    actorEmail: { type: String, default: "" },
   },
   { timestamps: true },
 );

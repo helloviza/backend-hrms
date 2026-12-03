@@ -107,10 +107,19 @@ const ApprovalWorkflowVersionSchema = new Schema<IApprovalWorkflowVersion>(
       travelAdminEmails: { type: [String], default: [] },
       sender: {
         level: { type: String, enum: ["A"], default: "A" },
+        mode: { type: String, enum: ["WORKSPACE", "ACTOR"], default: "WORKSPACE" },
         displayName: { type: String, default: "" },
         replyTo: { type: String, default: "" },
       },
       events: { type: Schema.Types.Mixed, default: {} },
+    },
+    channels: {
+      email: { type: Boolean, default: true },
+      whatsapp: { type: Boolean, default: false },
+    },
+    travelDesk: {
+      enabled: { type: Boolean, default: false },
+      adminEmails: { type: [String], default: [] },
     },
 
     createdBy: { type: ActorSchema, required: true },

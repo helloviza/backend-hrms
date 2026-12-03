@@ -63,6 +63,9 @@ export type OutboxMessage = {
   /** "CSTEP" sends via `workspaceId`'s CSTEP mailbox (services/cstepMailTransport.ts). Default "DEFAULT". */
   transport?: "DEFAULT" | "CSTEP";
   workspaceId?: any;
+  /** Who caused it (approval workflow sender mode ACTOR); never staff. */
+  actorName?: string;
+  actorEmail?: string;
 };
 
 export type OutboxResult = { ok: boolean; id: string; status: "SENT" | "PENDING" | "FAILED"; error?: string };
@@ -200,6 +203,8 @@ export async function enqueueEmail(msg: OutboxMessage, opts: { maxAttempts?: num
     onFailed: msg.onFailed || null,
     transport: msg.transport || "DEFAULT",
     workspaceId: msg.workspaceId || null,
+    actorName: msg.actorName || "",
+    actorEmail: msg.actorEmail || "",
   };
 
   // Try 1 happens before the row is written, so the row is written once with

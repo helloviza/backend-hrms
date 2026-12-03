@@ -7,24 +7,29 @@
 // would change routing.
 //
 // Supported in this build (StatusNeo, 4 Dec): REQUEST-phase steps of type
-// DEPARTMENT_HEAD, REPORTING_MANAGER and DEFAULT_APPROVER, as APPROVER or
+// DEPARTMENT_HEAD, REPORTING_MANAGER, DEFAULT_APPROVER and PROJECT_LEAD
+// (StatusNeo v2, TravellerProfile.projectLeadId), as APPROVER or
 // WATCHER, with decisionRule ANY. The SidVin types (TRAVELLER_ACK,
 // PROJECT_SPOC, FIXED_GROUP, COST_APPROVAL), raisedBy DESK and the COST phase
 // are named in the type for the next build but are refused here, so a config
 // can never promise routing the engine does not do.
 import { APPROVAL_EMAIL_MAP } from "../approvalEmails/map.js";
 
+export const SENDER_MODES = ["WORKSPACE", "ACTOR"] as const;
+export type SenderMode = (typeof SENDER_MODES)[number];
+
 export type StepType =
   | "DEPARTMENT_HEAD"
   | "REPORTING_MANAGER"
   | "DEFAULT_APPROVER"
+  | "PROJECT_LEAD"
   | "TRAVELLER_ACK"
   | "PROJECT_SPOC"
   | "FIXED_GROUP"
   | "COST_APPROVAL";
 export type StepRole = "APPROVER" | "WATCHER";
 export type StepFallback = "SKIP" | "DEFAULT_APPROVER" | "REFUSE_SUBMIT";
-export type WatcherEvent = "submitted" | "approved" | "declined" | "booking_done" | "withdrawn" | "cancelled";
+export type WatcherEvent = "submitted" | "approved" | "declined" | "sent_to_plumtrips" | "booking_done" | "withdrawn" | "cancelled";
 export type LeadersMayDecide = "ALLOW" | "DENY" | "OVERRIDE_WITH_REASON";
 
 export interface WorkflowStep {
@@ -61,22 +66,38 @@ export interface WorkflowConfig {
   email: {
     /** D1: the client's travel admins — "approved" and "booking done" emails. */
     travelAdminEmails: string[];
-    sender: { level: "A"; displayName: string; replyTo: string };
+    /**
+     * mode WORKSPACE: every customer email from "<displayName>" with replyTo.
+     * mode ACTOR (§24.7 item 3): an email caused by a person in the workspace
+     * goes from "<That person> via Plumtrips", replying to them; system and
+     * Plumtrips-staff emails keep the WORKSPACE sender.
+     */
+    sender: { level: "A"; mode: SenderMode; displayName: string; replyTo: string };
     events: Record<string, { enabled?: boolean }>;
   };
+  /** Which channels carry the notifications (§24.7). Email always; WhatsApp is refused until its adapter is built. */
+  channels: { email: true; whatsapp: false };
+  /**
+   * The client's travel desk (§24.3 b). Enabled: an approved request waits for
+   * one of adminEmails (logins in the workspace) to book it themselves or send
+   * it to Plumtrips, instead of entering the ops queue at once. Empty
+   * adminEmails = email.travelAdminEmails.
+   */
+  travelDesk: { enabled: boolean; adminEmails: string[] };
 }
 
-export const SUPPORTED_STEP_TYPES: StepType[] = ["DEPARTMENT_HEAD", "REPORTING_MANAGER", "DEFAULT_APPROVER"];
+export const SUPPORTED_STEP_TYPES: StepType[] = ["DEPARTMENT_HEAD", "REPORTING_MANAGER", "DEFAULT_APPROVER", "PROJECT_LEAD"];
 export const ALL_STEP_TYPES: StepType[] = [
   "DEPARTMENT_HEAD",
   "REPORTING_MANAGER",
   "DEFAULT_APPROVER",
+  "PROJECT_LEAD",
   "TRAVELLER_ACK",
   "PROJECT_SPOC",
   "FIXED_GROUP",
   "COST_APPROVAL",
 ];
-export const WATCHER_EVENTS: WatcherEvent[] = ["submitted", "approved", "declined", "booking_done", "withdrawn", "cancelled"];
+export const WATCHER_EVENTS: WatcherEvent[] = ["submitted", "approved", "declined", "sent_to_plumtrips", "booking_done", "withdrawn", "cancelled"];
 export const OTHER_PURPOSE = "Other";
 
 export class WorkflowConfigError extends Error {
@@ -243,6 +264,7 @@ export function sanitizeWorkflowConfig(raw: any): WorkflowConfig {
   const travelAdminEmails = emails(em.travelAdminEmails, "email.travelAdminEmails", problems);
   const sender = em.sender ?? {};
   const level = oneOf(sender.level, ["A"] as const, "A", "email.sender.level", problems);
+  const mode = oneOf(sender.mode, SENDER_MODES, "WORKSPACE", "email.sender.mode", problems);
   const displayName = str(sender.displayName);
   if (displayName.length > 80 || /[<>"\r\n]/.test(displayName)) problems.push("email.sender.displayName: at most 80 characters, no < > \" or line breaks");
   const replyTo = str(sender.replyTo).toLowerCase();
@@ -263,6 +285,22 @@ export function sanitizeWorkflowConfig(raw: any): WorkflowConfig {
       }
   }
 
+  const ch = raw.channels ?? {};
+  if (typeof ch !== "object" || Array.isArray(ch)) problems.push("channels: must be { email: true, whatsapp: false }");
+  else {
+    if (ch.email === false) problems.push("channels.email: email cannot be switched off");
+    if (ch.whatsapp === true) problems.push("channels.whatsapp: WhatsApp is not available yet");
+    for (const k of Object.keys(ch)) if (k !== "email" && k !== "whatsapp") problems.push(`channels.${k}: not a channel (email | whatsapp)`);
+  }
+
+  const td = raw.travelDesk ?? {};
+  if (td.enabled !== undefined && typeof td.enabled !== "boolean") problems.push("travelDesk.enabled: must be true or false");
+  const deskAdmins = emails(td.adminEmails, "travelDesk.adminEmails", problems);
+  const travelDesk = { enabled: td.enabled === true, adminEmails: deskAdmins.length ? deskAdmins : [...travelAdminEmails] };
+  if (travelDesk.enabled && !travelDesk.adminEmails.length) {
+    problems.push("travelDesk.adminEmails: name at least one travel admin (or email.travelAdminEmails) when the travel desk is enabled");
+  }
+
   if (problems.length) throw new WorkflowConfigError(problems);
   return {
     enabled,
@@ -274,7 +312,9 @@ export function sanitizeWorkflowConfig(raw: any): WorkflowConfig {
     leadersMayDecide,
     steps,
     groups: [],
-    email: { travelAdminEmails, sender: { level, displayName, replyTo }, events },
+    email: { travelAdminEmails, sender: { level, mode, displayName, replyTo }, events },
+    channels: { email: true, whatsapp: false },
+    travelDesk,
   };
 }
 
@@ -291,13 +331,15 @@ export function configOf(v: any): WorkflowConfig {
     steps: (v?.steps || []).map((s: any) => ({ ...s, ...(s?.role === "APPROVER" ? { watcherEvents: undefined } : {}) })),
     groups: v?.groups || [],
     email: v?.email,
+    channels: v?.channels ? { email: v.channels.email, whatsapp: v.channels.whatsapp } : undefined,
+    travelDesk: v?.travelDesk ? { enabled: v.travelDesk.enabled, adminEmails: v.travelDesk.adminEmails } : undefined,
   });
 }
 
 /** Field-level differences between two configs, for the audit row. */
 export function configChanges(from: WorkflowConfig | null, to: WorkflowConfig): { field: string; from: unknown; to: unknown }[] {
   const out: { field: string; from: unknown; to: unknown }[] = [];
-  const keys: (keyof WorkflowConfig)[] = ["enabled", "template", "raisedBy", "requestOnlyMode", "purpose", "completion", "leadersMayDecide", "steps", "groups", "email"];
+  const keys: (keyof WorkflowConfig)[] = ["enabled", "template", "raisedBy", "requestOnlyMode", "purpose", "completion", "leadersMayDecide", "steps", "groups", "email", "channels", "travelDesk"];
   for (const k of keys) {
     const a = from ? JSON.stringify(from[k]) : undefined;
     const b = JSON.stringify(to[k]);

@@ -27,6 +27,7 @@ import { isHouseUser, isPlatformStaff } from "../middleware/requirePlatformAdmin
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
 import WorkspaceMembership from "../models/WorkspaceMembership.js";
 import { renameUser, splitPersonName } from "../services/personNames.js";
+import { toCanonical } from "../utils/phone.js";
 import { actorName as actorNameOf } from "../services/actorNames.js";
 import { clearMembershipCache, MEMBERSHIP_REVOKED_BODY } from "../middleware/requireWorkspace.js";
 import {
@@ -2444,47 +2445,97 @@ router.patch("/:id", requireAuth, async (req: any, res) => {
  * renameUser). Allowed: Plumtrips staff for any company; that company's
  * active Workspace Leader for its own people (never a Plumtrips staff login).
  */
+/**
+ * Who may change a company member's login (name, mobile): Plumtrips staff for
+ * any company; that company's active Workspace Leader for its own people
+ * (never a Plumtrips staff login). Responds and returns null when refused.
+ */
+async function companyLoginFor(
+  req: any,
+  res: any,
+  findMember: (customerId: string) => Promise<any>,
+  what: string,
+): Promise<{ actor: any; staff: boolean; customerId: string; m: any; target: any } | null> {
+  const actor = req.user || {};
+  const actorEmail = normEmail(actor.email || "");
+  const staff = isStaffPrivileged(actor);
+
+  const customerId = await resolveCustomerId(req);
+  if (!customerId) {
+    res.status(400).json({
+      error: staff ? "Please set Customer ID first (Business id) to load the workspace." : "Customer workspace not found for this login",
+    });
+    return null;
+  }
+  if (!staff) {
+    const me: any = await getActorMember(customerId, actorEmail);
+    if (!me || me.isActive === false || String(me.role || "").toUpperCase() !== "WORKSPACE_LEADER") {
+      res.status(403).json({ error: `Only your Workspace Leader or Plumtrips can change other people's ${what}` });
+      return null;
+    }
+  }
+  const m: any = await findMember(customerId);
+  if (!m) {
+    res.status(404).json({ error: "Member not found" });
+    return null;
+  }
+  const email = normEmail(m.email);
+  const ws: any = await CustomerWorkspace.findOne({ customerId }).select("_id").lean();
+  const target: any = await User.findOne({ $or: [{ email }, { officialEmail: email }] })
+    .select("_id email customerId workspaceId roles accountType mobile")
+    .lean();
+  if (!target) {
+    res.status(409).json({ error: "This person has no login yet", code: "NO_LOGIN" });
+    return null;
+  }
+  const belongs =
+    String(target.customerId || "") === String(customerId) ||
+    (!!ws && String(target.workspaceId || "") === String(ws._id)) ||
+    (!!ws && !!(await WorkspaceMembership.exists({ userId: target._id, workspaceId: ws._id, status: "ACTIVE" })));
+  if (!belongs) {
+    res.status(403).json({ error: "This login belongs to another company" });
+    return null;
+  }
+  if (!staff && isStaffPrivileged(target)) {
+    res.status(403).json({ error: `Plumtrips staff ${what} can't be changed here` });
+    return null;
+  }
+  return { actor, staff, customerId, m, target };
+}
+
+/**
+ * PATCH /api/customer/users/user/:userId/mobile   { mobile } ("" clears it)
+ * The login's optional mobile (User.mobile, utils/phone.ts canonical). Stored
+ * UNVERIFIED: nothing is ever sent to it until it is verified; a changed
+ * number is unverified again. Same people as a rename.
+ */
+async function setCompanyMemberMobile(req: any, res: any, findMember: (customerId: string) => Promise<any>) {
+  try {
+    const raw = normStr(req.body?.mobile);
+    const mobile = raw ? toCanonical(raw) : "";
+    if (mobile === null) return res.status(400).json({ error: "Enter a mobile number with its country code, or 10 digits for India", code: "INVALID_MOBILE" });
+    const who = await companyLoginFor(req, res, findMember, "mobile numbers");
+    if (!who) return;
+    const { target, actor, staff } = who;
+    if (String(target.mobile || "") === mobile) return res.json({ ok: true, userId: String(target._id), mobile, verified: false, changed: false });
+    await User.updateOne(
+      { _id: target._id },
+      mobile
+        ? { $set: { mobile, mobileVerifiedAt: null, mobileSetAt: new Date(), mobileSetBy: `${staff ? "staff" : "workspace_leader"}:${normEmail(actor.email || "")}` } }
+        : { $unset: { mobile: 1, mobileVerifiedAt: 1 }, $set: { mobileSetAt: new Date(), mobileSetBy: `${staff ? "staff" : "workspace_leader"}:${normEmail(actor.email || "")}` } },
+    );
+    res.json({ ok: true, userId: String(target._id), mobile, verified: false, changed: true });
+  } catch (err: any) {
+    console.error("[customerUsers:mobile] error", err);
+    res.status(500).json({ error: "Failed to update the mobile number" });
+  }
+}
+
 async function renameCompanyMember(req: any, res: any, findMember: (customerId: string) => Promise<any>) {
   try {
-    const actor = req.user || {};
-    const actorEmail = normEmail(actor.email || "");
-    const staff = isStaffPrivileged(actor);
-
-    const customerId = await resolveCustomerId(req);
-    if (!customerId) {
-      return res.status(400).json({
-        error: staff ? "Please set Customer ID first (Business id) to load the workspace." : "Customer workspace not found for this login",
-      });
-    }
-
-    if (!staff) {
-      const me: any = await getActorMember(customerId, actorEmail);
-      if (!me || me.isActive === false || String(me.role || "").toUpperCase() !== "WORKSPACE_LEADER") {
-        return res.status(403).json({ error: "Only your Workspace Leader or Plumtrips can change other people's names" });
-      }
-    }
-
-    const m: any = await findMember(customerId);
-    if (!m) return res.status(404).json({ error: "Member not found" });
-
-    const email = normEmail(m.email);
-    const ws: any = await CustomerWorkspace.findOne({ customerId }).select("_id").lean();
-    const target: any = await User.findOne({ $or: [{ email }, { officialEmail: email }] })
-      .select("_id email customerId workspaceId roles accountType")
-      .lean();
-    if (!target) return res.status(409).json({ error: "This person has no login yet", code: "NO_LOGIN" });
-
-    // The login must belong to this company: its home company, its workspace,
-    // or an active membership here (a second company).
-    const belongs =
-      String(target.customerId || "") === String(customerId) ||
-      (!!ws && String(target.workspaceId || "") === String(ws._id)) ||
-      (!!ws &&
-        !!(await WorkspaceMembership.exists({ userId: target._id, workspaceId: ws._id, status: "ACTIVE" })));
-    if (!belongs) return res.status(403).json({ error: "This login belongs to another company" });
-    if (!staff && isStaffPrivileged(target)) {
-      return res.status(403).json({ error: "Plumtrips staff names can't be changed here" });
-    }
+    const who = await companyLoginFor(req, res, findMember, "names");
+    if (!who) return;
+    const { actor, staff, customerId, m, target } = who;
 
     const out = await renameUser({
       userId: target._id,
@@ -2509,16 +2560,19 @@ router.patch("/:id/name", requireAuth, (req: any, res) =>
   }),
 );
 
-router.patch("/user/:userId/name", requireAuth, (req: any, res) =>
-  renameCompanyMember(req, res, async (customerId) => {
-    const userId = normStr(req.params?.userId);
-    if (!mongoose.isValidObjectId(userId)) return null;
-    const u: any = await User.findById(userId).select("email officialEmail").lean();
-    if (!u) return null;
-    const emails = [normEmail(u.email), normEmail(u.officialEmail || "")].filter(Boolean);
-    return CustomerMember.findOne({ customerId, email: { $in: emails } }).lean().exec();
-  }),
-);
+/** The roster row of login :userId in this company (Team page routes). */
+const memberByUserId = (req: any) => async (customerId: string) => {
+  const userId = normStr(req.params?.userId);
+  if (!mongoose.isValidObjectId(userId)) return null;
+  const u: any = await User.findById(userId).select("email officialEmail").lean();
+  if (!u) return null;
+  const emails = [normEmail(u.email), normEmail(u.officialEmail || "")].filter(Boolean);
+  return CustomerMember.findOne({ customerId, email: { $in: emails } }).lean().exec();
+};
+
+router.patch("/user/:userId/name", requireAuth, (req: any, res) => renameCompanyMember(req, res, memberByUserId(req)));
+
+router.patch("/user/:userId/mobile", requireAuth, (req: any, res) => setCompanyMemberMobile(req, res, memberByUserId(req)));
 
 /**
  * POST /api/customer/users/:id/reinvite

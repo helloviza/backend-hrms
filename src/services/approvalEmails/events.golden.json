@@ -1,0 +1,3409 @@
+[
+ {
+  "event": "request_submitted_approver",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "approver@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "approver@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "fc5614e0b6b8386dc2802589"
+   }
+  ]
+ },
+ {
+  "event": "request_submitted_approver",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed — StatusNeo (REQ-WFPEND)",
+    "html": "4f825d929c851582be615f8a"
+   }
+  ]
+ },
+ {
+  "event": "request_submitted_approver",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_submitted_leaders",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "fc5614e0b6b8386dc2802589"
+   }
+  ]
+ },
+ {
+  "event": "request_submitted_leaders",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_submitted_leaders",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_step_pending",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "7b49b1d3c2a90d28a13b7608"
+   }
+  ]
+ },
+ {
+  "event": "request_step_pending",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_step_pending",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_submitted_confirmation",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "We've received your travel request — REQ-PLAIN1",
+    "html": "38cb4d3082859294754edb93"
+   }
+  ]
+ },
+ {
+  "event": "request_submitted_confirmation",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "We've received your travel request — REQ-WFPEND",
+    "html": "be547a38a33205531805a582"
+   }
+  ]
+ },
+ {
+  "event": "request_submitted_confirmation",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "We've received your travel request — REQ-WFDONE",
+    "html": "8445bef6d4d65d4322d503f7"
+   }
+  ]
+ },
+ {
+  "event": "request_auto_approved",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Request Approved — REQ-PLAIN1",
+    "html": "980971cb6ff93cf705511215"
+   }
+  ]
+ },
+ {
+  "event": "request_auto_approved",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Request Approved — REQ-WFPEND",
+    "html": "09937e265446840dea859fbe"
+   }
+  ]
+ },
+ {
+  "event": "request_auto_approved",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Request Approved — REQ-WFDONE",
+    "html": "5109fdacfae527f281f63861"
+   }
+  ]
+ },
+ {
+  "event": "request_resent",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "approver@plain.test",
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "approver@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "db5d268fda20bd8cc772782e"
+   },
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "db5d268fda20bd8cc772782e"
+   }
+  ]
+ },
+ {
+  "event": "request_resent",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed — StatusNeo (REQ-WFPEND)",
+    "html": "421a2de79fa10cdd7590886f"
+   }
+  ]
+ },
+ {
+  "event": "request_resent",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_resubmitted",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "approver@plain.test",
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "approver@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed (Resubmitted) — Plain Co (REQ-PLAIN1)",
+    "html": "1ad5fc63825e26912e7f914f"
+   },
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed (Resubmitted) — Plain Co (REQ-PLAIN1)",
+    "html": "1ad5fc63825e26912e7f914f"
+   }
+  ]
+ },
+ {
+  "event": "request_resubmitted",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Approval Needed (Resubmitted) — StatusNeo (REQ-WFPEND)",
+    "html": "a8a2d1adb0bb086efb04964b"
+   }
+  ]
+ },
+ {
+  "event": "request_resubmitted",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_reminder",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "approver@plain.test",
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "approver@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "0a7ef8ebc42c6aea0fdcd6c8"
+   },
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "0a7ef8ebc42c6aea0fdcd6c8"
+   }
+  ]
+ },
+ {
+  "event": "request_reminder",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Approval Needed — StatusNeo (REQ-WFPEND)",
+    "html": "5588b69ce6f9170f0e908320"
+   }
+  ]
+ },
+ {
+  "event": "request_reminder",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_approved",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Request approved — Plain Co (REQ-PLAIN1)",
+    "html": "d7ae1f77c086b7e9c4a9f835"
+   }
+  ]
+ },
+ {
+  "event": "request_approved",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Request approved — StatusNeo (REQ-WFPEND)",
+    "html": "0232748189cd515f9bc0d1b4"
+   }
+  ]
+ },
+ {
+  "event": "request_approved",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Request approved — StatusNeo (REQ-WFDONE)",
+    "html": "e351aabc14b06a9c3ee28e09"
+   }
+  ]
+ },
+ {
+  "event": "request_approved_fyi",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Request approved — REQ-PLAIN1",
+    "html": "31ef4a9e7f6e5b00350b7b3b"
+   }
+  ]
+ },
+ {
+  "event": "request_approved_fyi",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_approved_fyi",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Request approved — REQ-WFDONE",
+    "html": "f41500b557e0b4a170433d20"
+   }
+  ]
+ },
+ {
+  "event": "request_declined",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Request Has Been Declined — REQ-PLAIN1",
+    "html": "d56e45528a7549efb99345f4"
+   }
+  ]
+ },
+ {
+  "event": "request_declined",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Request Has Been Declined — REQ-WFPEND",
+    "html": "ef877230eb8f9a7eaba23c2b"
+   }
+  ]
+ },
+ {
+  "event": "request_declined",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Request Has Been Declined — REQ-WFDONE",
+    "html": "e169f7f510c2cc9a47bf85b6"
+   }
+  ]
+ },
+ {
+  "event": "request_declined_fyi",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Request declined — REQ-PLAIN1",
+    "html": "b709a22d8d487e5435d6229c"
+   }
+  ]
+ },
+ {
+  "event": "request_declined_fyi",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_declined_fyi",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Request declined — REQ-WFDONE",
+    "html": "ed37aecd255688f0df2aed7d"
+   }
+  ]
+ },
+ {
+  "event": "clarification_asked",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your approver has a question — REQ-PLAIN1",
+    "html": "678bb7af529e2aedf724f26c"
+   }
+  ]
+ },
+ {
+  "event": "clarification_asked",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your approver has a question — REQ-WFPEND",
+    "html": "e3e787224cde076db9d21ccb"
+   }
+  ]
+ },
+ {
+  "event": "clarification_asked",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your approver has a question — REQ-WFDONE",
+    "html": "5f4d915d1ad71dbd8efd7ff3"
+   }
+  ]
+ },
+ {
+  "event": "clarification_answered",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "approver@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "approver@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Reply received — Approval Needed — Plain Co (REQ-PLAIN1)",
+    "html": "f89d2a4926d9b6a9b79826de"
+   }
+  ]
+ },
+ {
+  "event": "clarification_answered",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Reply received — Approval Needed — StatusNeo (REQ-WFPEND)",
+    "html": "fbeac020dda270a6ec650e97"
+   }
+  ]
+ },
+ {
+  "event": "clarification_answered",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "plain",
+  "variant": {
+   "watcherEvent": "submitted"
+  },
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "plain",
+  "variant": {
+   "watcherEvent": "approved"
+  },
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "plain",
+  "variant": {
+   "watcherEvent": "declined"
+  },
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "plain",
+  "variant": {
+   "watcherEvent": "booking_done"
+  },
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "plain",
+  "variant": {
+   "watcherEvent": "withdrawn"
+  },
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "plain",
+  "variant": {
+   "watcherEvent": "cancelled"
+  },
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "watcherEvent": "submitted"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was submitted — REQ-WFPEND",
+    "html": "d8703031a2f4eadd5edaf41f"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "watcherEvent": "approved"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was approved — REQ-WFPEND",
+    "html": "34bd0f0ea382a32426fd28c6"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "watcherEvent": "declined"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was declined — REQ-WFPEND",
+    "html": "2a2f200d08a5c93cf9e9c988"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "watcherEvent": "booking_done"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request is booked — REQ-WFPEND",
+    "html": "35796432ec79fd10c3218927"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "watcherEvent": "withdrawn"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was withdrawn — REQ-WFPEND",
+    "html": "8791c59ee94751dcd4e79ad0"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "watcherEvent": "cancelled"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was cancelled — REQ-WFPEND",
+    "html": "e63d54032f09e2eadbbe4620"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "watcherEvent": "submitted"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was submitted — REQ-WFDONE",
+    "html": "88e9e39d5f0f1b5e30f9cb0e"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "watcherEvent": "approved"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was approved — REQ-WFDONE",
+    "html": "14bbfe0a051bc18d88efaaea"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "watcherEvent": "declined"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was declined — REQ-WFDONE",
+    "html": "e460042820c891fc2008edac"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "watcherEvent": "booking_done"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request is booked — REQ-WFDONE",
+    "html": "cbd7638b875a8913c43e720a"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "watcherEvent": "withdrawn"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was withdrawn — REQ-WFDONE",
+    "html": "90685b3f84e5ce0aa6771948"
+   }
+  ]
+ },
+ {
+  "event": "request_watcher_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "watcherEvent": "cancelled"
+  },
+  "recipients": {
+   "to": [
+    "rm@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "rm@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "FYI: Esha Employee's travel request was cancelled — REQ-WFDONE",
+    "html": "6a0035da624f2e7028ce2632"
+   }
+  ]
+ },
+ {
+  "event": "request_travel_admin_fyi",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_travel_admin_fyi",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ta@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ta@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Approved — Esha Employee's travel request — REQ-WFPEND",
+    "html": "fd60a03ff257d05b0d80721f"
+   }
+  ]
+ },
+ {
+  "event": "request_travel_admin_fyi",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ta@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ta@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Approved — Esha Employee's travel request — REQ-WFDONE",
+    "html": "d489c86fe6e7605ecbf6fd29"
+   }
+  ]
+ },
+ {
+  "event": "travel_desk_pending",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "travel_desk_pending",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "travel_desk_pending",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "travel_desk_sent",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Sent to Plumtrips for booking — REQ-PLAIN1",
+    "html": "c10677a4230d8af535ba0125"
+   }
+  ]
+ },
+ {
+  "event": "travel_desk_sent",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Sent to Plumtrips for booking — REQ-WFPEND",
+    "html": "c8c939bcd84f03429d35bf28"
+   }
+  ]
+ },
+ {
+  "event": "travel_desk_sent",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Sent to Plumtrips for booking — REQ-WFDONE",
+    "html": "7f5c1b56e0bb03dc897c86c4"
+   }
+  ]
+ },
+ {
+  "event": "request_withdrawn",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_withdrawn",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_withdrawn",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_cancelled_fyi",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [],
+   "cc": []
+  },
+  "skipped": "no-recipients",
+  "mails": []
+ },
+ {
+  "event": "request_cancelled_fyi",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ta@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ta@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Cancelled — Esha Employee's travel request — REQ-WFPEND",
+    "html": "7c0bf57c339b0032ab8da8e3"
+   }
+  ]
+ },
+ {
+  "event": "request_cancelled_fyi",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ta@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ta@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Cancelled — Esha Employee's travel request — REQ-WFDONE",
+    "html": "5023887c5056e311ac094477"
+   }
+  ]
+ },
+ {
+  "event": "ops_new_case",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "New case — REQ-PLAIN1 — Plain Co",
+    "html": "0d90e28ecf208eb52489decf"
+   }
+  ]
+ },
+ {
+  "event": "ops_new_case",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "New case — REQ-WFPEND — StatusNeo",
+    "html": "4ecaae108b69c802c9b96557"
+   }
+  ]
+ },
+ {
+  "event": "ops_new_case",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "New case — REQ-WFDONE — StatusNeo",
+    "html": "ff49378f7d4373194bb2a7d1"
+   }
+  ]
+ },
+ {
+  "event": "ops_no_agent",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Unassigned — no agent available — REQ-PLAIN1 — Plain Co",
+    "html": "17766c43c600774cf7aeda7d"
+   }
+  ]
+ },
+ {
+  "event": "ops_no_agent",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Unassigned — no agent available — REQ-WFPEND — StatusNeo",
+    "html": "d619f78f91bbae0b48eb866d"
+   }
+  ]
+ },
+ {
+  "event": "ops_no_agent",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Unassigned — no agent available — REQ-WFDONE — StatusNeo",
+    "html": "8fe4fe7a8cd081bd6b684199"
+   }
+  ]
+ },
+ {
+  "event": "case_assigned",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "agent@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "agent@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "APPROVALS",
+    "subject": "Assigned to you — REQ-PLAIN1 — Plain Co",
+    "html": "8cd01d0c55a7e0c71264a898"
+   }
+  ]
+ },
+ {
+  "event": "case_assigned",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "agent@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "agent@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "APPROVALS",
+    "subject": "Assigned to you — REQ-WFPEND — StatusNeo",
+    "html": "789f5f95ef98a645a2ff440c"
+   }
+  ]
+ },
+ {
+  "event": "case_assigned",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "agent@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "agent@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "APPROVALS",
+    "subject": "Assigned to you — REQ-WFDONE — StatusNeo",
+    "html": "37012a9b3fe2de65aa4ecd0a"
+   }
+  ]
+ },
+ {
+  "event": "proposal_submitted",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "approver@plain.test",
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "approver@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Proposal Approval Needed — REQ-PLAIN1",
+    "html": "1d952a192231df9f4a3ad923"
+   },
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Proposal Approval Needed — REQ-PLAIN1",
+    "html": "1d952a192231df9f4a3ad923"
+   }
+  ]
+ },
+ {
+  "event": "proposal_submitted",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test",
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Proposal Approval Needed — REQ-WFPEND",
+    "html": "00220d88bda9329e8a944082"
+   },
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Proposal Approval Needed — REQ-WFPEND",
+    "html": "00220d88bda9329e8a944082"
+   }
+  ]
+ },
+ {
+  "event": "proposal_submitted",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test",
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Proposal Approval Needed — REQ-WFDONE",
+    "html": "9326542e96431dd623930667"
+   },
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Proposal Approval Needed — REQ-WFDONE",
+    "html": "9326542e96431dd623930667"
+   }
+  ]
+ },
+ {
+  "event": "proposal_ready",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your travel proposal is ready — REQ-PLAIN1",
+    "html": "293af8cb48527a04c302cd1d"
+   }
+  ]
+ },
+ {
+  "event": "proposal_ready",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your travel proposal is ready — REQ-WFPEND",
+    "html": "d988581dabcef111850df8b5"
+   }
+  ]
+ },
+ {
+  "event": "proposal_ready",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your travel proposal is ready — REQ-WFDONE",
+    "html": "0671d9b27a6c0186f241c50c"
+   }
+  ]
+ },
+ {
+  "event": "proposal_reminder",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "approver@plain.test",
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "approver@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Proposal Approval Needed — REQ-PLAIN1",
+    "html": "7872ff8c27c891558ac235ca"
+   },
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Proposal Approval Needed — REQ-PLAIN1",
+    "html": "7872ff8c27c891558ac235ca"
+   }
+  ]
+ },
+ {
+  "event": "proposal_reminder",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test",
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Proposal Approval Needed — REQ-WFPEND",
+    "html": "25d35a562615de2c2de6579c"
+   },
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Proposal Approval Needed — REQ-WFPEND",
+    "html": "25d35a562615de2c2de6579c"
+   }
+  ]
+ },
+ {
+  "event": "proposal_reminder",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "pl@sn.test",
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "pl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Proposal Approval Needed — REQ-WFDONE",
+    "html": "0cee81679eab9db4ec4685b5"
+   },
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "REQUESTS",
+    "subject": "Reminder 2 of 3: Proposal Approval Needed — REQ-WFDONE",
+    "html": "0cee81679eab9db4ec4685b5"
+   }
+  ]
+ },
+ {
+  "event": "proposal_approved",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Proposal Has Been Approved — REQ-PLAIN1",
+    "html": "4f2c15e5b24a2c548816a652"
+   }
+  ]
+ },
+ {
+  "event": "proposal_approved",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Proposal Has Been Approved — REQ-WFPEND",
+    "html": "8ed452fe6f19b13c06611724"
+   }
+  ]
+ },
+ {
+  "event": "proposal_approved",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Proposal Has Been Approved — REQ-WFDONE",
+    "html": "8aac9aec8f9eb8e0669b1934"
+   }
+  ]
+ },
+ {
+  "event": "proposal_declined",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Proposal Has Been Declined — REQ-PLAIN1",
+    "html": "6b25a30d48cba2c61b5e9c6b"
+   }
+  ]
+ },
+ {
+  "event": "proposal_declined",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Proposal Has Been Declined — REQ-WFPEND",
+    "html": "124b40feb04c260e3641d3bf"
+   }
+  ]
+ },
+ {
+  "event": "proposal_declined",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Travel Proposal Has Been Declined — REQ-WFDONE",
+    "html": "28d085de79027fb6e85b8ed3"
+   }
+  ]
+ },
+ {
+  "event": "proposal_changes_requested",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Changes requested on your travel proposal — REQ-PLAIN1",
+    "html": "89a6cbf392cfb9c350e0ddc4"
+   }
+  ]
+ },
+ {
+  "event": "proposal_changes_requested",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Changes requested on your travel proposal — REQ-WFPEND",
+    "html": "d02e6d43b071bfc373d66020"
+   }
+  ]
+ },
+ {
+  "event": "proposal_changes_requested",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Changes requested on your travel proposal — REQ-WFDONE",
+    "html": "1487626e2c5250bd779c5106"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "plain",
+  "variant": {
+   "decision": "APPROVED"
+  },
+  "recipients": {
+   "to": [
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Proposal approved — REQ-PLAIN1",
+    "html": "b0342e9ff496f8e057d50237"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "plain",
+  "variant": {
+   "decision": "DECLINED"
+  },
+  "recipients": {
+   "to": [
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Proposal declined — REQ-PLAIN1",
+    "html": "7c85d2077211092f990afd1f"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "plain",
+  "variant": {
+   "decision": "CHANGES_REQUESTED"
+  },
+  "recipients": {
+   "to": [
+    "leader@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "leader@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "APPROVALS",
+    "subject": "Proposal sent back for changes — REQ-PLAIN1",
+    "html": "f41ad0f4d383b5b6971d373e"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "decision": "APPROVED"
+  },
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Proposal approved — REQ-WFPEND",
+    "html": "c7752e370e9b1420fac843d9"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "decision": "DECLINED"
+  },
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Proposal declined — REQ-WFPEND",
+    "html": "f4cc1c6cc56d783eafca4a0a"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "workflow",
+  "variant": {
+   "decision": "CHANGES_REQUESTED"
+  },
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Proposal sent back for changes — REQ-WFPEND",
+    "html": "251613163b18287171c71c28"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "decision": "APPROVED"
+  },
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Proposal approved — REQ-WFDONE",
+    "html": "81d05580d515c6e9560092e3"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "decision": "DECLINED"
+  },
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Proposal declined — REQ-WFDONE",
+    "html": "ce79ec44948d91df3e35240b"
+   }
+  ]
+ },
+ {
+  "event": "proposal_decision_fyi",
+  "fixture": "workflowDone",
+  "variant": {
+   "decision": "CHANGES_REQUESTED"
+  },
+  "recipients": {
+   "to": [
+    "wl@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "wl@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "APPROVALS",
+    "subject": "Proposal sent back for changes — REQ-WFDONE",
+    "html": "069b0e6f74ccd6a3789cdb74"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "plain",
+  "variant": {
+   "decision": "APPROVED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal approved — REQ-PLAIN1 — Plain Co",
+    "html": "c7ae60bf211e04a785660123"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "plain",
+  "variant": {
+   "decision": "DECLINED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal declined — REQ-PLAIN1 — Plain Co",
+    "html": "bdc3c059ffbc5ceab6f2ac38"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "plain",
+  "variant": {
+   "decision": "CHANGES_REQUESTED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal changes requested — REQ-PLAIN1 — Plain Co",
+    "html": "a480326544de8d69e4686e2f"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "workflow",
+  "variant": {
+   "decision": "APPROVED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal approved — REQ-WFPEND — StatusNeo",
+    "html": "b3008e163d80740340f86672"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "workflow",
+  "variant": {
+   "decision": "DECLINED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal declined — REQ-WFPEND — StatusNeo",
+    "html": "fb655db658fa499dc93eddb6"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "workflow",
+  "variant": {
+   "decision": "CHANGES_REQUESTED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal changes requested — REQ-WFPEND — StatusNeo",
+    "html": "11a406618bd1b7130547b944"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "workflowDone",
+  "variant": {
+   "decision": "APPROVED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal approved — REQ-WFDONE — StatusNeo",
+    "html": "120891c36c98451e25f93c71"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "workflowDone",
+  "variant": {
+   "decision": "DECLINED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal declined — REQ-WFDONE — StatusNeo",
+    "html": "2655f5245584698da533486b"
+   }
+  ]
+ },
+ {
+  "event": "ops_proposal_outcome",
+  "fixture": "workflowDone",
+  "variant": {
+   "decision": "CHANGES_REQUESTED"
+  },
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": [
+    "agent@plumtrips.com"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [
+     "agent@plumtrips.com"
+    ],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Proposal changes requested — REQ-WFDONE — StatusNeo",
+    "html": "921b262a86b6194a4b127d5c"
+   }
+  ]
+ },
+ {
+  "event": "booking_started",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Booking in progress — REQ-PLAIN1",
+    "html": "53097d08377b23c1da6b1949"
+   }
+  ]
+ },
+ {
+  "event": "booking_started",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Booking in progress — REQ-WFPEND",
+    "html": "5e414d50b94aeee56c6ea1bf"
+   }
+  ]
+ },
+ {
+  "event": "booking_started",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Booking in progress — REQ-WFDONE",
+    "html": "9caed97ad52fe2f74569a1ff"
+   }
+  ]
+ },
+ {
+  "event": "booking_on_hold",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your booking is on hold — REQ-PLAIN1",
+    "html": "e36749ebe24c6873e1217f70"
+   }
+  ]
+ },
+ {
+  "event": "booking_on_hold",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your booking is on hold — REQ-WFPEND",
+    "html": "180afa33ee17c78fce690674"
+   }
+  ]
+ },
+ {
+  "event": "booking_on_hold",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your booking is on hold — REQ-WFDONE",
+    "html": "a02bb898d823b78146a469ce"
+   }
+  ]
+ },
+ {
+  "event": "booking_cancelled",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Booking Update — Request Cancelled — REQ-PLAIN1",
+    "html": "e19707a524c95835cdda02a3"
+   }
+  ]
+ },
+ {
+  "event": "booking_cancelled",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Booking Update — Request Cancelled — REQ-WFPEND",
+    "html": "97571817410be590666c93c5"
+   }
+  ]
+ },
+ {
+  "event": "booking_cancelled",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Booking Update — Request Cancelled — REQ-WFDONE",
+    "html": "050228c3bbfaa7e24e05d1ba"
+   }
+  ]
+ },
+ {
+  "event": "booking_done",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": [
+    "approver@plain.test",
+    "leader@plain.test"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [
+     "approver@plain.test",
+     "leader@plain.test"
+    ],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Booking has been Processed — Plain Co (REQ-PLAIN1)",
+    "html": "5848ba3cda46657a5dd60311"
+   }
+  ]
+ },
+ {
+  "event": "booking_done",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": [
+    "pl@sn.test",
+    "wl@sn.test",
+    "ta@sn.test",
+    "rm@sn.test"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [
+     "pl@sn.test",
+     "rm@sn.test",
+     "ta@sn.test",
+     "wl@sn.test"
+    ],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Booking has been Processed — StatusNeo (REQ-WFPEND)",
+    "html": "7bd277f2f91e935dc10df63b"
+   }
+  ]
+ },
+ {
+  "event": "booking_done",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": [
+    "pl@sn.test",
+    "wl@sn.test",
+    "ta@sn.test",
+    "rm@sn.test"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [
+     "pl@sn.test",
+     "rm@sn.test",
+     "ta@sn.test",
+     "wl@sn.test"
+    ],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your Booking has been Processed — StatusNeo (REQ-WFDONE)",
+    "html": "1c404afb65b3cc959821ac0b"
+   }
+  ]
+ },
+ {
+  "event": "documents_ready",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "riya@plain.test"
+   ],
+   "cc": [
+    "approver@plain.test",
+    "leader@plain.test"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "riya@plain.test"
+    ],
+    "cc": [
+     "approver@plain.test",
+     "leader@plain.test"
+    ],
+    "from": "",
+    "replyTo": "ops@plumtrips.com",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your travel documents — Plain Co (REQ-PLAIN1)",
+    "html": "752c8ea6dd80047e55fadee6"
+   }
+  ]
+ },
+ {
+  "event": "documents_ready",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": [
+    "pl@sn.test",
+    "wl@sn.test",
+    "ta@sn.test",
+    "rm@sn.test"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [
+     "pl@sn.test",
+     "rm@sn.test",
+     "ta@sn.test",
+     "wl@sn.test"
+    ],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your travel documents — StatusNeo (REQ-WFPEND)",
+    "html": "8c01650d5e543a8ff78d4007"
+   }
+  ]
+ },
+ {
+  "event": "documents_ready",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "emp@sn.test"
+   ],
+   "cc": [
+    "pl@sn.test",
+    "wl@sn.test",
+    "ta@sn.test",
+    "rm@sn.test"
+   ]
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "emp@sn.test"
+    ],
+    "cc": [
+     "pl@sn.test",
+     "rm@sn.test",
+     "ta@sn.test",
+     "wl@sn.test"
+    ],
+    "from": "\"StatusNeo Travel via Plumtrips\" <confirmations@plumtrips.com>",
+    "replyTo": "ta@sn.test",
+    "kind": "CONFIRMATIONS",
+    "subject": "Your travel documents — StatusNeo (REQ-WFDONE)",
+    "html": "93060b1e16364f9457565f19"
+   }
+  ]
+ },
+ {
+  "event": "ops_customer_cancelled",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": "no-trigger",
+  "mails": []
+ },
+ {
+  "event": "ops_customer_cancelled",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": "no-trigger",
+  "mails": []
+ },
+ {
+  "event": "ops_customer_cancelled",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": "no-trigger",
+  "mails": []
+ },
+ {
+  "event": "email_send_failed_alert",
+  "fixture": "plain",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Email not delivered — REQ-PLAIN1 — Booking processed",
+    "html": "d23d71f08a25bb40d42e8cc7"
+   }
+  ]
+ },
+ {
+  "event": "email_send_failed_alert",
+  "fixture": "workflow",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Email not delivered — REQ-WFPEND — Booking processed",
+    "html": "e9832782917386b49dbfc11a"
+   }
+  ]
+ },
+ {
+  "event": "email_send_failed_alert",
+  "fixture": "workflowDone",
+  "variant": {},
+  "recipients": {
+   "to": [
+    "ops@plumtrips.com"
+   ],
+   "cc": []
+  },
+  "skipped": null,
+  "mails": [
+   {
+    "to": [
+     "ops@plumtrips.com"
+    ],
+    "cc": [],
+    "from": "",
+    "replyTo": "",
+    "kind": "NOTIFICATIONS",
+    "subject": "Email not delivered — REQ-WFDONE — Booking processed",
+    "html": "1d5935d5645ee892af7df8bb"
+   }
+  ]
+ }
+]

@@ -65,6 +65,16 @@ const UserSchema = new Schema(
 
     phone: { type: String, trim: true },
     personalContact: { type: String, trim: true }, // personal mobile
+    /**
+     * Optional login mobile (canonical digits, utils/phone.ts), set by the
+     * Workspace Leader (Team page) or the S7 sheet. NEVER used to send
+     * anything until mobileVerifiedAt is set (a later verification step);
+     * a changed number is unverified again.
+     */
+    mobile: { type: String, trim: true, default: undefined },
+    mobileVerifiedAt: { type: Date, default: undefined },
+    mobileSetAt: { type: Date, default: undefined },
+    mobileSetBy: { type: String, default: undefined },
 
     /**
      * WhatsApp sender id for Cloud-API inbound capture (Expense Management).

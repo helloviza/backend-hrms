@@ -227,7 +227,8 @@ describe("the reporting manager watches", () => {
     mails.length = 0;
     const doc: any = await ApprovalRequest.findById(a).exec();
     await markRequestDone({ doc, admin: { email: "ops@plumtrips.test", name: "Ops" }, comment: "Booked" });
-    expect(mailsTo(RM.email).map((m) => m.subject)).toEqual([expect.stringMatching(/^FYI: .* is booked/)]);
+    // §24.3 c: the reporting manager is copied on the full closure (with documents), not a bare FYI.
+    expect(mailsTo(RM.email).map((m) => m.subject)).toEqual([expect.stringMatching(/Your Booking has been Processed/)]);
     const done = mails.find((m) => /Processed/.test(String(m.subject)))!;
     expect([done.cc].flat().join(",")).toContain(TRAVEL);
 

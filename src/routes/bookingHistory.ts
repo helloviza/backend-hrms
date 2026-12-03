@@ -13,6 +13,7 @@ import { actsAsWorkspaceLeader } from "../services/activeMembership.js";
 import { actorNamesOnResponse, userNames, nameOrUnknown, collectActorRows, resolveActors, maskStaffActors } from "../services/actorNames.js";
 import { publicDocuments, requestDocumentsVisibleTo } from "../services/bookingDocuments.js";
 import { dateRangeOr400, withDateRange } from "../utils/dateRange.js";
+import { STAFF_QUEUE_ONLY } from "../services/travelDeskPhase.js";
 
 const router = Router();
 // Activity rows name people, never ids; customers see staff as "Plumtrips
@@ -411,7 +412,8 @@ router.get("/admin/history", requireAuth, async (req: Request, res: Response) =>
   const range = dateRangeOr400(req, res);
   if (range === false) return;
 
-  const rows = await ApprovalRequest.find(withDateRange({ adminState: { $in: states }, ...queueCaseScope(req) }, range) as any)
+  // Staff history: never a request only the client's travel desk handled (§24.3 b).
+  const rows = await ApprovalRequest.find(withDateRange({ adminState: { $in: states }, ...queueCaseScope(req), ...STAFF_QUEUE_ONLY }, range) as any)
     .sort({ updatedAt: -1 })
     .lean();
 
@@ -473,7 +475,7 @@ router.get("/history", requireAuth, async (req: Request, res: Response) => {
 
   // Staff (Admin Queue): every tenant, held to their queue scope
   if (queueViewer) {
-    const rows = await ApprovalRequest.find({ ...base, ...queueCaseScope(req) } as any).sort({ updatedAt: -1 }).lean();
+    const rows = await ApprovalRequest.find({ ...base, ...queueCaseScope(req), ...STAFF_QUEUE_ONLY } as any).sort({ updatedAt: -1 }).lean();
     const travelerMap = await buildTravelerIdMap(rows);
     const people = await peopleNames(rows);
     return res.json({

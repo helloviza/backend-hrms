@@ -273,11 +273,12 @@ describe("D11 / F1 — Mark done (rest not needed)", () => {
     expect(String(done[0].to)).toContain(ASHA.email);
     expect([done[0].cc].flat().join(",")).toContain(TRAVEL_ADMIN);
     expect(done[0].html).toContain("Not needed: Cab");
-    // The watcher's "booked" FYI names what was not booked.
+    // The watcher (booking_done listed) is copied on the closure itself (§24.3 c), which
+    // names what was not needed — no separate "booked" FYI on top of it.
     const fyi = mailsTo(RAVI.email);
-    expect(fyi.map((m) => m.subject)).toEqual([expect.stringMatching(/is booked/)]);
-    expect(fyi[0].html).toContain("Not booked (not needed)");
-    expect(fyi[0].html).toContain("Cab");
+    expect(fyi.map((m) => m.subject)).toEqual([expect.stringMatching(/Processed/)]);
+    expect([done[0].cc].flat()).toContain(RAVI.email);
+    expect(fyi[0].html).toContain("Not needed: Cab");
     // No price leaks into any customer email.
     for (const m of mails) expect(String(m.html)).not.toMatch(/9800|12000|9,800|12,000/);
   });

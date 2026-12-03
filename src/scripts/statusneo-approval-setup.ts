@@ -31,6 +31,8 @@
 // Sheets (first sheet of the file; header names are case- and space-insensitive):
 //   departments: Department | Head Employee ID | Head Email
 //   people:      Employee ID | Email | Department | Reporting Manager Employee ID | Reporting Manager Email
+//                [| Project Lead Employee ID | Project Lead Email]   (StatusNeo v2, PROJECT_LEAD step)
+//                [| Mobile]   (optional; stored on the login unverified — never used to send until verified)
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -43,6 +45,7 @@ import User from "../models/User.js";
 import WorkspaceMembership from "../models/WorkspaceMembership.js";
 import { appendWorkflowAudit } from "../services/approvalWorkflow/store.js";
 import { runWorkflowPublish } from "./approval-workflow-publish.js";
+import { toCanonical } from "../utils/phone.js";
 
 type AnyObj = Record<string, any>;
 const str = (v: any) => String(v ?? "").trim();
@@ -52,7 +55,18 @@ const rx = (s: string) => new RegExp(`^${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"
 export const DEFAULT_CONFIG = path.join(path.dirname(fileURLToPath(import.meta.url)), "data", "statusneo-approval-workflow.json");
 
 export type DeptRow = { department: string; headEmployeeId: string; headEmail: string };
-export type PersonRow = { employeeId: string; email: string; department: string; managerEmployeeId: string; managerEmail: string };
+export type PersonRow = {
+  employeeId: string;
+  email: string;
+  department: string;
+  managerEmployeeId: string;
+  managerEmail: string;
+  /** Optional (StatusNeo v2): TravellerProfile.projectLeadId. */
+  leadEmployeeId?: string;
+  leadEmail?: string;
+  /** Optional: the login's mobile (User.mobile, unverified). */
+  mobile?: string;
+};
 
 /** First sheet of an .xlsx / .csv as rows keyed by normalised header ("Head Email" → "heademail"). */
 export function readSheet(file: string): AnyObj[] {
@@ -74,6 +88,10 @@ export const toPersonRows = (rows: AnyObj[]): PersonRow[] =>
       department: pick(r, "department", "departmentname"),
       managerEmployeeId: pick(r, "reportingmanageremployeeid", "manageremployeeid", "rmemployeeid"),
       managerEmail: low(pick(r, "reportingmanageremail", "manageremail", "rmemail")),
+      // Optional columns: absent from the row unless the sheet fills them.
+      ...(pick(r, "projectleademployeeid", "leademployeeid", "plemployeeid") ? { leadEmployeeId: pick(r, "projectleademployeeid", "leademployeeid", "plemployeeid") } : {}),
+      ...(pick(r, "projectleademail", "leademail", "plemail") ? { leadEmail: low(pick(r, "projectleademail", "leademail", "plemail")) } : {}),
+      ...(pick(r, "mobile", "mobileno", "mobilenumber", "phone") ? { mobile: pick(r, "mobile", "mobileno", "mobilenumber", "phone") } : {}),
     }))
     .filter((r) => r.employeeId || r.email);
 
@@ -98,6 +116,8 @@ export type SetupReport = {
   profilesLinked: string[];
   departmentsSet: string[];
   managersSet: string[];
+  leadsSet: string[];
+  mobilesSet: string[];
   written: boolean;
   publish: string;
 };
@@ -118,15 +138,15 @@ export async function runStatusNeoSetup(opts: SetupOpts): Promise<SetupReport> {
   log(`Workspace: ${wsName} (${String(wsId)}) — Flow 3`);
 
   const problems: string[] = [];
-  const report: SetupReport = { problems, departmentsCreated: [], headsSet: [], profilesLinked: [], departmentsSet: [], managersSet: [], written: false, publish: "" };
+  const report: SetupReport = { problems, departmentsCreated: [], headsSet: [], profilesLinked: [], departmentsSet: [], managersSet: [], leadsSet: [], mobilesSet: [], written: false, publish: "" };
 
   /* ── who is in this workspace ── */
   const memberIds = (await WorkspaceMembership.find({ workspaceId: wsId, status: "ACTIVE" }).select("userId").lean()).map((m: any) => String(m.userId));
   const users: AnyObj[] = await User.find({ $or: [{ workspaceId: wsId }, { _id: { $in: memberIds } }] })
-    .select("email employeeCode firstName lastName name status")
+    .select("email employeeCode firstName lastName name status mobile")
     .lean();
   const profiles: AnyObj[] = await TravellerProfile.find({ workspaceId: wsId, isActive: true })
-    .select("employeeId email firstName lastName claimedBy departmentId reportingManagerId")
+    .select("employeeId email firstName lastName claimedBy departmentId reportingManagerId projectLeadId")
     .lean();
 
   const one = <T>(list: T[], what: string, label: string): T | null => {
@@ -197,6 +217,7 @@ export async function runStatusNeoSetup(opts: SetupOpts): Promise<SetupReport> {
   /* ── people: link, department, reporting manager ── */
   type ProfilePlan = { profileId: any; label: string; set: AnyObj };
   const profilePlans: ProfilePlan[] = [];
+  const mobilePlans: Array<{ userId: any; label: string; mobile: string }> = [];
   const seenPerson = new Set<string>();
   for (const row of opts.people) {
     const label = row.employeeId ? `employee ${row.employeeId}` : row.email;
@@ -209,6 +230,11 @@ export async function runStatusNeoSetup(opts: SetupOpts): Promise<SetupReport> {
     const login = userFor(row.employeeId, row.email, label);
     const prof = profileFor(row.employeeId, row.email, label);
     if (!login || !prof) continue;
+    if (row.mobile) {
+      const mobile = toCanonical(row.mobile);
+      if (!mobile) problems.push(`${label}: mobile "${row.mobile}" is not a phone number`);
+      else if (str(login.mobile) !== mobile) mobilePlans.push({ userId: login._id, label: `${label} (${userLabel(login)})`, mobile });
+    }
     const set: AnyObj = {};
     if (prof.claimedBy && String(prof.claimedBy) !== String(login._id)) {
       problems.push(`${label}: the traveller profile is already linked to another login — not re-linked`);
@@ -241,6 +267,16 @@ export async function runStatusNeoSetup(opts: SetupOpts): Promise<SetupReport> {
       if (inactive(mgr)) problems.push(`reporting manager of ${label}: ${userLabel(mgr)} is inactive`);
       if (String(prof.reportingManagerId || "") !== String(mgr._id)) set.reportingManagerId = mgr._id;
     }
+    if (row.leadEmployeeId || row.leadEmail) {
+      const lead = userFor(row.leadEmployeeId || "", row.leadEmail || "", `project lead of ${label}`);
+      if (!lead) continue;
+      if (String(lead._id) === String(login._id)) {
+        problems.push(`${label}: is listed as their own project lead`);
+        continue;
+      }
+      if (inactive(lead)) problems.push(`project lead of ${label}: ${userLabel(lead)} is inactive`);
+      if (String(prof.projectLeadId || "") !== String(lead._id)) set.projectLeadId = lead._id;
+    }
     if (Object.keys(set).length) profilePlans.push({ profileId: prof._id, label: `${label} (${userLabel(login)})`, set });
   }
 
@@ -253,12 +289,16 @@ export async function runStatusNeoSetup(opts: SetupOpts): Promise<SetupReport> {
     if (p.set.claimedBy) report.profilesLinked.push(p.label);
     if (p.set.departmentId) report.departmentsSet.push(p.label);
     if (p.set.reportingManagerId) report.managersSet.push(p.label);
+    if (p.set.projectLeadId) report.leadsSet.push(p.label);
   }
   log(`Departments to create: ${report.departmentsCreated.length}${report.departmentsCreated.length ? ` (${report.departmentsCreated.join(", ")})` : ""}`);
   log(`Department heads to set: ${report.headsSet.length}${report.headsSet.map((h) => `\n  ${h}`).join("")}`);
   log(`Traveller profiles to link to their login: ${report.profilesLinked.length}`);
   log(`Profile departments to set: ${report.departmentsSet.length}`);
   log(`Reporting managers to set: ${report.managersSet.length}`);
+  log(`Project leads to set: ${report.leadsSet.length}`);
+  for (const m of mobilePlans) report.mobilesSet.push(m.label);
+  log(`Mobiles to set (unverified): ${report.mobilesSet.length}`);
   if (problems.length) log(`PROBLEMS (${problems.length}):${problems.map((p) => `\n  - ${p}`).join("")}`);
 
   // The config, with StatusNeo's own addresses when given.
@@ -267,7 +307,7 @@ export async function runStatusNeoSetup(opts: SetupOpts): Promise<SetupReport> {
   if (opts.travelAdmins?.length) config.email.travelAdminEmails = opts.travelAdmins.map(low);
   if (opts.replyTo) config.email.sender = { ...(config.email.sender || {}), replyTo: low(opts.replyTo) };
 
-  const changes = report.departmentsCreated.length + report.headsSet.length + profilePlans.length;
+  const changes = report.departmentsCreated.length + report.headsSet.length + profilePlans.length + mobilePlans.length;
   if (!opts.apply) {
     const pub = await runWorkflowPublish({ workspaceId: String(wsId), config, actor: opts.actor, summary: "StatusNeo approval workflow (D1–D10)", expectDb: opts.expectDb, apply: false, log });
     report.publish = pub.outcome;
@@ -299,17 +339,23 @@ export async function runStatusNeoSetup(opts: SetupOpts): Promise<SetupReport> {
     if (set.claimedBy) filter.$or = [{ claimedBy: null }, { claimedBy: { $exists: false } }, { claimedBy: set.claimedBy }];
     await TravellerProfile.updateOne(filter, { $set: set });
   }
+  // A new number is unverified: nothing sends to it until it is verified.
+  for (const m of mobilePlans) {
+    await User.updateOne({ _id: m.userId }, { $set: { mobile: m.mobile, mobileVerifiedAt: null, mobileSetAt: new Date(), mobileSetBy: `script:${str(opts.actor)}` } });
+  }
   if (changes) {
     await appendWorkflowAudit({
       workspaceId: wsId,
       action: "ORG_DATA_SET",
-      summary: `StatusNeo setup: ${report.departmentsCreated.length} departments created, ${report.headsSet.length} heads, ${report.profilesLinked.length} links, ${report.departmentsSet.length} departments, ${report.managersSet.length} reporting managers`,
+      summary: `StatusNeo setup: ${report.departmentsCreated.length} departments created, ${report.headsSet.length} heads, ${report.profilesLinked.length} links, ${report.departmentsSet.length} departments, ${report.managersSet.length} reporting managers, ${report.leadsSet.length} project leads, ${report.mobilesSet.length} mobiles`,
       changes: [
         { field: "departmentsCreated", from: null, to: report.departmentsCreated },
         { field: "headsSet", from: null, to: report.headsSet },
         { field: "profilesLinked", from: null, to: report.profilesLinked },
         { field: "departmentsSet", from: null, to: report.departmentsSet },
         { field: "managersSet", from: null, to: report.managersSet },
+        { field: "leadsSet", from: null, to: report.leadsSet },
+        { field: "mobilesSet", from: null, to: report.mobilesSet },
       ],
       reason: problems.length ? `--allow-partial with ${problems.length} problem(s)` : "",
       actor,

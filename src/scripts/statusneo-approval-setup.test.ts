@@ -187,3 +187,58 @@ describe("reading the sheets", () => {
     ]);
   });
 });
+
+describe("project leads (StatusNeo v2)", () => {
+  it("reads the optional Project Lead columns and sets TravellerProfile.projectLeadId by employee ID or email", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sn-setup-"));
+    const peopleCsv = path.join(dir, "people.csv");
+    fs.writeFileSync(peopleCsv, "Employee ID,Email,Department,Reporting Manager Employee ID,Reporting Manager Email,Project Lead Employee ID,Project Lead Email\nSN001,,Engineering,SN003,,SN002,\n,ravi@statusneo.test,Sales,,mira@statusneo.test,,Hari@StatusNeo.test\n");
+    const rows = toPersonRows(readSheet(peopleCsv));
+    expect(rows[0]).toMatchObject({ employeeId: "SN001", leadEmployeeId: "SN002" });
+    expect(rows[1]).toMatchObject({ email: "ravi@statusneo.test", leadEmail: "hari@statusneo.test" });
+
+    const lines: string[] = [];
+    const r = await runStatusNeoSetup({ ...base(), people: rows, apply: true, log: (s) => lines.push(s) });
+    expect(r.problems).toEqual([]);
+    expect(r.leadsSet).toHaveLength(2);
+    expect(lines.join("\n")).toMatch(/Project leads to set: 2/);
+    expect(((await col("travellerprofiles").findOne({ employeeId: "SN001" })) as any).projectLeadId).toEqual(HARI._id);
+    expect(((await col("travellerprofiles").findOne({ email: "ravi@statusneo.test" })) as any).projectLeadId).toEqual(HARI._id);
+    const again = await runStatusNeoSetup({ ...base(), people: rows, apply: true });
+    expect(again.leadsSet).toEqual([]);
+  });
+
+  it("a lead who is not a login here, or the person themselves, is a problem", async () => {
+    const r = await runStatusNeoSetup({
+      ...base(),
+      people: [
+        { employeeId: "SN001", email: "", department: "Engineering", managerEmployeeId: "", managerEmail: "", leadEmployeeId: "SN001" },
+        { employeeId: "", email: "ravi@statusneo.test", department: "Sales", managerEmployeeId: "", managerEmail: "", leadEmail: "nobody@statusneo.test" },
+      ],
+    });
+    expect(r.problems.join("\n")).toMatch(/employee SN001: is listed as their own project lead/);
+    expect(r.problems.join("\n")).toMatch(/project lead of ravi@statusneo.test/);
+  });
+});
+
+describe("mobile column (StatusNeo v2, optional)", () => {
+  it("stores the login's mobile canonical and unverified; a bad number is a problem; idempotent", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sn-setup-"));
+    const peopleCsv = path.join(dir, "people.csv");
+    fs.writeFileSync(peopleCsv, "Employee ID,Email,Department,Reporting Manager Employee ID,Reporting Manager Email,Mobile\nSN001,,Engineering,,,98765 43210\n,ravi@statusneo.test,Sales,,,12\n");
+    const rows = toPersonRows(readSheet(peopleCsv));
+    expect(rows[0]).toMatchObject({ employeeId: "SN001", mobile: "98765 43210" });
+
+    const dry = await runStatusNeoSetup({ ...base(), people: rows });
+    expect(dry.mobilesSet).toHaveLength(1);
+    expect(dry.problems.join("\n")).toMatch(/ravi@statusneo.test: mobile "12" is not a phone number/);
+    const r = await runStatusNeoSetup({ ...base(), people: rows, apply: true, allowPartial: true });
+    expect(r.mobilesSet).toHaveLength(1);
+    const u: any = await col("users").findOne({ employeeCode: "SN001" });
+    expect(u.mobile).toBe("919876543210");
+    expect(u.mobileVerifiedAt ?? null).toBeNull();
+    expect(u.phone).toBeUndefined();
+    const again = await runStatusNeoSetup({ ...base(), people: rows.slice(0, 1), apply: true });
+    expect(again.mobilesSet).toEqual([]);
+  });
+});

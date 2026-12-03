@@ -37,6 +37,12 @@
 //                  (D9); never a decision link
 //   travelAdmins   approval workflow only: the workspace's travel admins
 //                  (email.travelAdminEmails, D1)
+//   closureWatchers approval workflow only: the WATCHER steps' people whose
+//                  step lists booking_done (e.g. the reporting manager) — they
+//                  get the full closure email with the documents (§24.3 c)
+//   deskAdmins     approval workflow travel desk only: the travel admins
+//                  snapshotted on the request (workflow.travelDesk.adminEmails)
+//                  who may book it or send it to Plumtrips (§24.3 b)
 //   pendingApprover approval workflow only: the approver the request was
 //                  waiting on when it was withdrawn or cancelled before a
 //                  decision (managerEmail); nobody once it was decided
@@ -52,6 +58,8 @@ export type EmailRole =
   | "desk"
   | "watchers"
   | "travelAdmins"
+  | "deskAdmins"
+  | "closureWatchers"
   | "pendingApprover";
 
 export type LinkType = "decision-request" | "decision-proposal" | "login" | "staff-login" | "none";
@@ -242,15 +250,35 @@ export const APPROVAL_EMAIL_MAP = {
     subject: "Approved — {requester}'s travel request — {code}",
     notes: "D1: the workspace's email.travelAdminEmails. They are also copied on Booking processed and Documents ready.",
   },
+  travel_desk_pending: {
+    label: "Approved — ready for your travel desk (client travel admins)",
+    flows: BOTH,
+    trigger: "Approval workflow with the travel desk on: the request is approved (last step, a Workspace Leader override, or a Workspace Leader's own request)",
+    to: ["deskAdmins"], cc: [], exclude: ["requester"], excludeActor: false,
+    replyTo: "desk", audience: "customer", perRecipient: true, link: "login",
+    template: "travelDeskPendingHtml",
+    subject: "Ready for your travel desk — {requester}'s travel request — {code}",
+    notes: "§24.3 b. Sent instead of \"Request approved (client travel admins)\". The request is NOT in the Plumtrips ops queue yet: a travel admin books it (\"Booked by us\") or sends it to Plumtrips. Each admin gets their own one-time action links.",
+  },
+  travel_desk_sent: {
+    label: "Sent to Plumtrips by your travel desk (requester)",
+    flows: BOTH,
+    trigger: "Approval workflow travel desk: a travel admin presses Send to Plumtrips",
+    to: ["requester"], cc: [], exclude: [], excludeActor: true,
+    replyTo: "desk", audience: "customer", perRecipient: false, link: "login",
+    template: "travelDeskSentHtml",
+    subject: "Sent to Plumtrips for booking — {code}",
+    notes: "§24.3 b. The watchers hear through \"For your information\" (sent_to_plumtrips); ops through \"New case\".",
+  },
   request_withdrawn: {
     label: "Request withdrawn (approver)",
     flows: BOTH,
     trigger: "Approval workflow requests: the requester withdraws (revokes) a request that is still waiting for a decision",
-    to: ["pendingApprover"], cc: [], exclude: ["requester"], excludeActor: true,
+    to: ["pendingApprover", "deskAdmins"], cc: [], exclude: ["requester"], excludeActor: true,
     replyTo: "desk", audience: "customer", perRecipient: false, link: "none",
     template: "workflowFyiHtml",
     subject: "Withdrawn — {requester}'s travel request — {code}",
-    notes: "D13. The approver no longer needs to decide; the watchers hear through \"For your information\" (withdrawn). Not sent for a request without a workflow.",
+    notes: "D13. The approver no longer needs to decide (or, withdrawn while with the travel desk, §24.3 b: the travel admins no longer need to book it); the watchers hear through \"For your information\" (withdrawn). Not sent for a request without a workflow.",
   },
   request_cancelled_fyi: {
     label: "Request cancelled (travel admins, approver)",
@@ -403,17 +431,17 @@ export const APPROVAL_EMAIL_MAP = {
     label: "Booking processed",
     flows: BOTH,
     trigger: "Ops mark the booking done (queue or proposal page)",
-    to: ["requester"], cc: ["approver", "leaders", "travelAdmins"], exclude: [], excludeActor: false,
+    to: ["requester"], cc: ["approver", "leaders", "travelAdmins", "closureWatchers"], exclude: [], excludeActor: false,
     replyTo: "desk", audience: "customer", perRecipient: false, link: "none",
     template: "bookingDoneHtml",
     subject: "Your Booking has been Processed — {customer} ({code})",
-    notes: "Carries the booking documents. The request records \"notified\" only once the send succeeds.",
+    notes: "Carries the booking documents. The request records \"notified\" only once the send succeeds. Approval workflow: the watchers whose step lists booking_done (e.g. the reporting manager) are copied too and get no separate FYI (§24.3 c). A travel-desk request booked by the client's travel admin (\"Booked by us\") sends this same email with their reference and files.",
   },
   documents_ready: {
     label: "Documents ready",
     flows: BOTH,
     trigger: "A customer document (ticket / voucher / document) is added to a booking whose request is already booked",
-    to: ["requester"], cc: ["approver", "leaders", "travelAdmins"], exclude: [], excludeActor: false,
+    to: ["requester"], cc: ["approver", "leaders", "travelAdmins", "closureWatchers"], exclude: [], excludeActor: false,
     replyTo: "desk", audience: "customer", perRecipient: false, link: "none",
     template: "documentsReadyHtml",
     subject: "Your travel documents — {customer} ({code})",
@@ -456,6 +484,8 @@ export const ROLE_LABEL: Record<EmailRole, string> = {
   desk: "Ops desk (ops@plumtrips.com)",
   watchers: "Watchers (approval workflow, e.g. the reporting manager)",
   travelAdmins: "Client travel admins (approval workflow)",
+  deskAdmins: "Client travel admins on the request's travel desk (approval workflow)",
+  closureWatchers: "Watchers whose step lists booking_done (approval workflow, e.g. the reporting manager)",
   pendingApprover: "The approver it was waiting on (approval workflow, withdrawn / cancelled before a decision)",
 };
 
@@ -466,6 +496,6 @@ export const ROLE_VIEWS: Array<{ title: string; roles: EmailRole[] }> = [
   { title: "Workspace Leader", roles: ["leaders", "deciders", "asker"] },
   { title: "Assigned ops agent", roles: ["agent", "proposalStaff"] },
   { title: "Ops desk (ops@plumtrips.com)", roles: ["desk"] },
-  { title: "Watcher (approval workflow)", roles: ["watchers"] },
-  { title: "Client travel admin (approval workflow)", roles: ["travelAdmins"] },
+  { title: "Watcher (approval workflow)", roles: ["watchers", "closureWatchers"] },
+  { title: "Client travel admin (approval workflow)", roles: ["travelAdmins", "deskAdmins"] },
 ];

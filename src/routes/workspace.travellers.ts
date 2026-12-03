@@ -130,6 +130,18 @@ import { isCstepAdmin } from "../utils/cstepAccess.js";
 // uses, rather than a parallel auth path. See ensureCstepTravellerLogin below.
 import { ensureAuthUserForCustomer, trySendInviteEmailSafe } from "./customerUsers.js";
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
+import { activeWorkflowFor } from "../services/approvalWorkflow/store.js";
+
+/**
+ * Does this workspace route anything by project lead (a published, enabled
+ * approval workflow with a PROJECT_LEAD step, §24.3 a)? The traveller form
+ * shows the Project Lead field only then — or when a profile already has
+ * one — so no other workspace sees a new field.
+ */
+async function projectLeadInUse(workspaceId: any): Promise<boolean> {
+  const wf: any = await activeWorkflowFor(workspaceId).catch(() => null);
+  return !!wf && (wf.steps || []).some((s: any) => s?.type === "PROJECT_LEAD");
+}
 
 const router = Router();
 router.use(requireAuth, requireWorkspace);
@@ -316,7 +328,7 @@ const SELF_EDITABLE_FIELDS = [
  */
 const ADMIN_ONLY_FIELDS = [
   "title", "firstName", "middleName", "lastName",
-  "departmentId", "reportingManagerId", "employeeId",
+  "departmentId", "reportingManagerId", "projectLeadId", "employeeId",
   // Dossier Tab 1 (2026-08-11). All three are assertions the COMPANY makes
   // about where a person sits — job title, which cost centre carries their
   // travel, which office they are based at. Same class as department and
@@ -986,6 +998,30 @@ async function describeLastEditor(
  * Looked up by id AND workspaceId: a stale pointer outside this workspace
  * resolves to no name rather than reading another tenant's user.
  */
+/**
+ * Resolve a projectLeadId from the body (approval workflow PROJECT_LEAD,
+ * §24.3 a): exactly the reporting-manager rule — a User in THIS workspace.
+ * null = cleared; undefined = not supplied; error = refused.
+ */
+async function resolveProjectLeadId(
+  workspaceId: any,
+  raw: any,
+): Promise<{ value?: mongoose.Types.ObjectId | null; error?: string }> {
+  if (raw === undefined) return {};
+  if (raw === null || String(raw).trim() === "") return { value: null };
+  const id = String(raw).trim();
+  if (!mongoose.Types.ObjectId.isValid(id)) return { error: "projectLeadId is not a valid id" };
+  const user: any = await User.findOne({ _id: id, workspaceId }).select("_id").lean();
+  if (!user) return { error: "That project lead is not a user in this workspace" };
+  return { value: user._id };
+}
+
+/** The project lead's display name, looked up inside this workspace only (as describeReportingManager). */
+async function describeProjectLead(traveller: any, workspaceId: any): Promise<string | null> {
+  if (!traveller?.projectLeadId) return null;
+  return describeReportingManager({ reportingManagerId: traveller.projectLeadId }, workspaceId);
+}
+
 async function describeReportingManager(traveller: any, workspaceId: any): Promise<string | null> {
   if (!traveller?.reportingManagerId) return null;
   const u: any = await User.findOne({ _id: traveller.reportingManagerId, workspaceId })
@@ -1631,6 +1667,8 @@ router.get("/me", async (req: any, res: any) => {
       editableFields: canManage ? editableFieldsForRole(member, approverCanManage) : [],
       lastEditedBy: await describeLastEditor(traveller),
       reportingManagerName: await describeReportingManager(traveller, workspaceId),
+      projectLeadName: await describeProjectLead(traveller, workspaceId),
+      projectLeadInUse: !!traveller?.projectLeadId || (await projectLeadInUse(workspaceId)),
       designation: await describeDesignation(traveller, workspaceId),
       dossierHealth: computeDossierHealth(traveller),
       header: await resolveDossierHeader(traveller, workspaceId),
@@ -1694,7 +1732,7 @@ router.get("/reporting-manager-candidates", async (req: any, res: any) => {
       email: u.email,
     }));
 
-    res.json({ ok: true, candidates });
+    res.json({ ok: true, candidates, projectLeadInUse: await projectLeadInUse(workspaceId) });
   } catch (err: any) {
     console.error("[workspace.travellers GET reporting-manager-candidates]", err.message);
     res.status(500).json({ error: err.message });
@@ -2309,6 +2347,8 @@ router.get("/:id", async (req: any, res: any) => {
         : [],
       lastEditedBy: await describeLastEditor(traveller),
       reportingManagerName: await describeReportingManager(traveller, workspaceId),
+      projectLeadName: await describeProjectLead(traveller, workspaceId),
+      projectLeadInUse: !!traveller?.projectLeadId || (await projectLeadInUse(workspaceId)),
       designation: await describeDesignation(traveller, workspaceId),
       dossierHealth: computeDossierHealth(traveller),
       header: await resolveDossierHeader(traveller, workspaceId),
@@ -2399,6 +2439,8 @@ router.post("/", async (req: any, res: any) => {
     if (department.error) return res.status(400).json({ error: department.error });
     const manager = await resolveReportingManagerId(workspaceId, body.reportingManagerId);
     if (manager.error) return res.status(400).json({ error: manager.error });
+    const lead = await resolveProjectLeadId(workspaceId, body.projectLeadId);
+    if (lead.error) return res.status(400).json({ error: lead.error });
     const designation = await resolveDesignationId(workspaceId, body.designationId);
     if (designation.error) return res.status(400).json({ error: designation.error });
 
@@ -2460,6 +2502,7 @@ router.post("/", async (req: any, res: any) => {
       mobileCountryCode: normStr(body.mobileCountryCode) || undefined,
       employeeId,
       reportingManagerId: manager.value ?? undefined,
+      projectLeadId: lead.value ?? undefined,
       designationId: designation.value ?? null,
       costCenterId: normStr(body.costCenterId) || undefined,
       workLocation: normStr(body.workLocation) || undefined,
@@ -2638,6 +2681,11 @@ router.put("/:id", async (req: any, res: any) => {
       const manager = await resolveReportingManagerId(workspaceId, body.reportingManagerId);
       if (manager.error) return res.status(400).json({ error: manager.error });
       traveller.reportingManagerId = manager.value ?? undefined;
+    }
+    if ("projectLeadId" in body) {
+      const lead = await resolveProjectLeadId(workspaceId, body.projectLeadId);
+      if (lead.error) return res.status(400).json({ error: lead.error });
+      traveller.projectLeadId = lead.value ?? undefined;
     }
     // Inert contact data — normalised like `email` so the two compare
     // cleanly, but deliberately NOT passed to ensureCstepTravellerLogin

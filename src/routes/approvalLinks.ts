@@ -29,6 +29,7 @@ import {
   REQUEST_ACTIONABLE_STAGES,
 } from "../services/approvalDecisions.js";
 import { stripPriceText, setNoStore } from "./approvals.security.js";
+import { performRequestAction } from "../services/requestActions.js";
 import { pickTripSummary } from "./approvals.email.js";
 import { awaitingReply, hasWorkflow, linkRecipients, stepClaim, currentStepOf } from "../services/approvalWorkflow/engine.js";
 
@@ -184,7 +185,13 @@ router.post("/:token", async (req, res) => {
       if (!map[action]) return res.status(400).json({ ok: false, error: "Invalid action", code: "INVALID_ACTION" });
       const current: any = await ApprovalRequest.findOne({ _id: link.id }).lean().exec();
       if (current && staleStep(current, link)) return res.status(409).json(STALE_STEP);
-      const doc = await applyRequestDecision({ requestId: link.id, actor, action: map[action], reason });
+      // The one action service, as the in-app buttons (services/requestActions.ts).
+      const { doc } = await performRequestAction({
+        requestId: link.id,
+        action: ({ approve: "approve", decline: "decline", clarify: "clarify" } as const)[action as "approve" | "decline" | "clarify"],
+        actor: { email: actor.email, name: actor.name, via: "email" },
+        input: { reason },
+      });
       targetId = doc._id;
     } else {
       if (!["approve", "decline", "request_changes"].includes(action)) {

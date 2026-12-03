@@ -80,13 +80,21 @@ export async function markRequestDone(opts: {
   extraAttachments?: Array<{ filename: string; s3Key: string; contentType?: string }>;
   /** Manual booking type (FLIGHT, HOTEL…) when the comment carries no [SERVICE:] tag. */
   service?: string;
+  /**
+   * Approval workflow travel desk (§24.3 b): the client's travel admin booked
+   * it themselves ("Booked by us"). `admin` is then that customer: the history
+   * row is travel_desk_booked with a customer stamp, and no concierge booking
+   * record is made (there is no Plumtrips booking behind it).
+   */
+  byClient?: boolean;
 }): Promise<{ doc: any; message: string }> {
   const { doc, admin } = opts;
+  const byClient = opts.byClient === true;
   const comment = String(opts.comment || "");
   const adminEmail = norm(admin.email);
   const adminName = str(admin.name);
   const by = admin.sub || "unknown";
-  const staffActor = actorStamp({ sub: admin.sub, name: adminName }, "staff");
+  const staffActor = actorStamp({ sub: admin.sub, name: adminName }, byClient ? "customer" : "staff");
 
   if (Number.isFinite(Number(opts.bookingAmount))) doc.bookingAmount = Number(opts.bookingAmount);
   if (Number.isFinite(Number(opts.actualBookingPrice))) doc.actualBookingPrice = Number(opts.actualBookingPrice);
@@ -94,7 +102,7 @@ export async function markRequestDone(opts: {
   doc.adminState = "done";
   doc.stage = "COMPLETED";
   doc.history = Array.isArray(doc.history) ? doc.history : [];
-  doc.history.push({ action: "admin_done", at: new Date(), by, comment: comment.trim() || undefined, userEmail: adminEmail, userName: adminName, ...staffActor });
+  doc.history.push({ action: byClient ? "travel_desk_booked" : "admin_done", at: new Date(), by, comment: comment.trim() || undefined, userEmail: adminEmail, userName: adminName, ...staffActor });
   await doc.save();
 
   // The linked proposal (latest version) is done too.
@@ -125,7 +133,9 @@ export async function markRequestDone(opts: {
   // second, request-keyed row would count it again.
   try {
     const linkedId = str(doc.meta?.manualBookingId);
-    const linked = linkedId
+    const linked = byClient
+      ? true // booked by the client: no Plumtrips booking, no concierge record
+      : linkedId
       ? await ManualBooking.exists({ _id: linkedId, isActive: { $ne: false } })
       : null;
     const serviceMatch = comment.match(/\[SERVICE:(\w+)\]/i);
@@ -185,6 +195,8 @@ export async function markRequestDone(opts: {
     ar: { ...doc.toObject(), frontlinerName: requesterName || doc.frontlinerName },
     doneComment: sanitizeAdminCommentForEmail(comment),
     attachmentNames: emailAtts.map((a) => a.filename || "attachment.pdf"),
+    // Booked by the client's travel admin: from them under sender mode ACTOR; ops: the workspace sender.
+    sender: byClient ? { name: adminName, email: adminEmail } : null,
   };
   const who = await recipientsFor("booking_done", ctx);
   const row = { by, userEmail: adminEmail, userName: adminName, ...staffActor };
@@ -198,8 +210,9 @@ export async function markRequestDone(opts: {
     },
     onFailed: { action: "admin_notify_failed", ...row, comment: "Booking email could not be delivered after retries" },
   });
-  // Approval workflow: the watchers whose step lists "booking_done" (D9). No documents, no link.
-  if (doc.workflow) await notifySafely("request_watcher_fyi", { ar: ctx.ar, watcherEvent: "booking_done" });
+  // Approval workflow: the watchers whose step lists "booking_done" (D9) are copied on the closure
+  // itself (§24.3 c, closureWatchers); the FYI goes only to anyone the closure did not reach.
+  if (doc.workflow) await notifySafely("request_watcher_fyi", { ar: ctx.ar, watcherEvent: "booking_done", alsoExclude: [...who.to, ...who.cc] });
 
   let message = "Marked done";
   if (!sent || sent.skipped === "no-recipients") {

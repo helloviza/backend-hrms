@@ -232,6 +232,20 @@ router.get("/workspace-members", requireAuth, async (req: any, res) => {
       });
     }
 
+    // The optional login mobile (unverified; never used to send) is shown to
+    // the company's Workspace Leader only — the Team page's Mobile column.
+    const viewer = String(req.user?.email || "").trim().toLowerCase();
+    const viewerIsLeader = mapped.some((m) => String(m.email || "").toLowerCase() === viewer && m.role === "WORKSPACE_LEADER");
+    if (viewerIsLeader) {
+      const mobiles = new Map(
+        ((await User.find({ _id: { $in: mapped.map((m) => m.userId) } }).select("mobile mobileVerifiedAt").lean()) as any[]).map((u) => [
+          String(u._id),
+          { mobile: String(u.mobile || ""), mobileVerified: !!u.mobileVerifiedAt },
+        ]),
+      );
+      return res.json({ ok: true, members: mapped.map((m) => ({ ...m, ...(mobiles.get(m.userId) || { mobile: "", mobileVerified: false }) })) });
+    }
+
     return res.json({ ok: true, members: mapped });
   } catch {
     return res.status(500).json({ error: "Failed to fetch members" });

@@ -90,9 +90,21 @@ export type EmailCtx = {
   /** request_step_pending: the step that was just approved. */
   stepLabel?: string;
   /** request_watcher_fyi: which moment this is (D9, D13). */
-  watcherEvent?: "submitted" | "approved" | "declined" | "booking_done" | "withdrawn" | "cancelled";
+  watcherEvent?: "submitted" | "approved" | "declined" | "sent_to_plumtrips" | "booking_done" | "withdrawn" | "cancelled";
+  /** travel_desk_pending: one-time action links for this recipient (P6 ActionToken), when issued. */
+  deskLinks?: Record<string, { send: string; booked: string }>;
   /** request_withdrawn / request_cancelled_fyi: the request was still waiting for a decision (D13). */
   wasPending?: boolean;
+  /** A travel-desk moment (§24.3 b): the request's travel admins (role deskAdmins) are addressed. */
+  toDesk?: boolean;
+  /** People already on another email of this moment (e.g. the closure): never sent this one too. */
+  alsoExclude?: string[];
+  /**
+   * The workspace person this email is from under sender mode ACTOR, when it
+   * is not `actorEmail` (which also drops them from the recipients). Unset:
+   * actorEmail, else the requester for the events the requester caused.
+   */
+  sender?: { name: string; email: string } | null;
 };
 
 export type Rendered = { subject: string; html: string; kind: MailKind };
@@ -247,7 +259,11 @@ function requestApprovedHtml(ctx: EmailCtx) {
       badge: "Approved",
       tone: "green",
       headline: `${yours(t)} is approved`,
-      instruction: `${by} approved it${ctx.override ? " (Workspace Leader override)" : ""}. The ${TRAVEL_DESK_NAME} will now ${direct ? "book it" : "prepare a proposal for you"}.`,
+      instruction: `${by} approved it${ctx.override ? " (Workspace Leader override)" : ""}. ${
+        str(ar?.adminState) === "client_desk"
+          ? "Your company's travel desk will now book it, or send it to Plumtrips to book."
+          : `The ${TRAVEL_DESK_NAME} will now ${direct ? "book it" : "prepare a proposal for you"}.`
+      }`,
     },
     blocks: body(ar, t, myRequestsUrl(), { notes: overrideNotes(ctx), after: [viewButton(myRequestsUrl())] }),
   });
@@ -350,7 +366,15 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
       badge: "Approved",
       tone: "green",
       headline: `${theirs(ar, t)} was approved`,
-      instruction: `${by} approved it${ctx.override ? " (Workspace Leader override)" : ""}. The ${TRAVEL_DESK_NAME} will now book it.`,
+      instruction: `${by} approved it${ctx.override ? " (Workspace Leader override)" : ""}. ${
+        str(ar?.adminState) === "client_desk" ? "It is now with your company's travel desk." : `The ${TRAVEL_DESK_NAME} will now book it.`
+      }`,
+    },
+    sent_to_plumtrips: {
+      badge: "Sent to Plumtrips",
+      tone: "blue",
+      headline: `${theirs(ar, t)} was sent to Plumtrips`,
+      instruction: `${by} sent it from your travel desk to the ${TRAVEL_DESK_NAME}, who will book it.`,
     },
     declined: {
       badge: "Declined",
@@ -362,13 +386,13 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
       badge: "Booked",
       tone: "green",
       headline: `${theirs(ar, t)} is booked`,
-      instruction: `The ${TRAVEL_DESK_NAME} has finished booking it.`,
+      instruction: bookedByClient(ar) ? "Your company's travel desk booked it." : `The ${TRAVEL_DESK_NAME} has finished booking it.`,
     },
     withdrawn: {
       badge: "Withdrawn",
       tone: "red",
       headline: `${theirs(ar, t)} was withdrawn`,
-      instruction: `${safe(requesterName(ar))} withdrew it before it was decided.`,
+      instruction: `${safe(requesterName(ar))} withdrew it before it was ${ctx.toDesk ? "booked" : "decided"}.`,
     },
     cancelled: {
       badge: "Cancelled",
@@ -383,6 +407,8 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
   const toPendingApprover = forCancel && !!ctx.wasPending && !!recipient && str(recipient).toLowerCase() === str(ar?.managerEmail).toLowerCase();
   const note = forAdmins || (forCancel && !toPendingApprover)
     ? "You get this as a travel admin for your company. No action is needed."
+    : forApprover && ctx.toDesk
+    ? "You no longer need to book it or send it to Plumtrips."
     : forApprover || toPendingApprover
     ? "You no longer need to approve or decline it."
     : `You are copied as ${as}, for information only. You can view the request, but you cannot approve or decline it.`;
@@ -688,6 +714,55 @@ function progressHtml(event: ApprovalEmailEvent, ctx: EmailCtx) {
   });
 }
 
+/** Approval workflow travel desk: the client's travel admin booked it ("Booked by us"), not Plumtrips. */
+const bookedByClient = (ar: AnyObj) => str(ar?.meta?.travelDesk?.state) === "BOOKED";
+
+/**
+ * travel_desk_pending (§24.3 b): the request is approved and waits for the
+ * client's travel admin — book it yourselves, or send it to Plumtrips. One
+ * email per admin; P6 one-time action links when issued, else the inbox.
+ */
+function travelDeskPendingHtml(ctx: EmailCtx, recipient = "") {
+  const ar = ctx.ar;
+  const t = tripModel(ar);
+  const inbox = `${deciderInboxUrl()}?tab=travel_desk`;
+  const links = ctx.deskLinks?.[str(recipient).toLowerCase()];
+  const buttons = links
+    ? buttonGroup({ label: "Send to Plumtrips", href: links.send }, [{ label: "Booked by us", href: links.booked, style: "warn" }])
+    : viewButton(inbox);
+  return doc({
+    title: "Ready for your travel desk",
+    preheader: `${caseCode(ar)} is approved. Book it yourselves, or send it to Plumtrips.`,
+    hero: {
+      badge: "Approved",
+      tone: "green",
+      headline: `${theirs(ar, t)} is approved`,
+      instruction: `${safe(ctx.actorName) || "The approver"} approved it. Book it yourselves and record the booking reference, or send it to the ${TRAVEL_DESK_NAME} to book.`,
+    },
+    blocks: body(ar, t, inbox, {
+      notes: purposeNotes(ar),
+      after: [buttons, links ? expiryBox(linkExpiryText(ctx.now)) : ""],
+    }),
+  });
+}
+
+/** travel_desk_sent: the requester hears their travel desk sent it to Plumtrips. */
+function travelDeskSentHtml(ctx: EmailCtx) {
+  const ar = ctx.ar;
+  const t = tripModel(ar);
+  return doc({
+    title: "Sent to Plumtrips",
+    preheader: `${caseCode(ar)} was sent to the ${TRAVEL_DESK_NAME} for booking.`,
+    hero: {
+      badge: "Sent to Plumtrips",
+      tone: "blue",
+      headline: `${yours(t)} is with the ${TRAVEL_DESK_NAME}`,
+      instruction: `${safe(ctx.actorName) || "Your travel desk"} sent it to the ${TRAVEL_DESK_NAME}, who will book it and send you the tickets.`,
+    },
+    blocks: body(ar, t, myRequestsUrl(), { notes: purposeNotes(ar), after: [viewButton(myRequestsUrl())] }),
+  });
+}
+
 function bookingDoneHtml(ctx: EmailCtx) {
   // A partner lead case goes to the student, who has no login: their own name
   // as the requester, and no links to the (login-only) request page.
@@ -708,10 +783,16 @@ function bookingDoneHtml(ctx: EmailCtx) {
       badge: "Booked",
       tone: "green",
       headline: `${yours(t)} is booked`,
-      instruction: files.length ? "Your tickets and vouchers are attached to this email." : `The ${TRAVEL_DESK_NAME} has completed your booking.`,
+      instruction: bookedByClient(ar)
+        ? `${safe(str(ar?.meta?.travelDesk?.bookedBy?.name)) || "Your company's travel desk"} booked it.${files.length ? " The tickets and vouchers are attached to this email." : ""}`
+        : files.length ? "Your tickets and vouchers are attached to this email." : `The ${TRAVEL_DESK_NAME} has completed your booking.`,
     },
     blocks: body(ar, t, href, {
-      notes: [noteBox(`Message from the ${TRAVEL_DESK_NAME}`, safe(sanitizeAdminCommentForEmail(ctx.doneComment)))],
+      notes: [
+        bookedByClient(ar)
+          ? noteBox("Booking reference", safe(str(ar?.meta?.travelDesk?.reference)))
+          : noteBox(`Message from the ${TRAVEL_DESK_NAME}`, safe(sanitizeAdminCommentForEmail(ctx.doneComment))),
+      ],
       after: [docs, href ? viewButton(href) : ""],
     }),
   });
@@ -812,6 +893,7 @@ function subjectFor(event: ApprovalEmailEvent, ctx: EmailCtx): string {
       const state = {
         submitted: "was submitted",
         approved: "was approved",
+        sent_to_plumtrips: "was sent to Plumtrips",
         declined: "was declined",
         booking_done: "is booked",
         withdrawn: "was withdrawn",
@@ -821,6 +903,10 @@ function subjectFor(event: ApprovalEmailEvent, ctx: EmailCtx): string {
     }
     case "request_travel_admin_fyi":
       return `Approved — ${requesterName(ar)}'s travel request — ${code}`;
+    case "travel_desk_pending":
+      return `Ready for your travel desk — ${requesterName(ar)}'s travel request — ${code}`;
+    case "travel_desk_sent":
+      return `Sent to Plumtrips for booking — ${code}`;
     case "request_withdrawn":
       return `Withdrawn — ${requesterName(ar)}'s travel request — ${code}`;
     case "request_cancelled_fyi":
@@ -838,6 +924,8 @@ const KIND: Partial<Record<ApprovalEmailEvent, MailKind>> = {
   request_step_pending: "REQUESTS",
   request_watcher_fyi: "APPROVALS",
   request_travel_admin_fyi: "APPROVALS",
+  travel_desk_pending: "APPROVALS",
+  travel_desk_sent: "APPROVALS",
   request_withdrawn: "APPROVALS",
   request_cancelled_fyi: "APPROVALS",
   request_submitted_approver: "REQUESTS",
@@ -930,6 +1018,12 @@ export function renderApprovalEmail(event: ApprovalEmailEvent, ctx: EmailCtx, re
       break;
     case "booking_done":
       html = bookingDoneHtml(ctx);
+      break;
+    case "travel_desk_pending":
+      html = travelDeskPendingHtml(ctx, recipient);
+      break;
+    case "travel_desk_sent":
+      html = travelDeskSentHtml(ctx);
       break;
     case "documents_ready":
       html = documentsReadyHtml(ctx);

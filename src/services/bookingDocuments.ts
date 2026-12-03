@@ -10,8 +10,9 @@
 //     legacy "other" files and never proposal option PDFs (supplier quotes,
 //     staff only).
 //   • Who: requestDocumentsVisibleTo — Travel Desk staff inside their queue
-//     scope, the requester, the approver, and Workspace Leaders of the
-//     request's own company. Everyone else gets 404 (not 403: a request of
+//     scope, the requester, the approver, Workspace Leaders of the request's
+//     own company, and (approval workflow) everyone on its chain — watchers
+//     included — and its travel admins. Everyone else gets 404 (not 403: a request of
 //     another company does not exist for them).
 //   • How: GET /api/approvals/requests/:id/documents/:docId/download streams the
 //     file; customers never receive a URL or an S3 key, only { id, name, type,
@@ -42,6 +43,8 @@ import {
 import { requestDocuments, publicDocuments, CUSTOMER_DOC_TYPES as CUSTOMER_TYPES, type RequestDocument } from "./requestDocumentList.js";
 import { isPartnerLeadCase } from "./partnerLeadCase.js";
 import { actsAsWorkspaceLeader } from "./activeMembership.js";
+import { isWorkflowParticipant } from "./approvalWorkflow/engine.js";
+import { isDeskAdmin } from "./travelDeskPhase.js";
 
 export { requestDocuments, publicDocuments, type RequestDocument };
 
@@ -68,6 +71,10 @@ export async function requestDocumentsVisibleTo(req: AnyObj, doc: AnyObj): Promi
   if (isPartnerLeadCase(doc)) return false;
   const user = req?.user || {};
   if (isOwnerOfRequest(doc, user) || isManagerOrLeaderOfRequest(doc, user)) return true;
+  // Approval workflow (§24.3 c): everyone on the chain — any step's approver or a watcher such
+  // as the reporting manager — and the request's travel admins get the closure, so may open it.
+  const email = str(user.email).toLowerCase();
+  if (isWorkflowParticipant(doc, email) || isDeskAdmin(doc, email)) return true;
 
   const sameWorkspace = !!doc.workspaceId && str(doc.workspaceId?._id || doc.workspaceId) === str(req.workspaceObjectId || req.workspaceId);
   // A Leader in this company (a second company's membership roles).

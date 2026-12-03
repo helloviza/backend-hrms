@@ -38,6 +38,14 @@ const HOUSE_WORKSPACE_ID = "69679a7628330a58d29f2254";
 const STAFF_EMAIL_DOMAINS = new Set(["plumtrips.com", "helloviza.com"]);
 const HEX24 = /^[a-f0-9]{24}$/i;
 
+/** A Plumtrips staff address (or the desk mailbox): never a customer-facing sender. */
+export function isStaffEmail(email: any): boolean {
+  const e = String(email ?? "").trim().toLowerCase();
+  if (!e) return false;
+  if (e === DESK_EMAIL.toLowerCase()) return true;
+  return STAFF_EMAIL_DOMAINS.has(e.split("@")[1] || "");
+}
+
 const str = (v: any) => (v === null || v === undefined ? "" : String(v).trim());
 const lower = (v: any) => str(v).toLowerCase();
 

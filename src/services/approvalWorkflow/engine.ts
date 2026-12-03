@@ -60,6 +60,9 @@ export type FallbackReason =
   | "NO_REPORTING_MANAGER"
   | "REPORTING_MANAGER_INACTIVE"
   | "REQUESTER_IS_REPORTING_MANAGER"
+  | "NO_PROJECT_LEAD"
+  | "PROJECT_LEAD_INACTIVE"
+  | "REQUESTER_IS_PROJECT_LEAD"
   | "NO_DEFAULT_APPROVER";
 
 export const FALLBACK_TEXT: Record<FallbackReason, string> = {
@@ -72,6 +75,9 @@ export const FALLBACK_TEXT: Record<FallbackReason, string> = {
   NO_REPORTING_MANAGER: "no reporting manager set",
   REPORTING_MANAGER_INACTIVE: "the reporting manager's account is inactive",
   REQUESTER_IS_REPORTING_MANAGER: "the requester is their own reporting manager",
+  NO_PROJECT_LEAD: "no project lead on the traveller profile",
+  PROJECT_LEAD_INACTIVE: "the project lead's account is inactive",
+  REQUESTER_IS_PROJECT_LEAD: "the requester is the project lead",
   NO_DEFAULT_APPROVER: "no default approver or Workspace Leader",
 };
 
@@ -92,7 +98,7 @@ export interface SnapshotStep {
   watcherEvents: string[];
   routedAt: Date | null;
   decidedAt: Date | null;
-  decidedBy: { email: string; name: string; via: "app" | "email"; override: boolean } | null;
+  decidedBy: { email: string; name: string; via: "app" | "email" | "whatsapp"; override: boolean } | null;
   note: string;
 }
 
@@ -111,6 +117,8 @@ export interface WorkflowSnapshot {
   watcherEmails: string[];
   /** D1: snapshot of email.travelAdminEmails. */
   travelAdminEmails: string[];
+  /** §24.3 b: snapshot of travelDesk — who may book / send the approved request. Absent on older snapshots = off. */
+  travelDesk?: { enabled: boolean; adminEmails: string[] };
   purpose: { code: string; text: string } | null;
   steps: SnapshotStep[];
   overrides: Array<{ stepKey: string; action: "approved" | "declined"; byEmail: string; byName: string; reason: string; at: Date }>;
@@ -161,7 +169,7 @@ async function profileOf(ctx: Ctx) {
   const userId = oid(ctx.requester.id);
   const docs: any[] = userId
     ? await TravellerProfile.find({ workspaceId: ctx.workspaceId, isActive: true, claimedBy: userId })
-        .select("departmentId reportingManagerId")
+        .select("departmentId reportingManagerId projectLeadId")
         .lean()
         .exec()
     : [];
@@ -197,6 +205,17 @@ async function reportingManager(ctx: Ctx): Promise<Found> {
   return { assignees: [a], resolvedVia: "REPORTING_MANAGER", reason: null };
 }
 
+/** The traveller profile's project lead (§24.3 a) — a single pointer, exactly like the reporting manager. */
+async function projectLead(ctx: Ctx): Promise<Found> {
+  const p = await profileOf(ctx);
+  if (!p.doc) return none(p.reason!);
+  if (!p.doc.projectLeadId) return none("NO_PROJECT_LEAD");
+  const a = await activeUserById(p.doc.projectLeadId, ctx);
+  if (!a) return none("PROJECT_LEAD_INACTIVE");
+  if (a.userId === ctx.requester.id || a.email === norm(ctx.requester.email)) return none("REQUESTER_IS_PROJECT_LEAD");
+  return { assignees: [a], resolvedVia: "PROJECT_LEAD", reason: null };
+}
+
 async function departmentHead(ctx: Ctx): Promise<Found> {
   const p = await profileOf(ctx);
   if (!p.doc) return none(p.reason!);
@@ -215,17 +234,22 @@ async function resolveStep(step: WorkflowStep, ctx: Ctx): Promise<Found & { refu
   if (step.type === "DEFAULT_APPROVER") found = await defaultApprover(ctx);
   else if (step.type === "REPORTING_MANAGER") found = await reportingManager(ctx);
   else if (step.type === "DEPARTMENT_HEAD") found = await departmentHead(ctx);
+  else if (step.type === "PROJECT_LEAD") found = await projectLead(ctx);
   else throw new WorkflowRoutingError(500, "STEP_TYPE_NOT_SUPPORTED", `Step type ${step.type} is not supported.`);
   if (found.assignees.length) return found;
 
-  const self = found.reason === "REQUESTER_IS_DEPARTMENT_HEAD" || found.reason === "REQUESTER_IS_REPORTING_MANAGER";
+  const self =
+    found.reason === "REQUESTER_IS_DEPARTMENT_HEAD" ||
+    found.reason === "REQUESTER_IS_REPORTING_MANAGER" ||
+    found.reason === "REQUESTER_IS_PROJECT_LEAD";
   if (self) {
     if (step.selfRule === "REFUSE") return { ...found, refuse: FALLBACK_TEXT[found.reason!] };
     if (step.selfRule === "SKIP") return found;
-    // NEXT_IN_LINE (D4): a head raising their own request goes to their reporting manager.
-    if (step.type === "DEPARTMENT_HEAD") {
+    // NEXT_IN_LINE (D4): a head — or a project lead (§24.8) — raising their own request goes to their reporting manager.
+    if (step.type === "DEPARTMENT_HEAD" || step.type === "PROJECT_LEAD") {
       const rm = await reportingManager(ctx);
-      if (rm.assignees.length) return { assignees: rm.assignees, resolvedVia: "REPORTING_MANAGER_REQUESTER_IS_HEAD", reason: found.reason };
+      const via = step.type === "PROJECT_LEAD" ? "REPORTING_MANAGER_REQUESTER_IS_LEAD" : "REPORTING_MANAGER_REQUESTER_IS_HEAD";
+      if (rm.assignees.length) return { assignees: rm.assignees, resolvedVia: via, reason: found.reason };
     }
   }
   if (step.fallback === "REFUSE_SUBMIT") return { ...found, refuse: FALLBACK_TEXT[found.reason!] };
@@ -326,6 +350,9 @@ export async function buildWorkflowSnapshot(opts: {
     pendingEmails: first >= 0 ? steps[first].assignees.map((a) => a.email) : [],
     watcherEmails: Array.from(new Set(steps.filter((s) => s.status === "WATCHING").flatMap((s) => s.assignees.map((a) => a.email)))),
     travelAdminEmails: [...(opts.version.email?.travelAdminEmails || [])],
+    ...(opts.version.travelDesk?.enabled && (opts.version.travelDesk.adminEmails || []).length
+      ? { travelDesk: { enabled: true, adminEmails: opts.version.travelDesk.adminEmails.map(norm) } }
+      : {}),
     purpose: opts.purpose || null,
     steps,
     overrides: [],
@@ -336,7 +363,7 @@ export async function buildWorkflowSnapshot(opts: {
   throw new WorkflowRoutingError(
     400,
     "WORKFLOW_NO_APPROVER",
-    "There is nobody to approve this request (no department head, reporting manager or default approver). Ask your travel admin to set one.",
+    "There is nobody to approve this request (no department head, project lead, reporting manager or default approver). Ask your travel admin to set one.",
   );
 }
 

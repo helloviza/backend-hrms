@@ -38,11 +38,13 @@ const { default: Customer } = await import("../models/Customer.js");
 const { default: UserNameAudit } = await import("../models/UserNameAudit.js");
 const { default: usersRouter } = await import("./users.js");
 const { default: customerUsersRouter } = await import("./customerUsers.js");
+const { default: customersRouter } = await import("./customers.js");
 
 const app = express();
 app.use(express.json());
 app.use("/api/users", usersRouter);
 app.use("/api/customer/users", customerUsersRouter);
+app.use("/api/customers", customersRouter);
 app.use((err: any, _req: any, res: any, _next: any) => res.status(500).json({ error: String(err?.message || err) }));
 
 let mongod: MongoMemoryServer;
@@ -191,5 +193,51 @@ describe("PATCH /api/customer/users/:id/name", () => {
     const res = await renameMember(leaderA(), ghost._id, { firstName: "New" });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe("NO_LOGIN");
+  });
+});
+
+/* ── StatusNeo v2 P6: the login's optional mobile (Team page) ── */
+describe("PATCH /api/customer/users/user/:userId/mobile", () => {
+  const setMobile = (t: string, userId: unknown, mobile: any) =>
+    request(app).patch(`/api/customer/users/user/${userId}/mobile`).set("Authorization", `Bearer ${t}`).send({ mobile });
+
+  it("the Workspace Leader adds one: canonical digits, unverified, who set it; nothing else changes", async () => {
+    const res = await setMobile(leaderA(), U.asha, " 98765-43210 ");
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, mobile: "919876543210", verified: false, changed: true });
+    const u = await user(U.asha);
+    expect(u.mobile).toBe("919876543210");
+    expect(u.mobileVerifiedAt ?? null).toBeNull();
+    expect(u.mobileSetBy).toBe("workspace_leader:leader@a.test");
+    expect(u.phone).toBeUndefined();
+    expect(u.name).toBe("Peachmint Foods");
+    // A changed number is unverified again; "" removes it.
+    await User.updateOne({ _id: U.asha }, { $set: { mobileVerifiedAt: new Date() } });
+    await setMobile(leaderA(), U.asha, "+44 7700 900123");
+    expect((await user(U.asha)).mobileVerifiedAt ?? null).toBeNull();
+    expect((await setMobile(leaderA(), U.asha, "")).status).toBe(200);
+    expect((await user(U.asha)).mobile).toBeUndefined();
+  });
+
+  it("refuses: not a leader, another company, a staff login, a bad number", async () => {
+    expect((await setMobile(approverA(), U.asha, "9876543210")).status).toBe(403);
+    const otherLeader = token({ sub: String(U.other), email: "kiran@b.test", roles: ["CUSTOMER", "WORKSPACE_LEADER"], customerId: String(CUST_B) });
+    expect([403, 404]).toContain((await setMobile(otherLeader, U.asha, "9876543210")).status);
+    expect((await setMobile(leaderA(), U.staff, "9876543210")).status).toBe(403);
+    const bad = await setMobile(leaderA(), U.asha, "12");
+    expect(bad.status).toBe(400);
+    expect(bad.body.code).toBe("INVALID_MOBILE");
+    expect((await user(U.asha)).mobile).toBeUndefined();
+  });
+
+  it("the team list shows mobiles to the Workspace Leader only", async () => {
+    await setMobile(leaderA(), U.asha, "9876543210");
+    const list = (t: string) => request(app).get("/api/customers/workspace-members").set("Authorization", `Bearer ${t}`);
+    const asLeader = await list(leaderA());
+    expect(asLeader.status).toBe(200);
+    expect(asLeader.body.members.find((m: any) => m.email === "asha@a.test")).toMatchObject({ mobile: "919876543210", mobileVerified: false });
+    const asAsha = await list(ashaA());
+    expect(asAsha.status).toBe(200);
+    expect(asAsha.body.members.every((m: any) => m.mobile === undefined)).toBe(true);
   });
 });

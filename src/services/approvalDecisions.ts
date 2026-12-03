@@ -33,6 +33,7 @@ import {
 } from "./approvalDeciders.js";
 import { notifySafely } from "./approvalEmails/dispatch.js";
 import type { EmailCtx } from "./approvalEmails/templates.js";
+import { travelDeskOn, deskWaitingSet, enterTravelDesk } from "./travelDeskPhase.js";
 import {
   hasWorkflow,
   awaitingReply,
@@ -48,7 +49,12 @@ export { decisionLinkUrl } from "./approvalEmails/links.js";
 
 type AnyObj = Record<string, any>;
 
-export type DecisionActor = { email: string; name?: string; sub?: string; via: "app" | "email" };
+export type DecisionActor = { email: string; name?: string; sub?: string; via: "app" | "email" | "whatsapp" };
+
+/** History action prefix for a decision taken outside the app ("email_approved"). */
+const viaPrefix = (a: DecisionActor) => (a.via === "app" ? "" : `${a.via}_`);
+/** History "by" for a decision taken outside the app ("email:x@y"). */
+const viaBy = (a: DecisionActor, email: string) => (a.via === "app" ? a.sub || "unknown" : `${a.via}:${email}`);
 
 export class DecisionError extends Error {
   constructor(
@@ -100,7 +106,7 @@ function approvedStageFor(ar: AnyObj) {
 export function decidedBy(ar: AnyObj) {
   const last = [...(Array.isArray(ar?.history) ? ar.history : [])]
     .reverse()
-    .find((h: any) => /^(email_)?(approved|declined|auto_approved)$/.test(String(h?.action || "")));
+    .find((h: any) => /^(email_|whatsapp_)?(approved|declined|auto_approved)$/.test(String(h?.action || "")));
   return {
     status: str(ar?.status),
     stage: str(ar?.stage),
@@ -189,9 +195,9 @@ export async function applyRequestDecision(opts: {
   doc.history = Array.isArray(doc.history) ? doc.history : [];
   const historyAction = action === "clarify" ? "clarification_requested" : action;
   doc.history.push({
-    action: actor.via === "email" ? `email_${historyAction}` : historyAction,
+    action: `${viaPrefix(actor)}${historyAction}`,
     at: new Date(),
-    by: actor.via === "email" ? `email:${email}` : actor.sub || "unknown",
+    by: viaBy(actor, email),
     comment: reason || undefined,
     userEmail: email,
     userName: name,
@@ -264,7 +270,8 @@ async function applyWorkflowDecision(ar: AnyObj, actor: DecisionActor, action: R
   if (!isAssignee) {
     const leaders = await activeLeaderEmails(await workspaceOf(ar), ar);
     const isLeader = !!email && leaders.includes(email);
-    if (actor.via === "email" || !isLeader || wf.leadersMayDecide === "DENY") {
+    // A Workspace Leader decides a step that is not theirs in-app only — never by link (email, later WhatsApp).
+    if (actor.via !== "app" || !isLeader || wf.leadersMayDecide === "DENY") {
       throw new DecisionError(403, "NOT_AN_APPROVER", "You are no longer an approver for this request.");
     }
     if (wf.leadersMayDecide === "OVERRIDE_WITH_REASON") {
@@ -315,8 +322,12 @@ async function applyWorkflowDecision(ar: AnyObj, actor: DecisionActor, action: R
     }
   }
   const finalApproval = action === "approved" && advancedTo < 0;
+  // §24.3 b: with the client's travel desk on, an approved request waits for
+  // its travel admins (adminState client_desk) instead of the ops queue.
+  const toDesk = finalApproval && travelDeskOn(ar);
   if (finalApproval) {
     Object.assign(set, { status: "approved", stage: approvedStageFor(ar), adminState: "pending", approvedByEmail: email, approvedByName: name });
+    if (toDesk) Object.assign(set, deskWaitingSet(now));
   }
   if (override) {
     next.overrides = [...(next.overrides || []), { stepKey: step.key, action: action as "approved" | "declined", byEmail: email, byName: name, reason, at: now }];
@@ -345,9 +356,9 @@ async function applyWorkflowDecision(ar: AnyObj, actor: DecisionActor, action: R
   const base = action === "clarify" ? "clarification_requested" : advancedTo >= 0 ? "step_approved" : action;
   const overrideText = override ? `Workspace Leader override of ${step.label.toLowerCase()} — reason: ${reason}` : "";
   doc.history.push({
-    action: actor.via === "email" ? `email_${base}` : base,
+    action: `${viaPrefix(actor)}${base}`,
     at: now,
-    by: actor.via === "email" ? `email:${email}` : actor.sub || "unknown",
+    by: viaBy(actor, email),
     comment: overrideText || (advancedTo >= 0 ? `${step.label} approved${reason ? ` — ${reason}` : ""}` : reason || undefined),
     userEmail: email,
     userName: name,
@@ -369,8 +380,10 @@ async function applyWorkflowDecision(ar: AnyObj, actor: DecisionActor, action: R
       notifySafely("request_approved", ctx),
       notifySafely("request_approved_fyi", ctx),
       notifySafely("request_watcher_fyi", { ...ctx, watcherEvent: "approved" }),
-      notifySafely("request_travel_admin_fyi", ctx),
+      // With the travel desk on, the travel admins get "ready for your travel desk" instead of the FYI.
+      toDesk ? enterTravelDesk(doc, name, email) : notifySafely("request_travel_admin_fyi", ctx),
     ]);
+    if (toDesk) return doc;
     const allocated = await enterOpsQueue(doc, name);
     if (allocated.assignedTo || allocated.flagged) return (await ApprovalRequest.findById(doc._id).exec()) || doc;
   } else if (action === "declined") {

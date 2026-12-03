@@ -1,0 +1,209 @@
+// apps/backend/src/services/travelDeskPhase.ts
+//
+// The client's travel desk (docs/audits/request-workflow-audit.md §24.3 b,
+// defaults §24.8). Only for a request raised under an approval workflow whose
+// snapshot has travelDesk enabled with at least one admin; every other
+// request runs today's code.
+//
+//   On the last approval: status approved, stage as today, adminState
+//   "client_desk", meta.travelDesk.state WAITING — NOT the ops queue. The
+//   travel admins get travel_desk_pending.
+//
+//   A travel admin (an email on the request's snapshot list, still active in
+//   the workspace) then either:
+//     - sends it to Plumtrips: client_desk → pending, then enterOpsQueue
+//       exactly as an approval does today; the requester and the watchers hear;
+//     - books it themselves ("Booked by us"): a booking reference (required)
+//       and optional PDF / image files; the request completes through the one
+//       markRequestDone path (booking_done to everyone, files attached). No
+//       Plumtrips booking exists, so Travel Spend, Policy Compliance spend and
+//       invoices do not include it.
+//   A travel admin cannot return or decline a request (§24.8): the requester
+//   can still withdraw it while it waits here.
+//
+//   Requests that never reached Plumtrips (WAITING, BOOKED by the client,
+//   WITHDRAWN while waiting) are kept out of every staff queue list
+//   (STAFF_QUEUE_ONLY).
+//
+// Reached only through services/requestActions.ts performRequestAction.
+import ApprovalRequest from "../models/ApprovalRequest.js";
+import { DecisionError, enterOpsQueue } from "./approvalDecisions.js";
+import { isUserInactive } from "./approvalDeciders.js";
+import { actorName as lookupActorName } from "./actorNames.js";
+import { notifySafely } from "./approvalEmails/dispatch.js";
+import { markRequestDone } from "./approvalProgress.js";
+import { hasWorkflow } from "./approvalWorkflow/engine.js";
+import type { ActionActor, ActionInput, ActionResult } from "./requestActions.js";
+
+type AnyObj = Record<string, any>;
+const str = (v: any) => String(v ?? "").trim();
+const norm = (v: any) => str(v).toLowerCase();
+
+export const CLIENT_DESK = "client_desk";
+export type TravelDeskState = "WAITING" | "SENT" | "BOOKED" | "WITHDRAWN";
+
+/** States of a request that never reached the Plumtrips ops queue. */
+export const CLIENT_ONLY_STATES: TravelDeskState[] = ["WAITING", "BOOKED", "WITHDRAWN"];
+/** Mongo filter: rows that belong in a staff queue list (absent meta.travelDesk = every request today). */
+export const STAFF_QUEUE_ONLY = { "meta.travelDesk.state": { $nin: CLIENT_ONLY_STATES } };
+/** Wrap a staff queue filter so client-desk-only requests never appear. */
+export const staffQueueFilter = <T extends AnyObj>(filter: T): AnyObj => ({ $and: [filter, STAFF_QUEUE_ONLY] });
+
+export const MAX_DESK_FILES = 5;
+export const MAX_DESK_FILE_BYTES = 10 * 1024 * 1024;
+export const DESK_FILE_TYPES = ["application/pdf", "image/jpeg", "image/png"];
+
+/** The request's travel-desk admins (snapshot), or [] when its travel desk is off. */
+export function deskAdminsOf(ar: AnyObj): string[] {
+  if (!hasWorkflow(ar) || !ar.workflow.travelDesk?.enabled) return [];
+  return (ar.workflow.travelDesk.adminEmails || []).map(norm).filter(Boolean);
+}
+
+/** Does an approval of this request go to the client's travel desk instead of the ops queue? */
+export function travelDeskOn(ar: AnyObj): boolean {
+  return deskAdminsOf(ar).length > 0;
+}
+
+export function isDeskAdmin(ar: AnyObj, email: string): boolean {
+  const e = norm(email);
+  return !!e && deskAdminsOf(ar).includes(e);
+}
+
+export function waitingAtDesk(ar: AnyObj): boolean {
+  return str(ar?.adminState) === CLIENT_DESK && str(ar?.status).toLowerCase() === "approved";
+}
+
+/** The $set an approval writes instead of adminState "pending" (with travelDeskOn). */
+export function deskWaitingSet(now = new Date()): AnyObj {
+  return { adminState: CLIENT_DESK, "meta.travelDesk.state": "WAITING", "meta.travelDesk.since": now };
+}
+
+/**
+ * The request has just been approved into the client's travel desk: tell
+ * the travel admins (one email each, with their own one-time links once
+ * issued). Never throws.
+ */
+export async function enterTravelDesk(ar: AnyObj, approvedByName?: string, approvedByEmail?: string) {
+  // One-time "Send to Plumtrips" / "Booked by us" links per travel admin (§24.7 item 4).
+  // No links (e.g. the store is down): the email falls back to the inbox button.
+  const deskLinks = await import("./actionTokens.js")
+    .then((m) => m.issueDeskLinks(ar))
+    .catch(() => undefined);
+  await notifySafely("travel_desk_pending", {
+    ar,
+    deskLinks,
+    actorName: approvedByName,
+    toDesk: true,
+    sender: approvedByEmail ? { name: approvedByName || "", email: approvedByEmail } : undefined,
+  });
+}
+
+/* ───────────────────────── the travel admin's two actions ───────────────────────── */
+
+function deskRefusal(ar: AnyObj): DecisionError {
+  const state = str(ar?.meta?.travelDesk?.state);
+  const who = str(ar?.meta?.travelDesk?.by?.name || ar?.meta?.travelDesk?.bookedBy?.name);
+  if (state === "SENT") return new DecisionError(409, "ALREADY_SENT", `${who || "Your travel desk"} already sent this request to Plumtrips.`);
+  if (state === "BOOKED") return new DecisionError(409, "ALREADY_BOOKED", `${who || "Your travel desk"} already booked this request.`);
+  if (state === "WITHDRAWN" || ar?.meta?.revoked) return new DecisionError(409, "WITHDRAWN", "The requester withdrew this request.");
+  return new DecisionError(409, "NOT_AT_TRAVEL_DESK", "This request is not waiting for your travel desk.");
+}
+
+export async function travelDeskAction(
+  action: "travel_desk_send" | "travel_desk_booked",
+  requestId: string,
+  workspaceId: any,
+  actor: ActionActor,
+  input: ActionInput,
+): Promise<ActionResult> {
+  const filter: AnyObj = { _id: requestId };
+  if (workspaceId) filter.workspaceId = workspaceId;
+  const ar: any = await ApprovalRequest.findOne(filter).lean().exec();
+  if (!ar) throw new DecisionError(404, "NOT_FOUND", "Request not found");
+  const email = norm(actor.email);
+  if (!isDeskAdmin(ar, email)) {
+    throw new DecisionError(403, "NOT_A_TRAVEL_ADMIN", "Only your company's travel admins can book this request or send it to Plumtrips.");
+  }
+  if (!waitingAtDesk(ar)) throw deskRefusal(ar);
+  if (await isUserInactive(email, ar.workspaceId || ar.meta?.customerWorkspaceId)) {
+    throw new DecisionError(403, "NOT_A_TRAVEL_ADMIN", "Your account is not active.");
+  }
+
+  const name = str(actor.name) || (await lookupActorName({ email, sub: actor.userId, via: actor.via === "app" ? "app" : "email" } as any)) || email;
+  const now = new Date();
+  const who = { email, name, userId: str(actor.userId), via: actor.via };
+  const prefix = actor.via === "app" ? "" : `${actor.via}_`;
+  const by = actor.via === "app" ? str(actor.userId) || "unknown" : `${actor.via}:${email}`;
+
+  if (action === "travel_desk_send") {
+    const claimed = await ApprovalRequest.findOneAndUpdate(
+      { _id: ar._id, status: "approved", adminState: CLIENT_DESK },
+      {
+        $set: { adminState: "pending", "meta.travelDesk.state": "SENT", "meta.travelDesk.sentAt": now, "meta.travelDesk.by": who },
+        $push: { history: { action: `${prefix}travel_desk_sent`, at: now, by, comment: "Sent to Plumtrips by the travel desk", userEmail: email, userName: name } },
+      },
+      { new: true },
+    ).exec();
+    if (!claimed) throw deskRefusal((await ApprovalRequest.findById(ar._id).lean().exec()) || ar);
+    const doc: any = claimed.toObject ? claimed.toObject() : claimed;
+    const ctx = { ar: doc, actorEmail: email, actorName: name };
+    await Promise.all([
+      notifySafely("travel_desk_sent", ctx),
+      notifySafely("request_watcher_fyi", { ...ctx, watcherEvent: "sent_to_plumtrips" }),
+    ]);
+    // Now it is in the ops queue: auto-allocation and the desk hears, exactly as an approval today.
+    await enterOpsQueue(doc, name);
+    return { doc: (await ApprovalRequest.findById(ar._id).exec()) || claimed, message: "Sent to Plumtrips" };
+  }
+
+  // travel_desk_booked
+  const reference = str(input.reference).slice(0, 120);
+  if (!reference) throw new DecisionError(400, "REFERENCE_REQUIRED", "Enter the booking reference (PNR or confirmation number).");
+  const files = Array.isArray(input.files) ? input.files : [];
+  if (files.length > MAX_DESK_FILES) throw new DecisionError(400, "TOO_MANY_FILES", `Attach at most ${MAX_DESK_FILES} files.`);
+  const docs = files.map((f, i) => ({
+    attachmentId: `td-${now.getTime()}-${i}`,
+    type: "document",
+    filename: str(f.filename) || `document-${i + 1}.pdf`,
+    s3Key: str(f.s3Key),
+    size: Number(f.size) || 0,
+    mime: str(f.contentType) || "application/pdf",
+    uploadedAt: now,
+    source: "TRAVEL_DESK",
+  }));
+  const claimed = await ApprovalRequest.findOneAndUpdate(
+    { _id: ar._id, status: "approved", adminState: CLIENT_DESK },
+    {
+      $set: {
+        adminState: "done",
+        "meta.travelDesk.state": "BOOKED",
+        "meta.travelDesk.reference": reference,
+        "meta.travelDesk.bookedAt": now,
+        "meta.travelDesk.bookedBy": who,
+        "meta.completedBy": "TRAVEL_DESK",
+        // Never emailed twice by a later "documents ready".
+        "meta.documentsEmailed": docs.map((d) => d.attachmentId),
+      },
+      ...(docs.length ? { $push: { "meta.bookingDocuments": { $each: docs } } } : {}),
+    },
+    { new: true },
+  ).exec();
+  if (!claimed) throw deskRefusal((await ApprovalRequest.findById(ar._id).lean().exec()) || ar);
+
+  const doc: any = await ApprovalRequest.findById(ar._id).exec();
+  const out = await markRequestDone({
+    doc,
+    admin: { sub: str(actor.userId) || undefined, email, name },
+    comment: `Booked by the travel desk — reference: ${reference}`,
+    extraAttachments: docs.map((d) => ({ filename: d.filename, s3Key: d.s3Key, contentType: d.mime })),
+    byClient: true,
+  });
+  if (prefix) {
+    // Out-of-app booking (email link, later WhatsApp): say so on the history row markRequestDone wrote.
+    await ApprovalRequest.updateOne(
+      { _id: ar._id, "history.action": "travel_desk_booked" },
+      { $set: { "history.$.action": `${prefix}travel_desk_booked`, "history.$.by": by } },
+    ).exec();
+  }
+  return { doc: (await ApprovalRequest.findById(ar._id).exec()) || out.doc, message: "Marked as booked" };
+}

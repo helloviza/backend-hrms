@@ -17,10 +17,17 @@ import Proposal from "../models/Proposal.js";
 
 import {
   applyRequestDecision,
-  replyToClarification,
   enterOpsQueue,
   DecisionError,
 } from "../services/approvalDecisions.js";
+import { performRequestAction, type RequestAction } from "../services/requestActions.js";
+import {
+  enterTravelDesk,
+  isDeskAdmin,
+  staffQueueFilter,
+  CLIENT_DESK,
+} from "../services/travelDeskPhase.js";
+import { deskUploadMiddleware, storeDeskFiles } from "../services/travelDeskUploads.js";
 import { notifySafely } from "../services/approvalEmails/dispatch.js";
 import { listEmailFailures } from "../services/emailOutbox.js";
 
@@ -337,7 +344,16 @@ function adminStateIn(list: Array<string | null>) {
   return { $in: list };
 }
 
+/**
+ * Staff queue lists. A request that never reached Plumtrips — waiting at the
+ * client's travel desk, booked by the client, or withdrawn there (§24.3 b,
+ * services/travelDeskPhase.ts) — is in none of them.
+ */
 export function adminQueueFilter(kind: "approved_active" | "pending" | "done" | "rejected") {
+  return staffQueueFilter(adminQueueFilterRaw(kind));
+}
+
+function adminQueueFilterRaw(kind: "approved_active" | "pending" | "done" | "rejected") {
   if (kind === "pending") {
     return {
       status: "approved",
@@ -450,7 +466,8 @@ function buildAdminApprovedQueryFromParams(req: AnyObj) {
     };
   }
 
-  return { includeClosed, adminState: adminStateRaw, q, filter };
+  // Never a request that is only with the client's travel desk (§24.3 b).
+  return { includeClosed, adminState: adminStateRaw, q, filter: staffQueueFilter(filter) };
 }
 
 /* ────────────────────────────────────────────────────────────────
@@ -645,6 +662,9 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
       (req as any).workspace?.travelMode ||
       "";
     const isDirectFlow = wsTravelFlow === "APPROVAL_DIRECT";
+    // §24.3 b: a Workspace Leader's own (auto-approved) request goes to the
+    // client's travel desk too when the workflow has one.
+    const selfToDesk = isSelfApproval && !!workflowBuilt?.workflow?.travelDesk?.enabled;
 
     const doc: any = await ApprovalRequest.create({
       workspaceId: req.workspaceObjectId,
@@ -663,7 +683,7 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
       managerName,
 
       status: isSelfApproval ? "approved" : "pending",
-      adminState: isSelfApproval ? "pending" : undefined,
+      adminState: isSelfApproval ? (selfToDesk ? "client_desk" : "pending") : undefined,
       stage: !isSelfApproval ? "REQUEST_RAISED" : isDirectFlow ? "REQUEST_APPROVED" : "PROPOSAL_PENDING",
       cartItems,
       comments: comments ? String(comments) : undefined,
@@ -679,6 +699,7 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
         travelFlow: wsTravelFlow || "APPROVAL_FLOW",
         ...(isSelfApproval ? { selfApproved: true, selfApprovedReason: "WL_IS_REQUESTER" } : {}),
         ...(routing.routedToLeader ? { routedToLeaderReason: "REQUESTER_IS_APPROVER" } : {}),
+        ...(selfToDesk ? { travelDesk: { state: "WAITING", since: new Date() } } : {}),
       },
 
       history: [
@@ -728,10 +749,10 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
         // Approval workflow: the watchers (D9) and the client's travel admins (D1) hear it is approved.
         await Promise.all([
           notifySafely("request_watcher_fyi", { ar: doc, watcherEvent: "approved", actorName: managerName }),
-          notifySafely("request_travel_admin_fyi", { ar: doc, actorName: managerName }),
+          selfToDesk ? enterTravelDesk(doc, managerName) : notifySafely("request_travel_admin_fyi", { ar: doc, actorName: managerName }),
         ]);
       }
-      await enterOpsQueue(doc, managerName);
+      if (!selfToDesk) await enterOpsQueue(doc, managerName);
     } else {
       await Promise.all([
         notifySafely("request_submitted_approver", { ar: doc }),
@@ -926,6 +947,33 @@ async function watcherFyiRows(req: AnyObj, email: string, range: any) {
   return out;
 }
 
+/**
+ * Approval workflow travel desk (§24.3 b): the approved requests waiting for
+ * this caller as one of the request's travel admins — the inbox's "Travel
+ * desk" tab. Their own requests included (a travel admin is not an approver).
+ */
+async function travelDeskRows(req: AnyObj, email: string, range: any) {
+  if (!email) return [];
+  const rows = await ApprovalRequest.find(
+    withDateRange({ workspaceId: req.workspaceObjectId, status: "approved", adminState: CLIENT_DESK, "workflow.travelDesk.adminEmails": email }, range),
+  )
+    .sort({ updatedAt: -1, createdAt: -1 })
+    .limit(200)
+    .lean()
+    .exec();
+  const profiles = await requesterProfiles(req.workspaceObjectId, rows);
+  const out: AnyObj[] = [];
+  for (const r of rows as AnyObj[]) {
+    out.push({
+      ...forViewer(r, req),
+      _bucket: "travel_desk",
+      _requester: profiles.get(String(r.frontlinerId || "")) || undefined,
+      _workflow: await workflowViewFor(r, email),
+    });
+  }
+  return out;
+}
+
 router.get("/requests/inbox", requireAuth, requireWorkspace, requireTravelMode("APPROVAL_FLOW", "APPROVAL_DIRECT"), async (req: AnyObj, res, next) => {
   try {
     // Who sees what (SBT-user refusal, Workspace Leader = whole workspace,
@@ -1012,6 +1060,12 @@ router.get("/requests/inbox", requireAuth, requireWorkspace, requireTravelMode("
       for (const row of await watcherFyiRows(req, email, range)) {
         if (!seen.has(String(row._id))) out.push(row as any);
       }
+      // ...and the approved requests waiting for this caller's travel desk (§24.3 b) — that tab wins.
+      for (const row of await travelDeskRows(req, email, range)) {
+        const at = out.findIndex((r: AnyObj) => String(r._id) === String(row._id));
+        if (at >= 0) out[at] = row as any;
+        else out.push(row as any);
+      }
       return res.json({ rows: out });
     }
 
@@ -1044,7 +1098,9 @@ router.get("/requests/:id", requireAuth, async (req: AnyObj, res, next) => {
       isOwnerOfRequest(doc, user) ||
       isManagerOrLeaderOfRequest(doc, user) ||
       // Approval workflow: anyone on the chain (an approver of any step, or a watcher) may view.
-      isWorkflowParticipant(doc, normEmail(user?.email));
+      isWorkflowParticipant(doc, normEmail(user?.email)) ||
+      // ...and the request's travel admins (§24.3 b).
+      isDeskAdmin(doc, normEmail(user?.email));
 
     if (!canView) return res.status(403).json({ error: "Not allowed" });
 
@@ -1256,17 +1312,25 @@ router.put("/requests/:id/action", requireAuth, requireWorkspace, requireTravelM
       });
     }
 
-    // Approver decision — the same service the email links use: who may
-    // decide is re-checked now, first decision wins, a decline needs a reason.
+    // Approver decision — the one action service (services/requestActions.ts)
+    // the email links use too: who may decide is re-checked now, first
+    // decision wins, a decline needs a reason.
+    const ACTION_OF: Record<string, RequestAction> = { approved: "approve", declined: "decline", clarify: "clarify" };
     let decided: any;
     try {
-      decided = await applyRequestDecision({
-        requestId: id,
-        workspaceId: req.workspaceObjectId,
-        actor: { email, name: userName, sub, via: "app" },
-        action: action as any,
-        reason: comment,
-      });
+      decided =
+        action === "on_hold"
+          ? // Retired: the decision service refuses it with HOLD_REMOVED.
+            await applyRequestDecision({ requestId: id, workspaceId: req.workspaceObjectId, actor: { email, name: userName, sub, via: "app" }, action: action as any })
+          : (
+              await performRequestAction({
+                requestId: id,
+                workspaceId: req.workspaceObjectId,
+                action: ACTION_OF[action],
+                actor: { userId: sub, email, name: userName, via: "app" },
+                input: { reason: comment },
+              })
+            ).doc;
     } catch (e) {
       if (e instanceof DecisionError) {
         return res.status(e.status).json({ error: e.message, code: e.code, ...(e.extra || {}) });
@@ -1293,38 +1357,153 @@ router.post("/requests/:id/clarification", requireAuth, requireWorkspace, requir
     if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
 
     const doc: any = await ApprovalRequest.findOne({ _id: id, workspaceId: req.workspaceObjectId }).lean();
-    if (!doc) return res.status(404).json({ error: "Request not found" });
-    if (!isOwnerOfRequest(doc, req.user)) {
-      return res.status(403).json({ error: "Only the requester can reply" });
-    }
-
-    const lastQuestionAt = [...(doc.clarifications || [])].reverse().find((c: any) => c?.kind === "question")?.at;
-    const edited = (doc.history || []).some(
+    const lastQuestionAt = [...(doc?.clarifications || [])].reverse().find((c: any) => c?.kind === "question")?.at;
+    const edited = (doc?.history || []).some(
       (h: any) => h?.action === "edited" && lastQuestionAt && new Date(h.at) > new Date(lastQuestionAt),
     );
 
     try {
-      const updated = await replyToClarification({
+      // The one action service: only the requester may answer (checked there).
+      const out = await performRequestAction({
         requestId: id,
         workspaceId: req.workspaceObjectId,
+        action: "answer",
         actor: {
+          userId: String(req.user?.sub || req.user?._id || ""),
           email: normEmail(req.user?.email),
           name: normStr(req.user?.name || req.user?.firstName || ""),
-          sub: String(req.user?.sub || req.user?._id || ""),
           via: "app",
         },
-        reply: req.body?.reply,
-        edited,
+        input: { reason: req.body?.reply, edited },
       });
-      return res.json({ ok: true, request: forViewer(updated, req), message: "Reply sent to your approver" });
+      return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
     } catch (e) {
-      if (e instanceof DecisionError) return res.status(e.status).json({ error: e.message, code: e.code });
+      if (e instanceof DecisionError) return res.status(e.status).json({ error: e.message, code: e.code || undefined });
       throw e;
     }
   } catch (err) {
     next(err);
   }
 });
+
+/* ────────────────────────────────────────────────────────────────
+ * Watcher acknowledges ("Seen") — approval workflow requests only
+ * PUT /requests/:id/acknowledge
+ * History only; no state change, nobody emailed. Once per watcher.
+ * ──────────────────────────────────────────────────────────────── */
+
+router.put("/requests/:id/acknowledge", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
+  try {
+    const id = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+    try {
+      const out = await performRequestAction({
+        requestId: id,
+        workspaceId: req.workspaceObjectId,
+        action: "acknowledge",
+        actor: {
+          userId: String(req.user?.sub || req.user?._id || ""),
+          email: normEmail(req.user?.email),
+          name: normStr(req.user?.name || req.user?.firstName || ""),
+          via: "app",
+        },
+      });
+      return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
+    } catch (e) {
+      if (e instanceof DecisionError) return res.status(e.status).json({ error: e.message, code: e.code || undefined });
+      throw e;
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ────────────────────────────────────────────────────────────────
+ * Approval workflow travel desk (§24.3 b) — the client's travel admin
+ *   GET  /client-desk/me                     { isTravelAdmin, waiting } (nav;
+ *                                            /travel-desk is the ops allocation router)
+ *   PUT  /requests/:id/travel-desk/send      Send to Plumtrips
+ *   POST /requests/:id/travel-desk/booked    Booked by us: reference + files
+ * Who may act and from which state: services/travelDeskPhase.ts, through the
+ * one action service.
+ * ──────────────────────────────────────────────────────────────── */
+
+const deskActor = (req: AnyObj) => ({
+  userId: String(req.user?.sub || req.user?._id || ""),
+  email: normEmail(req.user?.email),
+  name: normStr(req.user?.name || req.user?.firstName || ""),
+  via: "app" as const,
+});
+
+const sendDecisionError = (res: any, e: any) => res.status(e.status).json({ error: e.message, code: e.code || undefined });
+
+router.get("/client-desk/me", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
+  try {
+    setNoStore(res);
+    const email = normEmail(req.user?.email);
+    const wf: any = await activeWorkflowFor(req.workspaceObjectId);
+    const listed = !!wf?.travelDesk?.enabled && (wf.travelDesk.adminEmails || []).map(normEmail).includes(email);
+    const waiting = email
+      ? await ApprovalRequest.countDocuments({ workspaceId: req.workspaceObjectId, status: "approved", adminState: CLIENT_DESK, "workflow.travelDesk.adminEmails": email })
+      : 0;
+    res.json({ ok: true, isTravelAdmin: listed || waiting > 0, waiting });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put("/requests/:id/travel-desk/send", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
+  try {
+    const id = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+    try {
+      const out = await performRequestAction({ requestId: id, workspaceId: req.workspaceObjectId, action: "travel_desk_send", actor: deskActor(req) });
+      return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
+    } catch (e) {
+      if (e instanceof DecisionError) return sendDecisionError(res, e);
+      throw e;
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post(
+  "/requests/:id/travel-desk/booked",
+  requireAuth,
+  requireWorkspace,
+  deskUploadMiddleware,
+  async (req: AnyObj, res, next) => {
+    try {
+      const id = String(req.params.id || "");
+      if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+      const reference = normStr(req.body?.reference || "");
+      const actor = deskActor(req);
+      const input = { reference };
+      // Refuse before storing any file: the same checks the action applies (who, state, reference).
+      const ar: any = await ApprovalRequest.findOne({ _id: id, workspaceId: req.workspaceObjectId }).lean();
+      if (!ar) return res.status(404).json({ error: "Request not found", code: "NOT_FOUND" });
+      if (!reference || !isDeskAdmin(ar, actor.email) || String(ar.adminState) !== CLIENT_DESK) {
+        try {
+          await performRequestAction({ requestId: id, workspaceId: req.workspaceObjectId, action: "travel_desk_booked", actor, input });
+        } catch (e) {
+          if (e instanceof DecisionError) return sendDecisionError(res, e);
+          throw e;
+        }
+      }
+      const files = await storeDeskFiles(ar, req.files as any[], actor.userId);
+      try {
+        const out = await performRequestAction({ requestId: id, workspaceId: req.workspaceObjectId, action: "travel_desk_booked", actor, input: { reference, files } });
+        return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
+      } catch (e) {
+        if (e instanceof DecisionError) return sendDecisionError(res, e);
+        throw e;
+      }
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 /* ────────────────────────────────────────────────────────────────
  * Admin: queues (READ)
@@ -2008,60 +2187,30 @@ router.put("/requests/:id/revoke", requireAuth, requireWorkspace, async (req: An
       return res.status(400).json({ error: "Invalid request id" });
     }
 
-    const doc: any = await ApprovalRequest.findOne({ _id: id, workspaceId: req.workspaceObjectId });
-    if (!doc) return res.status(404).json({ error: "Request not found" });
-
-    if (!isOwnerOfRequest(doc, req.user) && !hasQueueWork(req)) {
-      return res.status(403).json({ error: "Only the requester can revoke this request" });
-    }
-
-    const statusNow = String(doc.status || "").toLowerCase();
-    if (statusNow !== "pending") {
-      return res.status(400).json({ error: "Only pending requests can be revoked" });
-    }
-    // Ops cancelling a request before it was decided leaves its status pending
-    // (PUT /admin/:id/cancel); it is closed all the same, so there is nothing to
-    // revoke — and nobody must be told it was "withdrawn".
-    if (String(doc.adminState || "").toLowerCase() === "cancelled" || String(doc.stage || "").toUpperCase() === "BOOKING_CANCELLED") {
-      return res.status(400).json({ error: "This request was cancelled by the travel desk; there is nothing to revoke.", code: "ALREADY_CANCELLED" });
-    }
-
-    const sub = String(req.user?.sub || req.user?._id || "");
-    const comment = normStr(req.body?.comment || "");
-
-    // Approval workflow (F4): the waiting step is marked WITHDRAWN and nobody is
-    // pending any more. {} for a request without a workflow (unchanged).
-    const stop = stopWorkflowSet(doc.toObject ? doc.toObject() : doc, "WITHDRAWN");
-    const updated = await ApprovalRequest.findOneAndUpdate(
-      { _id: id, workspaceId: req.workspaceObjectId },
-      {
-        $set: { status: "declined", stage: "REQUEST_DECLINED", adminState: "cancelled", "meta.revoked": true, ...stop },
-        $push: {
-          history: {
-            action: "revoked",
-            at: new Date(),
-            by: sub || "unknown",
-            comment: comment || "Revoked by requester",
-            userEmail: normEmail(req.user?.email),
-            userName: normStr(req.user?.name || req.user?.firstName || ""),
-          },
+    // The one action service (services/requestActions.ts "withdraw"): the
+    // requester, or staff with queue work; pending only; a workflow request
+    // tells the waiting approver and the watchers (D13).
+    let out: Awaited<ReturnType<typeof performRequestAction>>;
+    try {
+      out = await performRequestAction({
+        requestId: id,
+        workspaceId: req.workspaceObjectId,
+        action: "withdraw",
+        actor: {
+          userId: String(req.user?.sub || req.user?._id || ""),
+          email: normEmail(req.user?.email),
+          name: normStr(req.user?.name || req.user?.firstName || ""),
+          via: "app",
+          staff: hasQueueWork(req),
         },
-      },
-      { new: true }
-    );
-
-    // Approval workflow (D13): the approver who was waiting to decide, and the
-    // watchers whose step lists "withdrawn". Requests without a workflow: no
-    // email, as before.
-    if (updated && hasWorkflow(updated)) {
-      const ar = updated.toObject ? updated.toObject() : updated;
-      const actorName = normStr(req.user?.name || req.user?.firstName || "") || normStr(ar.frontlinerName);
-      const ctx = { ar, actorEmail: normEmail(req.user?.email), actorName, reason: comment, wasPending: true };
-      await notifySafely("request_withdrawn", ctx);
-      await notifySafely("request_watcher_fyi", { ...ctx, watcherEvent: "withdrawn" });
+        input: { reason: normStr(req.body?.comment || "") },
+      });
+    } catch (e) {
+      if (e instanceof DecisionError) return res.status(e.status).json({ error: e.message, code: e.code || undefined });
+      throw e;
     }
 
-    res.json({ ok: true, request: forViewer(updated, req), message: "Request revoked" });
+    res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
   } catch (err) {
     next(err);
   }

@@ -1,0 +1,42 @@
+{
+  "template": "CUSTOM",
+  "enabled": true,
+  "raisedBy": "EMPLOYEE",
+  "requestOnlyMode": true,
+  "purpose": {
+    "required": true,
+    "options": ["Client meeting", "Project-delivery", "Training", "Internal meeting", "Conference-event", "Other"]
+  },
+  "completion": "ALL_SERVICES_BOOKED",
+  "leadersMayDecide": "OVERRIDE_WITH_REASON",
+  "steps": [
+    {
+      "key": "rm",
+      "label": "Reporting manager (FYI)",
+      "phase": "REQUEST",
+      "type": "REPORTING_MANAGER",
+      "role": "WATCHER",
+      "fallback": "SKIP",
+      "watcherEvents": ["submitted", "approved", "declined", "sent_to_plumtrips", "booking_done", "withdrawn", "cancelled"]
+    },
+    {
+      "key": "pl",
+      "label": "Project lead approval",
+      "phase": "REQUEST",
+      "type": "PROJECT_LEAD",
+      "role": "APPROVER",
+      "decisionRule": "ANY",
+      "fallback": "DEFAULT_APPROVER",
+      "selfRule": "NEXT_IN_LINE",
+      "samePersonRule": "AUTO_PASS"
+    }
+  ],
+  "groups": [],
+  "email": {
+    "travelAdminEmails": [],
+    "sender": { "level": "A", "mode": "ACTOR", "displayName": "StatusNeo Travel via Plumtrips", "replyTo": "" },
+    "events": {}
+  },
+  "channels": { "email": true, "whatsapp": false },
+  "travelDesk": { "enabled": true, "adminEmails": [] }
+}

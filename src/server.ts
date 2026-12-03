@@ -50,6 +50,7 @@ import flightRoutes from "./routes/flightRoutes.js";
 // ✅ Approvals (MUST be statically mounted; do NOT safeMount)
 import approvalsRouter from "./routes/approvals.js";
 import approvalLinksRouter from "./routes/approvalLinks.js";
+import actionLinksRouter from "./routes/actionLinks.js";
 import { approvalLinkSecretSource } from "./utils/approvalLinkToken.js";
 
 // ✅ Booking History (Booked/Cancelled outcomes + admin PDFs)
@@ -1232,6 +1233,8 @@ if (env.DEPLOYMENT_MODE === "plumbox") {
   // Email decision links (no login) — request + proposal approval. Under
   // /api/public so workspace scoping skips it; token-bound, single-use.
   app.use("/api/public/approval-links", approvalLinksRouter);
+  // One-time action links (travel desk email): server-side token, single-use.
+  app.use("/api/public/action-links", actionLinksRouter);
   // SHARED_API — Approvals router (will be exposed via tenant API in Phase 4)
   app.use("/api/approvals", approvalsRouter);
   // KEEP_IN_PLUMBOX — Booking history (Plumtrips Travel-specific outcomes + admin PDFs)

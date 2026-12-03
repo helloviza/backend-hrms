@@ -12,7 +12,9 @@ export type AdminState =
   | "in_progress"
   | "done"
   | "on_hold"
-  | "cancelled";
+  | "cancelled"
+  /** Approval workflow travel desk: approved, waiting for the client's travel admin — not in the ops queue. */
+  | "client_desk";
 
 /**
  * Lifecycle stage (legacy + workflow marker)
@@ -204,6 +206,7 @@ const ADMIN_STATE_ENUM: AdminState[] = [
   "done",
   "on_hold",
   "cancelled",
+  "client_desk",
 ];
 
 const STAGE_ENUM: ApprovalStage[] = [

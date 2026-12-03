@@ -3,9 +3,11 @@
 // notifyApproval(event, ctx): the only way the approval flows send email.
 // Recipients come from the email map (map.ts) — roles resolved against the
 // request as it is NOW — then the map-wide rules are applied (excluded roles,
-// the actor, deactivated people, one copy per person), each email is rendered
-// (templates.ts) and handed to the outbox (emailOutbox.ts), which tries it at
-// once and retries a failure.
+// the actor, deactivated people, one copy per person), the recipients become
+// people (events.ts resolvePeople), and each channel delivers the event: today
+// email only (channels/email.ts: templates.ts + the outbox, which tries at
+// once and retries a failure). The event layer (who, why, which actions) is
+// channel-free, so WhatsApp plugs in later beside email (§24.7 item 2).
 import { DISABLE_EMAILS } from "../../routes/approvals.security.js";
 import { DESK_EMAIL } from "../actorNames.js";
 import {
@@ -16,11 +18,12 @@ import {
   requestDeciders,
   workspaceOf,
 } from "../approvalDeciders.js";
-import { enqueueEmail, type OutboxResult } from "../emailOutbox.js";
+import type { OutboxResult } from "../emailOutbox.js";
 import type { MailAttachment } from "../../utils/mailer.js";
 import { APPROVAL_EMAIL_MAP, type ApprovalEmailEvent, type EmailEventSpec, type EmailRole } from "./map.js";
-import { renderApprovalEmail, type EmailCtx } from "./templates.js";
-import { caseCode } from "./links.js";
+import type { EmailCtx } from "./templates.js";
+import { resolvePeople } from "./events.js";
+import { deliverEmail } from "./channels/email.js";
 import { isPartnerLeadCase, PARTNER_INTAKE_EMAIL } from "../partnerLeadCase.js";
 import { hasWorkflow, linkRecipients } from "../approvalWorkflow/engine.js";
 import { activeWorkflowFor } from "../approvalWorkflow/store.js";
@@ -94,6 +97,14 @@ async function resolveRole(role: EmailRole, spec: EmailEventSpec, ctx: EmailCtx,
     case "travelAdmins":
       out = hasWorkflow(ar) ? (ar.workflow.travelAdminEmails || []).map(norm) : [];
       break;
+    case "closureWatchers":
+      // Booking done / documents ready: the watchers who follow the request to the end (§24.3 c).
+      out = watchersFor(ar, "booking_done");
+      break;
+    case "deskAdmins":
+      // Only for travel-desk moments (ctx.toDesk): never a request the travel admins never had.
+      out = ctx.toDesk && hasWorkflow(ar) && ar.workflow.travelDesk?.enabled ? (ar.workflow.travelDesk.adminEmails || []).map(norm) : [];
+      break;
     case "pendingApprover":
       out = hasWorkflow(ar) && ctx.wasPending ? [norm(ar.managerEmail)] : [];
       break;
@@ -126,6 +137,8 @@ export async function recipientsFor(event: ApprovalEmailEvent, ctx: EmailCtx): P
 
   const excluded = new Set(await gather(spec.exclude));
   if (spec.excludeActor && ctx.actorEmail) excluded.add(norm(ctx.actorEmail));
+  // Already on another email of the same moment (e.g. the closure), so no second copy.
+  for (const e of ctx.alsoExclude || []) excluded.add(norm(e));
   // The Partner Intake system user requests and approves every partner lead
   // case; it is a placeholder, never a mailbox.
   excluded.add(norm(PARTNER_INTAKE_EMAIL));
@@ -160,46 +173,24 @@ export async function notifyApproval(event: ApprovalEmailEvent, ctx: EmailCtx, o
     return { to: [], cc: [], results: [], delivered: false, skipped: "off-in-workflow" };
   }
 
+  // Event layer: who hears (roles → emails, every map rule applied), then
+  // the same people as Person records any channel can address.
   const { to, cc } = await recipientsFor(event, ctx);
   if (!to.length) return { to, cc, results: [], delivered: false, skipped: "no-recipients" };
+  const people = new Map((await resolvePeople([...to, ...cc])).map((p) => [p.email, p]));
+  const asPeople = (list: string[]) => list.map((e) => people.get(e) || { email: e, userId: "", name: "", waId: "" });
 
-  const replyTo = spec.replyTo === "desk" ? DESK_EMAIL : "";
-  const base = {
+  // Channel layer: email for everyone today (channelsFor); WhatsApp later.
+  const results: OutboxResult[] = await deliverEmail({
     event,
-    replyTo,
-    requestId: ctx.ar?._id || null,
-    proposalId: ctx.proposal?._id || null,
-    caseCode: caseCode(ctx.ar),
-    customerName: String(ctx.ar?.customerName || ""),
-  };
-
-  const results: OutboxResult[] = [];
-  if (spec.perRecipient) {
-    // Each recipient gets their own decision links.
-    results.push(
-      ...(await Promise.all(
-        to.map((r) => {
-          const m = renderApprovalEmail(event, ctx, r);
-          return enqueueEmail({ ...base, kind: m.kind, to: [r], subject: m.subject, html: m.html });
-        }),
-      )),
-    );
-  } else {
-    const m = renderApprovalEmail(event, ctx, to[0]);
-    results.push(
-      await enqueueEmail({
-        ...base,
-        kind: m.kind,
-        to,
-        cc,
-        subject: m.subject,
-        html: m.html,
-        attachments: opts.attachments,
-        onSent: opts.onSent,
-        onFailed: opts.onFailed,
-      }),
-    );
-  }
+    spec,
+    ctx,
+    to: asPeople(to),
+    cc: asPeople(cc),
+    attachments: opts.attachments,
+    onSent: opts.onSent,
+    onFailed: opts.onFailed,
+  });
   return { to, cc, results, delivered: results.every((r) => r.ok) };
 }
 
