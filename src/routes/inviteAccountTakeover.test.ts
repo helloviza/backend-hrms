@@ -118,6 +118,11 @@ beforeEach(async () => {
   await Promise.all(
     [User, CustomerWorkspace, WorkspaceInvite, Onboarding, Customer, CustomerMember].map((m: any) => m.deleteMany({})),
   );
+  // The companies themselves: a member's traveller id needs the company's code.
+  await Customer.collection.insertMany([
+    { _id: CUST_A, legalName: "Company A" },
+    { _id: CUST_B, legalName: "Company B" },
+  ] as any);
   WS_A = await CustomerWorkspace.create({ customerId: String(CUST_A), companyName: "Company A", status: "ACTIVE" } as any);
   WS_B = await CustomerWorkspace.create({ customerId: String(CUST_B), companyName: "Company B", status: "ACTIVE" } as any);
 });

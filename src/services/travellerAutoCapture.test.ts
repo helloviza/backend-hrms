@@ -19,7 +19,7 @@ vi.mock("../models/TravellerProfile.js", () => ({
 
 const mintMock = vi.fn();
 vi.mock("../utils/travelerId.js", () => ({
-  mintTravellerProfileId: (...args: any[]) => mintMock(...args),
+  assignNewProfileTravellerId: async (...args: any[]) => ({ travelerId: await mintMock(...args), linkedMemberId: null }),
 }));
 
 import { autoCaptureTravellersFromBooking, type BookingPassengerForCapture } from "./travellerAutoCapture.js";

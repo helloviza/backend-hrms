@@ -69,7 +69,7 @@ import Department from "../models/Department.js";
 // this router adds a customer-facing door to it, not a second model. See
 // the DESIGNATIONS block below for why master-data's own routes don't serve.
 import Designation from "../models/Designation.js";
-import { mintTravellerProfileId } from "../utils/travelerId.js";
+import { assignNewProfileTravellerId, ensureMemberTravellerId } from "../utils/travelerId.js";
 import {
   isCstepWorkspace,
   normalizeEmployeeId,
@@ -533,28 +533,6 @@ function requireWorkspaceContext(req: any, res: any): boolean {
   return false;
 }
 
-/**
- * Reuses the linked CustomerMember's existing travelerId when one is being
- * assigned at create time, so the same person doesn't end up with two IDs
- * across CustomerMember and TravellerProfile. Otherwise mints a new one
- * scoped to this collection's own per-workspace counter.
- *
- * NON-CSTEP ONLY. A CSTEP workspace never calls this: its travelerId is the
- * employee id an admin enters (services/cstepTravellerIds.ts), and this
- * member-reuse branch is exactly the bridge between TravellerProfile and
- * CustomerMember ids that must not exist there — CustomerMember.travelerId
- * is unique across EVERY tenant, so an employee id must never meet it.
- */
-async function issueTravelerId(workspaceId: any, customerId: any, linkedMemberId?: string): Promise<string> {
-  if (linkedMemberId) {
-    const linked: any = await CustomerMember.findOne({ _id: linkedMemberId, customerId })
-      .select("travelerId")
-      .lean();
-    if (linked?.travelerId) return linked.travelerId;
-  }
-  return mintTravellerProfileId(workspaceId, customerId);
-}
-
 function applyFrequentFlyer(input: any): { airline?: string; number?: string; tier?: string }[] {
   if (!Array.isArray(input)) return [];
   return input
@@ -754,6 +732,14 @@ export async function ensureCstepTravellerLogin(params: {
     },
     { upsert: true },
   ).exec();
+  // The member gets the person's one traveller id (their profile's, if the
+  // profile was just created with it). This path used to leave every member
+  // blank; a CSTEP company's members still stay blank here — their profile id
+  // is the employee id, which never goes onto CustomerMember.
+  const loginMember: any = await CustomerMember.findOne({ customerId: params.customerId, email }).select("_id travelerId").lean();
+  if (loginMember && !loginMember.travelerId) {
+    await ensureMemberTravellerId(loginMember._id, { keepBlankInCstep: true });
+  }
   // Again after the member row (ensureAuthUserForCustomer synced before it).
   await syncMembershipFromUser(user._id, { source: "workspace.travellers:cstepTravellerLogin" });
 
@@ -2431,7 +2417,7 @@ router.post("/", async (req: any, res: any) => {
       linkedMemberId = requestedId;
     }
 
-    // Resolved BEFORE the travelerId is minted: issueTravelerId consumes a
+    // Resolved BEFORE the travelerId is drawn: assignNewProfileTravellerId consumes a
     // counter, so a department that turns out to be unknown must fail the
     // request before that side effect, not after it. reportingManagerId is
     // resolved alongside it for the same reason.
@@ -2452,14 +2438,26 @@ router.post("/", async (req: any, res: any) => {
     }
 
     // CSTEP: Traveller ID = Employee ID. Nothing is minted and the linked
-    // member's id is never reused (see issueTravelerId) — the admin enters
+    // member's id is never reused (utils/travelerId.ts is not called) — the admin enters
     // the employee id, stored as travelerId and mirrored into employeeId.
     // Required, except on a REQUESTER's own self-create: the edit matrix
     // already refuses a person stating their own employee number, so that
     // record starts blank, like an auto-captured one, until an admin sets it.
     let travelerId: string;
     let employeeId: string | undefined;
-    if (await isCstepWorkspace(workspaceId)) {
+    // Non-CSTEP: the member record this profile belongs to, found server-side
+    // (an explicit/self link, else the same email in this company) — the UI
+    // never sends linkedMemberId, so the link can't depend on it.
+    let serverLinkedMemberId: any = null;
+    const cstepWs = await isCstepWorkspace(workspaceId);
+    const assignId = () =>
+      assignNewProfileTravellerId({
+        workspaceId,
+        customerId,
+        email: body.email,
+        linkedMemberId: linkedMemberId || (isRequesterSelfCreate ? member?._id : undefined),
+      });
+    if (cstepWs) {
       travelerId = normalizeEmployeeId(body.employeeId);
       if (!(isRequesterSelfCreate && !travelerId)) {
         const problem = employeeIdProblem(travelerId);
@@ -2470,7 +2468,11 @@ router.post("/", async (req: any, res: any) => {
       employeeId = travelerId || undefined;
       cstepEmployeeId = travelerId;
     } else {
-      travelerId = await issueTravelerId(workspaceId, customerId, linkedMemberId);
+      // One id per person: the member's id when they have one, else the next
+      // number from the company's counter — written on both (utils/travelerId.ts).
+      const assigned = await assignId();
+      travelerId = assigned.travelerId;
+      serverLinkedMemberId = assigned.linkedMemberId;
       employeeId = normStr(body.employeeId) || undefined;
     }
 
@@ -2481,11 +2483,11 @@ router.post("/", async (req: any, res: any) => {
       ? body.mealPreference
       : undefined;
 
-    const traveller = await TravellerProfile.create({
+    const profileDoc: any = {
       workspaceId,
       travelerId,
       departmentId: department.value ?? null,
-      linkedMemberId: linkedMemberId || undefined,
+      linkedMemberId: linkedMemberId || serverLinkedMemberId || undefined,
       title: normStr(body.title) || undefined,
       firstName,
       middleName: normStr(body.middleName) || undefined,
@@ -2527,7 +2529,17 @@ router.post("/", async (req: any, res: any) => {
       createdBy: uid,
       updatedBy: uid,
       source: "MANUAL",
-    });
+    };
+    let traveller: any;
+    try {
+      traveller = await TravellerProfile.create(profileDoc);
+    } catch (err: any) {
+      if (cstepWs || err?.code !== 11000) throw err;
+      // Another create took this id between the check and the write: the
+      // check now sees it, so the next assignment is a different id.
+      profileDoc.travelerId = (await assignId()).travelerId;
+      traveller = await TravellerProfile.create(profileDoc);
+    }
 
     // ACT-FOR CONTROL 2, second half — AUTO-CLAIM a REQUESTER's own record.
     //
@@ -3789,7 +3801,18 @@ router.post("/:id/claim", async (req: any, res: any) => {
     traveller.linkedMemberId = member._id;
     traveller.claimedBy = actorUserId(req);
     traveller.claimedAt = new Date();
+    // One id per person (non-CSTEP; a CSTEP profile id is the employee id):
+    // the profile takes the member's id when no other profile here holds it;
+    // a member with no id takes the profile's.
+    if (!(await isCstepWorkspace(workspaceId))) {
+      const own = String(member.travelerId || "");
+      if (own && own !== traveller.travelerId) {
+        const held = await TravellerProfile.exists({ workspaceId, travelerId: own, _id: { $ne: traveller._id } });
+        if (!held) traveller.travelerId = own;
+      }
+    }
     await traveller.save();
+    if (!member.travelerId) await ensureMemberTravellerId(member._id, { keepBlankInCstep: true });
 
     res.json({ ok: true, traveller });
   } catch (err: any) {
@@ -4389,12 +4412,16 @@ async function processBulkRows(
       }
       outcomes.push({ rowNumber, firstName, lastName, email, action: "update", travelerId: doc.travelerId, loginCreated, loginNote, reason: withPerDiemNote() });
     } else {
-      const travelerId = cstep ? employeeId : await mintTravellerProfileId(workspaceId, customerId);
-      let created: any;
-      try {
-        created = await TravellerProfile.create({
+      // Non-CSTEP: one id per person (the member's, else the company's next
+      // number) and the member link, found server-side by email.
+      const assign = () => assignNewProfileTravellerId({ workspaceId, customerId, email });
+      let linkedMemberId: any = null;
+      let travelerId = employeeId;
+      if (!cstep) ({ travelerId, linkedMemberId } = await assign());
+      const bulkDoc: any = {
           workspaceId,
           travelerId,
+          ...(linkedMemberId ? { linkedMemberId } : {}),
           ...(cstep ? { employeeId } : {}),
           departmentId: departmentId || null,
           title: title || undefined,
@@ -4414,7 +4441,16 @@ async function processBulkRows(
           ...perDiemRates,
           createdBy: uid,
           source: "BULK_IMPORT",
-        });
+      };
+      let created: any;
+      try {
+        try {
+          created = await TravellerProfile.create(bulkDoc);
+        } catch (err: any) {
+          if (cstep || err?.code !== 11000) throw err;
+          bulkDoc.travelerId = (await assign()).travelerId; // taken meanwhile: the next free id
+          created = await TravellerProfile.create(bulkDoc);
+        }
       } catch (err: any) {
         if (!(cstep && err?.code === 11000)) throw err;
         outcomes.push({ rowNumber, firstName, lastName, email, action: "skip", reason: `Employee ID ${employeeId} is already used in this workspace` });

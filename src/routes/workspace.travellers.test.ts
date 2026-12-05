@@ -147,6 +147,14 @@ vi.mock("../models/Customer.js", () => ({
   },
 }));
 
+// Every model here is a mock, so the member's traveller id (utils/travelerId.ts,
+// tested on a real database in travelerId.test.ts) is stubbed out.
+vi.mock("../utils/travelerId.js", async (orig) => ({
+  ...(await orig<any>()),
+  ensureMemberTravellerId: vi.fn(async () => ""),
+  assignNewProfileTravellerId: vi.fn(async (p: any) => ({ travelerId: "ACME-001", linkedMemberId: p.linkedMemberId ?? null, customerId: "c" })),
+}));
+
 const autoCaptureMock = vi.fn();
 vi.mock("../services/travellerAutoCapture.js", () => ({
   autoCaptureTravellersFromBooking: (...args: any[]) => autoCaptureMock(...args),

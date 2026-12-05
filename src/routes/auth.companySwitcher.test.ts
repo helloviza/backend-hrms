@@ -526,6 +526,8 @@ describe("add an existing user to another company", () => {
     const rows = await col("customermembers").find({ customerId: String(CUST_B), email: EMAIL.addme }).toArray();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ role: "APPROVER", isActive: true });
+    // The new roster row carries the company's traveller id (utils/travelerId.ts).
+    expect((rows[0] as any).travelerId).toMatch(/^[A-Z0-9]+-\d{3}$/);
     expect(String(m.customerMemberId)).toBe(String(rows[0]._id));
 
     const after: any = await col("users").findOne({ _id: U.addme });

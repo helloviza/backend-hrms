@@ -27,7 +27,7 @@ import TravellerProfile from "../../models/TravellerProfile.js";
 import User from "../../models/User.js";
 import type { PolicyActor } from "../../models/TravelPolicyVersion.js";
 import { employeeIdProblem, isCstepWorkspace, normalizeEmployeeId } from "../cstepTravellerIds.js";
-import { mintTravellerProfileId } from "../../utils/travelerId.js";
+import { assignNewProfileTravellerId } from "../../utils/travelerId.js";
 import { normalizeEmail } from "../../utils/travellerMatch.js";
 import { cellToString, normalizeHeader } from "../../utils/sheetImport.js";
 import logger from "../../utils/logger.js";
@@ -401,16 +401,21 @@ export async function applyImport(workspaceId: Oid, actor: PolicyActor, rawRows:
         for (const c of r.changes) audit.push({ category: "TRAVELLER", field: `${r.travellerName} · ${c.field}`, from: c.from, to: c.to });
       } else {
         const name = splitName(r.cells.name)!;
-        const make = async () =>
-          TravellerProfile.create({
+        // Non-CSTEP: one id per person (the member's, else the company's next
+        // number) and the member link, found by email (utils/travelerId.ts).
+        const make = async () => {
+          const assigned = cstep ? null : await assignNewProfileTravellerId({ workspaceId, customerId: ws?.customerId, email: set.email });
+          return TravellerProfile.create({
             workspaceId,
             ...name,
             middleName: name.middleName || undefined,
             ...set,
-            travelerId: cstep ? set.employeeId : await mintTravellerProfileId(workspaceId, ws?.customerId),
+            travelerId: cstep ? set.employeeId : assigned!.travelerId,
+            ...(assigned?.linkedMemberId ? { linkedMemberId: assigned.linkedMemberId } : {}),
             createdBy: uid,
             source: "BULK_IMPORT",
           });
+        };
         try {
           await make();
         } catch (err: any) {

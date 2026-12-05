@@ -46,11 +46,14 @@ const CustomerMemberSchema = new Schema<CustomerMemberDocument>(
 // unique per customer workspace
 CustomerMemberSchema.index({ customerId: 1, email: 1 }, { unique: true });
 
-// unique travelerId per workspace (only enforced when non-empty)
-CustomerMemberSchema.index(
-  { travelerId: 1 },
-  { unique: true, partialFilterExpression: { travelerId: { $gt: "" } } }
-);
+// travelerId: unique per company, non-blank only — { customerId: 1,
+// travelerId: 1 }, partial { travelerId: { $gt: "" } }. Deliberately NOT
+// declared here: autoIndex would build it at boot, and it must be built by
+// migrations/2026-12-05-member-traveller-id-index.ts AFTER the realign (that
+// migration refuses while duplicates exist). The old global declaration that
+// stood here never built on prod (a plain travelerId_1 index was already
+// there). Ids come from one atomic counter per company (utils/travelerId.ts);
+// the index is the backstop.
 
 const CustomerMember: Model<CustomerMemberDocument> =
   mongoose.models.CustomerMember ||

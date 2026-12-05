@@ -36,7 +36,7 @@
 // stop the rest.
 import TravellerProfile from "../models/TravellerProfile.js";
 import { findMatchingTraveller, applyTravellerFields, type TravellerFieldCandidate } from "../utils/travellerMatch.js";
-import { mintTravellerProfileId } from "../utils/travelerId.js";
+import { assignNewProfileTravellerId } from "../utils/travelerId.js";
 import { sbtLogger } from "../utils/logger.js";
 
 export interface BookingPassengerForCapture {
@@ -145,10 +145,16 @@ export async function autoCaptureTravellersFromBooking(params: {
         continue;
       }
 
-      const travelerId = params.cstep ? "" : await mintTravellerProfileId(workspaceId, customerId);
-      const created: any = await TravellerProfile.create({
+      // Non-CSTEP: one id per person — the member's (same email, same company)
+      // else the company's next number — and the member link (utils/travelerId.ts).
+      const assign = () => assignNewProfileTravellerId({ workspaceId, customerId, email: candidate.email });
+      let travelerId = "";
+      let linkedMemberId: any = null;
+      if (!params.cstep) ({ travelerId, linkedMemberId } = await assign());
+      const doc: any = {
         workspaceId,
         travelerId,
+        ...(linkedMemberId ? { linkedMemberId } : {}),
         title: candidate.title || undefined,
         firstName: candidate._firstName,
         middleName: candidate.middleName || undefined,
@@ -165,7 +171,15 @@ export async function autoCaptureTravellersFromBooking(params: {
         frequentFlyer: [],
         createdBy,
         source: "BOOKING_AUTOCAPTURE",
-      });
+      };
+      let created: any;
+      try {
+        created = await TravellerProfile.create(doc);
+      } catch (err: any) {
+        if (params.cstep || err?.code !== 11000) throw err;
+        doc.travelerId = (await assign()).travelerId; // taken meanwhile: the next free id
+        created = await TravellerProfile.create(doc);
+      }
       sbtLogger.info("[auto-capture] created traveller profile", { travelerId: created.travelerId });
     } catch (err: any) {
       // One bad passenger must never stop capture for the rest of the

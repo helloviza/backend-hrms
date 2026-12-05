@@ -28,7 +28,7 @@ import WorkspaceMembership from "../models/WorkspaceMembership.js";
 import { ensureCustomerWorkspace } from "../services/customerWorkspace.service.js";
 import MasterData from "../models/MasterData.js";
 import { UserPermission } from "../models/UserPermission.js";
-import { generateTravelerId } from "../utils/travelerId.js";
+import { ensureMemberTravellerIdLogged } from "../utils/travelerId.js";
 import TenantSetupProgress from "../models/TenantSetupProgress.js";
 import { stripTravelFields } from "../utils/stripTravelFields.js";
 import { signLogoUrl } from "../utils/signLogoUrl.js";
@@ -654,37 +654,33 @@ async function ensureWorkspaceAndLeader(params: {
   };
   if (params.name) setFields.name = normStr(params.name);
 
-  const customerDoc = await Customer.findById(customerId)
-    .select("legalName name companyName")
-    .lean() as any;
-  const companyName = customerDoc?.legalName || customerDoc?.name || customerDoc?.companyName || "PLUM";
-  const newTravelerId = await generateTravelerId(customerId, companyName);
-
   const authSetOnInsert: any = {
     customerId,
     email,
     invitedAt: new Date(),
     createdBy: "auth:auto-link",
-    travelerId: newTravelerId,
   };
 
+  // The traveller id is NOT drawn here: a sign-in must not use up a number.
+  // It is given after the upsert, and only to a member that has none
+  // (utils/travelerId.ts). A CSTEP member that was left blank on purpose stays
+  // blank; a new one gets an id, as before.
+  let inserted = false;
   try {
-    await CustomerMember.updateOne(
+    const r = await CustomerMember.updateOne(
       { customerId, email: rx },
       { $setOnInsert: authSetOnInsert, $set: setFields },
       { upsert: true }
     ).exec();
+    inserted = (r as any)?.upsertedCount > 0;
   } catch (err: any) {
-    if (err?.code === 11000) {
-      delete authSetOnInsert.travelerId;
-      await CustomerMember.updateOne(
-        { customerId, email: rx },
-        { $setOnInsert: authSetOnInsert, $set: setFields },
-        { upsert: true }
-      ).exec();
-    } else {
-      throw err;
-    }
+    if (err?.code !== 11000) throw err;
+    // A concurrent sign-in inserted the same member first: update that row.
+    await CustomerMember.updateOne({ customerId, email: rx }, { $set: setFields }).exec();
+  }
+  const row: any = await CustomerMember.findOne({ customerId, email: rx }).select("_id travelerId").lean();
+  if (row && !row.travelerId) {
+    await ensureMemberTravellerIdLogged(row._id, "auth:auto-link", { keepBlankInCstep: !inserted });
   }
 }
 

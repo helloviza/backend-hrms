@@ -57,7 +57,7 @@ import {
 
 // A REAL ObjectId, and it has to be (2026-08-16). This value is written to
 // CustomerWorkspace.customerId, and the product treats that field as a
-// Customer._id — utils/travelerId.ts's mintTravellerProfileId does
+// Customer._id — utils/travelerId.ts (the traveller id prefix) does
 // `Customer.findById(customerId)`. The previous value, the string "dev-acme",
 // was not castable, so that lookup threw
 //   Cast to ObjectId failed for value "dev-acme" ... for model "Customer"

@@ -400,12 +400,14 @@ describe("CSTEP booking auto-capture", () => {
 /* ── non-CSTEP: unchanged ────────────────────────────────────────────── */
 
 describe("an ordinary workspace still auto-mints exactly as before", () => {
-  it("single create mints NT-001 and keeps employeeId as typed (no uniqueness, no uppercasing)", async () => {
+  // One number series per company over member records AND profiles (§22.9):
+  // a member already holds NT-050, so the first profile minted is NT-051.
+  it("single create mints NT-051 (after the members' NT-050) and keeps employeeId as typed (no uniqueness, no uppercasing)", async () => {
     const add = (body: any) => call("post", ACT.leaderN, WS.N, "/api/travellers").send(body);
     const a = ok(await add({ firstName: "Nora", lastName: "One", employeeId: " e-1 " }));
-    expect(a.body.traveller).toMatchObject({ travelerId: "NT-001", employeeId: "e-1" });
+    expect(a.body.traveller).toMatchObject({ travelerId: "NT-051", employeeId: "e-1" });
     const b = ok(await add({ firstName: "Nora", lastName: "Two", employeeId: "e-1" }));
-    expect(b.body.traveller).toMatchObject({ travelerId: "NT-002", employeeId: "e-1" });
+    expect(b.body.traveller).toMatchObject({ travelerId: "NT-052", employeeId: "e-1" });
     expect((await add({ firstName: "Nora", lastName: "Three" })).status).toBe(201); // no id needed
   });
 
@@ -416,7 +418,7 @@ describe("an ordinary workspace still auto-mints exactly as before", () => {
 
   it("bulk import mints and ignores an Employee ID column", async () => {
     const r = ok(await bulk(ACT.leaderN, WS.N, "commit", ["Employee ID,First Name,Last Name", "X-1,Bulk,North"]));
-    expect(r.body.results[0]).toMatchObject({ action: "create", travelerId: "NT-051" });
+    expect(r.body.results[0]).toMatchObject({ action: "create", travelerId: "NT-054" });
     const [doc]: any[] = await profiles({ workspaceId: WS.N, firstName: "Bulk" });
     expect(doc.employeeId).toBeUndefined();
   });
@@ -427,7 +429,7 @@ describe("an ordinary workspace still auto-mints exactly as before", () => {
     }));
     await waitFor(async () => (await col("travellerprofiles").countDocuments({ workspaceId: WS.N, lastName: "North", firstName: "Cap" })) === 1);
     const [doc]: any[] = await profiles({ workspaceId: WS.N, firstName: "Cap" });
-    expect(doc.travelerId).toBe("NT-052");
+    expect(doc.travelerId).toBe("NT-055");
   });
 });
 

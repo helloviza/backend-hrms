@@ -33,7 +33,7 @@ import { sendEmployeeWelcomeEmail, sendClientWelcomeEmail } from "../utils/emplo
 import { issueSetPasswordLink, ONBOARDING_LINK_TTL_MS } from "../utils/setPasswordLink.js";
 import { UserPermission } from "../models/UserPermission.js";
 import CustomerMember from "../models/CustomerMember.js";
-import { generateTravelerId } from "../utils/travelerId.js";
+import { ensureMemberTravellerId } from "../utils/travelerId.js";
 import { GST_STATE_CODES } from "../utils/gstDetection.js";
 import { getCompanySettings } from "../models/CompanySettings.js";
 import { isPlatformStaff } from "../middleware/requirePlatformAdmin.js";
@@ -2470,9 +2470,8 @@ if (email) {
     }
 
     // Create/update CustomerMember for new user
-    const promoteCompanyName = (customer as any).legalName || (customer as any).name || "PLUM";
-    const promoteTravelerId = await generateTravelerId(String(customer._id), promoteCompanyName);
-    const promoteSetOnInsert: any = { travelerId: promoteTravelerId };
+    const promoteExisted = !!(await CustomerMember.exists({ email: emailRaw, customerId: String(customer._id) }));
+    const promoteSetOnInsert: any = {};
     try {
       // NOTE: CustomerMember has no workspaceId schema field at all — writing
       // it here was always a silent no-op, on this line before this change and
@@ -2495,7 +2494,6 @@ if (email) {
       );
     } catch (err: any) {
       if (err?.code === 11000) {
-        delete promoteSetOnInsert.travelerId;
         await CustomerMember.findOneAndUpdate(
           { email: emailRaw, customerId: String(customer._id) },
           {
@@ -2512,6 +2510,11 @@ if (email) {
       } else {
         throw err;
       }
+    }
+    // One id per person, drawn only if this member has none (utils/travelerId.ts).
+    const promoteRow: any = await CustomerMember.findOne({ email: emailRaw, customerId: String(customer._id) }).select("_id travelerId").lean();
+    if (promoteRow && !promoteRow.travelerId) {
+      await ensureMemberTravellerId(promoteRow._id, { keepBlankInCstep: promoteExisted });
     }
   }
   await syncMembershipFromUser((clientUser as any)._id, { source: 'masterData:promote-customer' })

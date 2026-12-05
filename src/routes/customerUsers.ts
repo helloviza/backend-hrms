@@ -20,7 +20,7 @@ import { sendMail } from "../utils/mailer.js";
 import { issueSetPasswordLink, ONBOARDING_LINK_TTL_MS } from "../utils/setPasswordLink.js";
 import { isGenericDomain } from "../utils/blockedDomains.js";
 import { getCustomerMemberRoleMap, resolveMemberRole } from "../utils/customerMemberRoles.js";
-import { generateTravelerId } from "../utils/travelerId.js";
+import { ensureMemberTravellerId } from "../utils/travelerId.js";
 import { parseCsv as parseCsvRaw } from "../utils/csv.js";
 import { activeUserFilter } from "../utils/userActiveStatus.js";
 import { isHouseUser, isPlatformStaff } from "../middleware/requirePlatformAdmin.js";
@@ -554,10 +554,8 @@ async function ensureOwnerIsLeaderSafe(customerId: string, ws: any, actor: any, 
   // Promote or create as leader (safe because we passed allow checks above)
   const actorName = await actorNameOf(actor);
   const now = new Date();
-  const ownerCompanyName = businessView?.legalName || businessView?.companyName || businessView?.name || "PLUM";
-  const ownerTravelerId = await generateTravelerId(cid, ownerCompanyName);
-
-  const ownerSetOnInsert: any = { invitedAt: now, createdBy: actorEmail, travelerId: ownerTravelerId };
+  const ownerExisted = !!(await CustomerMember.exists({ customerId: cid, email: actorEmail }));
+  const ownerSetOnInsert: any = { invitedAt: now, createdBy: actorEmail };
 
   try {
     await CustomerMember.updateOne(
@@ -577,7 +575,6 @@ async function ensureOwnerIsLeaderSafe(customerId: string, ws: any, actor: any, 
     ).exec();
   } catch (err: any) {
     if (err?.code === 11000) {
-      delete ownerSetOnInsert.travelerId;
       await CustomerMember.updateOne(
         { customerId: cid, email: actorEmail },
         {
@@ -598,7 +595,21 @@ async function ensureOwnerIsLeaderSafe(customerId: string, ws: any, actor: any, 
     }
   }
 
+  // One id per person, drawn only if this member has none (utils/travelerId.ts).
+  await giveMemberTravellerId({ customerId: cid, email: actorEmail }, ownerExisted);
+
   return actorEmail;
+}
+
+/**
+ * Give the member record found by `filter` its traveller id, if it has none.
+ * `existedBefore`: the row was there before this request's upsert. Such a
+ * row in a CSTEP company that is blank stays blank (it was left so on
+ * purpose); a row this request inserted gets an id, as it always did.
+ */
+async function giveMemberTravellerId(filter: Record<string, any>, existedBefore: boolean): Promise<void> {
+  const row: any = await CustomerMember.findOne(filter).select("_id travelerId").lean();
+  if (row && !row.travelerId) await ensureMemberTravellerId(row._id, { keepBlankInCstep: existedBefore });
 }
 
 /** Append an approver to the end of the workspace's defaultApproverEmails (no-op if present). */
@@ -973,15 +984,13 @@ router.post("/workspace/leader", requireAuth, async (req: any, res) => {
     }
 
     const now = new Date();
-    const leaderCompanyName = business?.legalName || business?.name || "PLUM";
-    const leaderTravelerId = await generateTravelerId(customerId, leaderCompanyName);
+    const leaderExisted = !!(await CustomerMember.exists({ customerId, email: leaderEmail }));
 
     const leaderSetOnInsert: any = {
       customerId,
       email: leaderEmail,
       invitedAt: now,
       createdBy: actorEmail,
-      travelerId: leaderTravelerId,
     };
 
     let member: any;
@@ -996,7 +1005,6 @@ router.post("/workspace/leader", requireAuth, async (req: any, res) => {
       ).exec();
     } catch (err: any) {
       if (err?.code === 11000) {
-        delete leaderSetOnInsert.travelerId;
         member = await CustomerMember.findOneAndUpdate(
           { customerId, email: leaderEmail },
           {
@@ -1009,6 +1017,9 @@ router.post("/workspace/leader", requireAuth, async (req: any, res) => {
         throw err;
       }
     }
+
+    // One id per person, drawn only if this member has none (utils/travelerId.ts).
+    await giveMemberTravellerId({ customerId, email: leaderEmail }, leaderExisted);
 
     // Ensure auth user exists for leader
     await ensureAuthUserForCustomer({
@@ -2022,9 +2033,8 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
       }
 
       const now = new Date();
-      const bulkCompanyName = business?.legalName || business?.name || "PLUM";
-      const bulkTravelerId = await generateTravelerId(customerId, bulkCompanyName);
-      const bulkSetOnInsert: any = { customerId, email, invitedAt: now, createdBy: actorEmail, travelerId: bulkTravelerId };
+      const bulkExisted = !!(await CustomerMember.exists({ customerId, email }));
+      const bulkSetOnInsert: any = { customerId, email, invitedAt: now, createdBy: actorEmail };
 
       let memberDoc: any;
       try {
@@ -2038,7 +2048,6 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
         ).exec();
       } catch (err: any) {
         if (err?.code === 11000) {
-          delete bulkSetOnInsert.travelerId;
           memberDoc = await CustomerMember.findOneAndUpdate(
             { customerId, email },
             {
@@ -2051,6 +2060,9 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
           throw err;
         }
       }
+
+      // One id per person, drawn only if this member has none (utils/travelerId.ts).
+      await giveMemberTravellerId({ customerId, email }, bulkExisted);
 
       const passwordPlain = row.password ? String(row.password) : null;
       const { user, created, tempPassword } = await ensureAuthUserForCustomer({
@@ -2260,9 +2272,8 @@ router.post("/", requireAuth, async (req: any, res) => {
     }
 
     const now = new Date();
-    const postCompanyName = business?.legalName || business?.name || "PLUM";
-    const postTravelerId = await generateTravelerId(customerId, postCompanyName);
-    const postSetOnInsert: any = { customerId, email, invitedAt: now, createdBy: actorEmail, travelerId: postTravelerId };
+    const postExisted = !!(await CustomerMember.exists({ customerId, email }));
+    const postSetOnInsert: any = { customerId, email, invitedAt: now, createdBy: actorEmail };
 
     let up: any;
     try {
@@ -2276,7 +2287,6 @@ router.post("/", requireAuth, async (req: any, res) => {
       ).exec();
     } catch (err: any) {
       if (err?.code === 11000) {
-        delete postSetOnInsert.travelerId;
         up = await CustomerMember.findOneAndUpdate(
           { customerId, email },
           {
@@ -2289,6 +2299,9 @@ router.post("/", requireAuth, async (req: any, res) => {
         throw err;
       }
     }
+
+    // One id per person, drawn only if this member has none (utils/travelerId.ts).
+    await giveMemberTravellerId({ customerId, email }, postExisted);
 
     const { user, created, tempPassword } = ensured;
 
@@ -3147,11 +3160,16 @@ router.post("/workspace/invite", requireAuth, async (req: any, res: any) => {
       });
     }
 
-    await CustomerMember.findOneAndUpdate(
+    const inviteMember: any = await CustomerMember.findOneAndUpdate(
       { email: normEmail(email), customerId },
       { $set: { role: memberRole, customerId, email: normEmail(email), userId: String(targetUser._id), isActive: true } },
       { upsert: true, new: true },
     );
+    // This route used to leave every member it created without an id. Now
+    // only a CSTEP company's members stay blank here, as they always have.
+    if (inviteMember && !inviteMember.travelerId) {
+      await ensureMemberTravellerId(inviteMember._id, { keepBlankInCstep: true });
+    }
     // Again after the member row (the helper ran before it).
     await syncMembershipFromUser(targetUser._id, { source: "customerUsers:workspace/invite", invitedBy: req.user?.sub || req.user?.id });
 

@@ -23,14 +23,13 @@ import mongoose from "mongoose";
 import User from "../models/User.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import CustomerMember from "../models/CustomerMember.js";
-import Customer from "../models/Customer.js";
 import WorkspaceMembership, { MEMBER_ROLES, type MembershipMemberRole } from "../models/WorkspaceMembership.js";
 import { clearMembershipCache } from "../middleware/requireWorkspace.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
 import { findUserByLoginEmail } from "../utils/loginEmailLookup.js";
 import { isLoginDisabled } from "../utils/loginDisabled.js";
 import { isUserActive } from "../utils/userActiveStatus.js";
-import { generateTravelerId } from "../utils/travelerId.js";
+import { ensureMemberTravellerId } from "../utils/travelerId.js";
 import { publicAppUrl } from "../utils/publicAppUrl.js";
 import { sendMail } from "../utils/mailer.js";
 import { authLogger } from "../utils/logger.js";
@@ -135,21 +134,21 @@ async function upsertCustomerMember(ws: any, user: any, memberRole: MembershipMe
     return existing._id;
   }
 
-  const customer: any = mongoose.isValidObjectId(customerId)
-    ? await Customer.findById(customerId).select("legalName name companyName").lean()
-    : null;
-  const travelerId = await generateTravelerId(customerId, customer?.legalName || customer?.name || customer?.companyName || companyName(ws));
   const doc: any = { customerId, email, role: memberRole, isActive: true, createdBy: `admin.workspace-memberships:${actor}`, invitedAt: new Date() };
   if (name) doc.name = name;
+  let createdId: any;
   try {
-    return (await CustomerMember.create({ ...doc, travelerId }))._id;
+    createdId = (await CustomerMember.create(doc))._id;
   } catch (err: any) {
     if (err?.code !== 11000) throw err;
-    // A concurrent insert of the same person, or a travelerId collision.
+    // A concurrent insert of the same person.
     const again: any = await CustomerMember.findOne({ customerId, email: rx }).select("_id").lean();
-    if (again) return again._id;
-    return (await CustomerMember.create(doc))._id;
+    if (!again) throw err;
+    return again._id;
   }
+  // A new member: one id per person, from the company's counter (utils/travelerId.ts).
+  await ensureMemberTravellerId(createdId);
+  return createdId;
 }
 
 async function sendAddedEmail(user: any, ws: any) {

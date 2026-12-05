@@ -69,6 +69,8 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await mongoose.connection.db!.dropDatabase();
+  // The company itself: a traveller id needs the company's code.
+  await col("customers").insertOne({ _id: new mongoose.Types.ObjectId(CUSTOMER_ID), legalName: "Acme Test Pvt Ltd" } as any);
   await col("customermembers").insertMany([
     { customerId: CUSTOMER_ID, email: REQUESTER.email, role: "REQUESTER", isActive: true },
     { customerId: CUSTOMER_ID, email: LEADER.email, role: "WORKSPACE_LEADER", isActive: true },
