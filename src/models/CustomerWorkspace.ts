@@ -56,6 +56,10 @@ export interface WorkspaceFeatures {
   // request form offers a workspace's projects whenever its published
   // workflow asks for one (project.mode) — this switch is client editing only.
   projectsEnabled?: boolean;
+  // Request-form Holidays tab in an approval workspace (audit §23.1 item 9).
+  // NO SCHEMA DEFAULT: missing means ON, so every workspace keeps the tab
+  // until Workspace Manager turns it off. Only an explicit false hides it.
+  holidaysEnabled?: boolean;
   // Partner revenue share dashboard (/api/my-bookings/revenue). SCHEMA
   // DEFAULT false; set only by routes/admin.partnerRevenue.ts when a partner
   // config is saved (= its `enabled`) or removed (false).
@@ -397,6 +401,8 @@ const CustomerWorkspaceSchema = new Schema<CustomerWorkspaceDocument>(
         loyaltyRewardsEnabled: { type: Boolean, default: false },
         travelPolicyEnabled: { type: Boolean, default: false },
         projectsEnabled: { type: Boolean, default: false },
+        // Missing = on (see the interface): deliberately no default.
+        holidaysEnabled: { type: Boolean },
         // Approval live-search prices — see the interface.
         approvalFlightPricesEnabled: { type: Boolean, default: false },
         approvalHotelPricesEnabled: { type: Boolean, default: false },

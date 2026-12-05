@@ -152,7 +152,8 @@ describe("the StatusNeo 3 Dec sequence now gives matching ids", () => {
     }
     // No profile carries another person's member id, and the next person gets ST-012 on both.
     expect(await seq()).toBe(11);
-    ok(await asUser(bharat, "post", "/").send({ firstName: "New", lastName: "Joiner", email: "joiner@statusneo.qc" }));
+    // "Give sign-in access" ticked: the add makes the login (audit §23.1 piece 4).
+    ok(await asUser(bharat, "post", "/").send({ firstName: "New", lastName: "Joiner", email: "joiner@statusneo.qc", giveSignInAccess: true }));
     expect((await profileByEmail("joiner@statusneo.qc")).travelerId).toBe("ST-012");
     expect((await member("joiner@statusneo.qc")).travelerId).toBe("ST-012"); // the login made with the profile
   }, 30_000);

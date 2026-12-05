@@ -621,6 +621,10 @@ router.get("/config", async (req: AnyObj, res) => {
       if (ws.config.features.projectsEnabled !== undefined) {
         config.features.projectsEnabled = ws.config.features.projectsEnabled;
       }
+      // Request-form Holidays tab (Workspace Manager only; missing = on).
+      if (ws.config.features.holidaysEnabled !== undefined) {
+        config.features.holidaysEnabled = ws.config.features.holidaysEnabled;
+      }
     }
 
     // Attach per-user formTier and travelerId from CustomerMember

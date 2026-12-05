@@ -128,7 +128,7 @@ import { isCstepAdmin } from "../utils/cstepAccess.js";
 // Login auto-provisioning (CSTEP traveller-add addition) — reuses the exact
 // same account-creation machinery the "add customer user" flow already
 // uses, rather than a parallel auth path. See ensureCstepTravellerLogin below.
-import { ensureAuthUserForCustomer, trySendInviteEmailSafe } from "./customerUsers.js";
+import { ensureAuthUserForCustomer, findWorkspaceLogin, trySendInviteEmailSafe } from "./customerUsers.js";
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
 import { activeWorkflowFor } from "../services/approvalWorkflow/store.js";
 
@@ -697,9 +697,22 @@ export async function ensureCstepTravellerLogin(params: {
   workspaceId: any;
   inviterEmail?: string;
   sendInvite?: boolean;
-}): Promise<{ userId: string | null; created: boolean; note?: string }> {
+  /**
+   * false (audit §23.1 piece 4): "Give sign-in access" was not ticked. No
+   * login, member row or email is created; a login this workspace ALREADY has
+   * for the email is still linked (nothing is sent). Default true (CSTEP and
+   * the backfill migration keep today's behaviour).
+   */
+  createLogin?: boolean;
+}): Promise<{ userId: string | null; created: boolean; note?: string; signInAccess?: false }> {
   const email = normalizeEmail(params.email);
   if (!email) return { userId: null, created: false, note: "No email — login not created" };
+
+  if (params.createLogin === false) {
+    const existing: any = await findWorkspaceLogin({ email, customerId: params.customerId, workspaceId: params.workspaceId });
+    if (existing?._id) return { userId: String(existing._id), created: false };
+    return { userId: null, created: false, signInAccess: false };
+  }
 
   const { user, created, conflict } = await ensureAuthUserForCustomer({
     email,
@@ -2567,6 +2580,7 @@ router.post("/", async (req: any, res: any) => {
     // heuristic needed: this is the exact User just created/found for the
     // exact TravellerProfile just created, not an email search).
     let loginNote: string | undefined;
+    let signInAccess: false | undefined;
     if (traveller.email) {
       const login = await ensureCstepTravellerLogin({
         email: traveller.email,
@@ -2574,17 +2588,22 @@ router.post("/", async (req: any, res: any) => {
         customerId,
         workspaceId,
         inviterEmail: req.user?.email,
+        // Audit §23.1 piece 4: outside CSTEP a login (and its invite email)
+        // is made only when "Give sign-in access" is ticked. CSTEP: as before.
+        createLogin: cstepWs || body.giveSignInAccess === true,
       });
       if (login.userId) {
         traveller.claimedBy = login.userId as any;
         traveller.claimedAt = new Date();
         await traveller.save();
+      } else if (login.signInAccess === false) {
+        signInAccess = false;
       } else {
         loginNote = login.note;
       }
     }
 
-    res.status(201).json({ ok: true, traveller, ...(loginNote ? { loginNote } : {}) });
+    res.status(201).json({ ok: true, traveller, ...(loginNote ? { loginNote } : {}), ...(signInAccess === false ? { signInAccess } : {}) });
   } catch (err: any) {
     if (err?.code === 11000) {
       // The partial unique index is the backstop for the up-front check
@@ -4211,6 +4230,9 @@ async function processBulkRows(
   // For anyone else they are ignored (the row still imports) and the
   // outcome says so.
   perDiemAdmin = false,
+  // Audit §23.1 piece 4: the upload's one "Give sign-in access" choice.
+  // Outside CSTEP a row's login (and invite email) is made only when true.
+  giveSignInAccess = false,
 ): Promise<BulkRowOutcome[]> {
   const outcomes: BulkRowOutcome[] = [];
   // CSTEP: employee id -> the row that took it, so a file can't use one twice.
@@ -4390,7 +4412,7 @@ async function processBulkRows(
       // you?" claim flow; only link if it's still unclaimed.
       if (email && !doc.claimedBy) {
         const fullName = [firstName, lastName].filter(Boolean).join(" ");
-        const login = await ensureCstepTravellerLogin({ email, name: fullName, customerId, workspaceId, inviterEmail: actorEmail });
+        const login = await ensureCstepTravellerLogin({ email, name: fullName, customerId, workspaceId, inviterEmail: actorEmail, createLogin: cstep || giveSignInAccess });
         if (login.userId) {
           doc.claimedBy = login.userId;
           doc.claimedAt = new Date();
@@ -4461,7 +4483,7 @@ async function processBulkRows(
       let loginNote: string | undefined;
       if (email) {
         const fullName = [firstName, lastName].filter(Boolean).join(" ");
-        const login = await ensureCstepTravellerLogin({ email, name: fullName, customerId, workspaceId, inviterEmail: actorEmail });
+        const login = await ensureCstepTravellerLogin({ email, name: fullName, customerId, workspaceId, inviterEmail: actorEmail, createLogin: cstep || giveSignInAccess });
         if (login.userId) {
           created.claimedBy = login.userId;
           created.claimedAt = new Date();
@@ -4556,7 +4578,8 @@ router.post("/bulk/commit", sheetUpload.single("file"), async (req: any, res: an
     const customerId = req.workspace?.customerId;
     const uid = actorUserId(req);
     const cstep = await isCstepWorkspace(workspaceId);
-    const results = await processBulkRows(workspaceId, customerId, uid, rawRows, false, req.user?.email, cstep, cstep && isCstepAdmin(req));
+    const giveSignInAccess = String(req.body?.giveSignInAccess ?? "").trim().toLowerCase() === "true";
+    const results = await processBulkRows(workspaceId, customerId, uid, rawRows, false, req.user?.email, cstep, cstep && isCstepAdmin(req), giveSignInAccess);
 
     const created = results.filter((r) => r.action === "create").length;
     const updated = results.filter((r) => r.action === "update").length;

@@ -18,6 +18,13 @@ import { scopedFindById } from "../middleware/scopedFindById.js";
 
 import { sendMail } from "../utils/mailer.js";
 import { issueSetPasswordLink, ONBOARDING_LINK_TTL_MS } from "../utils/setPasswordLink.js";
+import {
+  INVITE_LINK_TTL_MS,
+  buildInviteEmail,
+  inviteContext,
+  legacyInviteHtml,
+  sendInviteEmail as sendInviteEmailNow,
+} from "../services/inviteEmail.js";
 import { isGenericDomain } from "../utils/blockedDomains.js";
 import { getCustomerMemberRoleMap, resolveMemberRole } from "../utils/customerMemberRoles.js";
 import { ensureMemberTravellerId } from "../utils/travelerId.js";
@@ -28,7 +35,8 @@ import { syncMembershipFromUser } from "../services/workspaceMembership.service.
 import WorkspaceMembership from "../models/WorkspaceMembership.js";
 import { renameUser, splitPersonName } from "../services/personNames.js";
 import { toCanonical } from "../utils/phone.js";
-import { actorName as actorNameOf } from "../services/actorNames.js";
+import { actorName as actorNameOf, personName } from "../services/actorNames.js";
+import { linkLoginToUnlinkedProfileSafe } from "../services/travellerProfileLink.js";
 import { clearMembershipCache, MEMBERSHIP_REVOKED_BODY } from "../middleware/requireWorkspace.js";
 import {
   isActiveWorkspaceLeader,
@@ -771,7 +779,17 @@ function pickSendInviteFlag(body: any, fallback = true): boolean {
   return fallback;
 }
 
-export async function trySendInviteEmailSafe(params: { to: string; customerId: string; inviterEmail: string; inviteeName?: string }) {
+type InviteParams = {
+  to: string;
+  customerId: string;
+  inviterEmail: string;
+  inviterUserId?: string;
+  inviteeName?: string;
+  /** The member role the invite is for; read from the member row when absent. */
+  role?: string;
+};
+
+export async function trySendInviteEmailSafe(params: InviteParams) {
   if (emailsDisabled()) {
     return { inviteEmailSent: false, inviteEmailSkipped: true as const, inviteEmailError: "DISABLE_EMAILS enabled" };
   }
@@ -789,34 +807,49 @@ export async function trySendInviteEmailSafe(params: { to: string; customerId: s
   }
 }
 
-async function sendInviteEmail(params: { to: string; customerId: string; inviterEmail: string; inviteeName?: string }) {
+async function sendInviteEmail(params: InviteParams) {
   // The login this invite is for — same scoped lookup as
   // ensureAuthUserForCustomer, so an invite from one workspace can never
   // issue a set-password link for another workspace's user.
   const email = normEmail(params.to);
+  const customerId = normStr(params.customerId);
   const user: any = await User.findOne({
     $or: [{ email }, { officialEmail: email }, { personalEmail: email }],
-    customerId: normStr(params.customerId),
+    customerId,
   })
-    .select("_id")
+    .select("_id name firstName lastName fullName")
     .lean()
     .exec();
   if (!user) throw new Error("No login for this email in this workspace");
 
-  const url = await issueSetPasswordLink(user._id, ONBOARDING_LINK_TTL_MS);
+  const member: any = await CustomerMember.findOne({ customerId, email }).select("role name").lean().exec();
+  const ctx = await inviteContext({
+    customerId,
+    inviteeEmail: email,
+    inviter: { email: params.inviterEmail, userId: params.inviterUserId },
+  });
 
-  const subject = "You're invited to PlumTrips HRMS";
-  const body = `
-    <div style="font-family:Arial,sans-serif;line-height:1.5">
-      <p>Hi ${params.inviteeName ? normStr(params.inviteeName) : "there"},</p>
-      <p>Your Plumtrips workspace access is ready. Set your password to sign in:</p>
-      <p><a href="${url}" target="_blank" rel="noreferrer">${url}</a></p>
-      <p>This link expires in 72 hours. If it expires, use Forgot password on the sign-in page.</p>
-      <p style="color:#666;font-size:12px">If you didn’t expect this email, you can ignore it.</p>
-    </div>
-  `;
+  // A CSTEP workspace keeps the email it has today (services/inviteEmail.ts).
+  if (ctx.cstep) {
+    const url = await issueSetPasswordLink(user._id, ONBOARDING_LINK_TTL_MS);
+    const legacy = legacyInviteHtml(params.inviteeName ? normStr(params.inviteeName) : undefined, url);
+    const r: any = await sendMail({ kind: "ONBOARDING", to: params.to, subject: legacy.subject, html: legacy.html });
+    if (r && r.ok === false) throw new Error(r.error || "mail failed");
+    return;
+  }
 
-  await sendMail({ kind: "ONBOARDING", to: params.to, subject, html: body });
+  const url = await issueSetPasswordLink(user._id, INVITE_LINK_TTL_MS);
+  // The saved name (the login's, else the member row's), never "there".
+  const inviteeName = personName(user) || normStr(member?.name) || normStr(params.inviteeName);
+  const mail = buildInviteEmail({
+    ctx,
+    inviteeName,
+    role: params.role || member?.role || "REQUESTER",
+    url,
+    expiresAt: new Date(Date.now() + INVITE_LINK_TTL_MS),
+    action: "SET_PASSWORD",
+  });
+  await sendInviteEmailNow(params.to, mail);
 }
 
 type MemberRole = "WORKSPACE_LEADER" | "APPROVER" | "REQUESTER";
@@ -827,6 +860,21 @@ type MemberRole = "WORKSPACE_LEADER" | "APPROVER" | "REQUESTER";
 // creation path — same idempotent lookup, same temp-password issuance,
 // same invite email. Mirrors the existing cross-file reuse of
 // isStaffPrivileged (see routes/billingProfiles.ts).
+/**
+ * Read-only: the login this company already has for an email (its customerId,
+ * or its workspace), else null. Never creates, adopts or changes a login —
+ * used where a login must NOT be made (a traveller added without "Give
+ * sign-in access", audit §23.1 piece 4) but an existing one may be linked.
+ */
+export async function findWorkspaceLogin(params: { email: string; customerId: string; workspaceId?: any }): Promise<any | null> {
+  const email = normEmail(params.email);
+  if (!email) return null;
+  const or = [{ email }, { officialEmail: email }, { personalEmail: email }];
+  const scope: any[] = [{ customerId: String(params.customerId) }, { businessId: String(params.customerId) }];
+  if (params.workspaceId) scope.push({ workspaceId: params.workspaceId });
+  return User.findOne({ $and: [{ $or: or }, { $or: scope }] }).select("_id").lean().exec();
+}
+
 export async function ensureAuthUserForCustomer(params: {
   email: string;
   name?: string;
@@ -1882,8 +1930,11 @@ router.patch("/workspace/access-mode", requireAuth, async (req: any, res) => {
  * any header guessing.
  */
 const USER_TEMPLATE_COLUMNS = [
-  "email", "name", "role", "approverEmail", "password", "sendInvite", "setAsDefaultApprover",
+  "email", "name", "role", "approverEmail", "password", "setAsDefaultApprover",
 ];
+// No per-row "sendInvite": invites are one choice for the whole upload (the
+// "Send invites now" option, multipart field sendInvites). A blank column used
+// to mean "no email", silently (audit §23.1 I-4).
 
 function csvEscape(v: any): string {
   const s = String(v ?? "");
@@ -1953,6 +2004,10 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
 
     await ensureDefaultApproverFallback(ws, leaderEmail, actor);
 
+    // One choice for the whole upload: "Send invites now" (multipart field
+    // sendInvites). Absent = no emails; the response says who wasn't invited.
+    const sendInvitesNow = normBool(req.body?.sendInvites ?? req.query?.sendInvites ?? false);
+
     const results: any[] = [];
     for (const row of rows) {
       const email = normEmail(row.email);
@@ -1960,7 +2015,7 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
       const role = normRole(row.role || "REQUESTER") as MemberRole;
 
       if (!email) {
-        results.push({ ok: false, error: "Missing email", row });
+        results.push({ ok: false, error: "Missing email", row: { name: row.name, role: row.role } });
         continue;
       }
       if (!["WORKSPACE_LEADER", "APPROVER", "REQUESTER"].includes(role)) {
@@ -2065,7 +2120,7 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
       await giveMemberTravellerId({ customerId, email }, bulkExisted);
 
       const passwordPlain = row.password ? String(row.password) : null;
-      const { user, created, tempPassword } = await ensureAuthUserForCustomer({
+      const { user, created } = await ensureAuthUserForCustomer({
         email,
         name,
         customerId,
@@ -2074,6 +2129,10 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
         passwordPlain,
         managerUser,
       });
+      // A traveller added earlier without sign-in access: link their profile.
+      if (created && user) {
+        await linkLoginToUnlinkedProfileSafe({ workspaceId: ws._id, customerId, email, userId: user._id, where: "customerUsers:bulk" });
+      }
 
       const setAsDefaultApprover = normBool(row.setAsDefaultApprover);
       if (role === "APPROVER" && setAsDefaultApprover) {
@@ -2082,10 +2141,9 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
 
       await ensureDefaultApproverFallback(ws, leaderEmail, actor);
 
-      const sendInvite = row.sendInvite === undefined ? true : normBool(row.sendInvite);
-      const inviteStatus = sendInvite
-        ? await trySendInviteEmailSafe({ to: email, customerId, inviterEmail: actorEmail, inviteeName: name })
-        : { inviteEmailSent: false, inviteEmailSkipped: true as const, inviteEmailError: "sendInvite=false" };
+      const inviteStatus = sendInvitesNow
+        ? await trySendInviteEmailSafe({ to: email, customerId, inviterEmail: actorEmail, inviterUserId: actor?.sub || actor?.id, inviteeName: name, role })
+        : { inviteEmailSent: false, inviteEmailSkipped: true as const, inviteEmailError: null as string | null };
 
       results.push({
         ok: true,
@@ -2094,12 +2152,22 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
         memberId: String((memberDoc as any)?._id || ""),
         authUserId: String(user?._id || ""),
         createdAuthUser: created,
-        tempPassword: passwordPlain ? null : tempPassword,
+        // Never a temporary password in the response (audit §23.1 I-4): the
+        // person sets their own from the invite (now, or Reinvite later).
         ...inviteStatus,
       });
     }
 
-    res.json({ ok: true, customerId, count: results.length, results });
+    const invited = results.filter((r) => r.ok && r.inviteEmailSent).length;
+    res.json({
+      ok: true,
+      customerId,
+      count: results.length,
+      sendInvites: sendInvitesNow,
+      invited,
+      notInvited: results.filter((r) => r.ok).length - invited,
+      results,
+    });
   } catch (err: any) {
     console.error("[customerUsers:bulk] error", err);
     res.status(500).json({ error: "Failed bulk import", detail: err?.message });
@@ -2304,6 +2372,10 @@ router.post("/", requireAuth, async (req: any, res) => {
     await giveMemberTravellerId({ customerId, email }, postExisted);
 
     const { user, created, tempPassword } = ensured;
+    // A traveller added earlier without sign-in access: link their profile.
+    if (created && user) {
+      await linkLoginToUnlinkedProfileSafe({ workspaceId: ws._id, customerId, email, userId: user._id, where: "customerUsers:create" });
+    }
 
     // Apply SBT fields if provided
     if (sbtRole && user) {
@@ -2324,7 +2396,7 @@ router.post("/", requireAuth, async (req: any, res) => {
 
     const sendInvite = pickSendInviteFlag(req.body, true);
     const inviteStatus = sendInvite
-      ? await trySendInviteEmailSafe({ to: email, customerId, inviterEmail: actorEmail, inviteeName: name })
+      ? await trySendInviteEmailSafe({ to: email, customerId, inviterEmail: actorEmail, inviterUserId: actor?.sub || actor?.id, inviteeName: name, role })
       : { inviteEmailSent: false, inviteEmailSkipped: true as const, inviteEmailError: "sendInvite=false" };
 
     res.json({
@@ -2622,7 +2694,9 @@ router.post("/:id/reinvite", requireAuth, async (req: any, res) => {
       to: normEmail(m.email),
       customerId,
       inviterEmail: actorEmail,
+      inviterUserId: actor?.sub || actor?.id,
       inviteeName: m.name,
+      role: m.role,
     });
 
     await CustomerMember.updateOne({ _id: id }, { $set: { lastInviteAt: new Date() } }).exec();
@@ -3147,7 +3221,7 @@ router.post("/workspace/invite", requireAuth, async (req: any, res: any) => {
       : "REQUESTER";
 
     const wsForInvite: any = await ensureWorkspace(customerId);
-    const { user: targetUser, conflict } = await ensureAuthUserForCustomer({
+    const { user: targetUser, conflict, created: targetCreated } = await ensureAuthUserForCustomer({
       email,
       customerId,
       workspaceId: wsForInvite._id,
@@ -3172,10 +3246,17 @@ router.post("/workspace/invite", requireAuth, async (req: any, res: any) => {
     }
     // Again after the member row (the helper ran before it).
     await syncMembershipFromUser(targetUser._id, { source: "customerUsers:workspace/invite", invitedBy: req.user?.sub || req.user?.id });
+    // A traveller added earlier without sign-in access: link their profile.
+    if (targetCreated) {
+      await linkLoginToUnlinkedProfileSafe({ workspaceId: wsForInvite._id, customerId, email: normEmail(email), userId: targetUser._id, where: "customerUsers:workspace/invite" });
+    }
 
-    // An invited APPROVER joins the workspace's approver list (appended, so
-    // an existing defaultApproverEmails[0] keeps first place).
-    if (memberRole === "APPROVER") {
+    // An invited APPROVER joins defaultApproverEmails ONLY when the inviter
+    // ticked "Also make them a default approver" (setAsDefaultApprover: true,
+    // a real boolean). It used to happen silently for every APPROVER, so any
+    // request with no resolvable approver could land with them (audit §23.1
+    // I-6, item 13). Appended, so an existing first default keeps its place.
+    if (memberRole === "APPROVER" && req.body?.setAsDefaultApprover === true) {
       await appendDefaultApprover(wsForInvite, normEmail(email));
     }
 
@@ -3183,7 +3264,9 @@ router.post("/workspace/invite", requireAuth, async (req: any, res: any) => {
       to: normEmail(email),
       customerId,
       inviterEmail: normEmail(req.user?.email || ""),
+      inviterUserId: req.user?.sub || req.user?.id,
       inviteeName: targetUser?.name || targetUser?.firstName || undefined,
+      role: memberRole,
     });
 
     return res.json({ ok: true, ...emailResult });
@@ -3348,7 +3431,6 @@ function mapRawRowsForBulk(rawRows: Array<Record<string, any>>): Array<Record<st
     role: row.role || row.Role || "",
     approverEmail: row.approverEmail || row.ApproverEmail || row.managerEmail || row.ManagerEmail || "",
     password: row.password || row.Password || "",
-    sendInvite: row.sendInvite || row.SendInvite || "",
     setAsDefaultApprover: row.setAsDefaultApprover || row.SetAsDefaultApprover || "",
   }));
 }

@@ -127,8 +127,12 @@ vi.mock("../models/CustomerMember.js", () => ({
 // own coverage in customerUsers. Route behaviour is untouched.
 const ensureAuthUserMock = vi.fn();
 const trySendInviteMock = vi.fn();
+// Audit §23.1 piece 4: without "Give sign-in access" a traveller add only
+// looks up a login the company already has (none, unless a test says so).
+const findWorkspaceLoginMock = vi.fn(async () => null);
 vi.mock("./customerUsers.js", () => ({
   ensureAuthUserForCustomer: (...args: any[]) => ensureAuthUserMock(...args),
+  findWorkspaceLogin: (...args: any[]) => (findWorkspaceLoginMock as any)(...args),
   trySendInviteEmailSafe: (...args: any[]) => trySendInviteMock(...args),
   isStaffPrivileged: () => false,
 }));

@@ -67,12 +67,25 @@ export const WORKSPACE_FEATURE_NAMES: ReadonlySet<string> = new Set(
 );
 
 /**
+ * Flags that read ON when the key is missing: each hides something every
+ * workspace had before the flag existed, so only an explicit false turns it
+ * off (holidaysEnabled: the request-form Holidays tab).
+ */
+export const MISSING_MEANS_ON: ReadonlySet<string> = new Set(["holidaysEnabled"]);
+
+/**
  * A workspace's features as stored, one boolean per schema flag: a key missing
  * from the document is false — the way every backend gate reads the lean
  * workspace — never the schema default (approvalFlowEnabled defaults to true).
+ * A MISSING_MEANS_ON flag reads true unless stored false.
  */
 function storedFeatures(features: any): Record<string, boolean> {
-  return Object.fromEntries([...WORKSPACE_FEATURE_NAMES].map((name) => [name, features?.[name] === true]));
+  return Object.fromEntries(
+    [...WORKSPACE_FEATURE_NAMES].map((name) => [
+      name,
+      MISSING_MEANS_ON.has(name) ? features?.[name] !== false : features?.[name] === true,
+    ]),
+  );
 }
 
 // Flags whose last change Workspace Manager shows under the switch.

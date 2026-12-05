@@ -5,7 +5,6 @@ import bcrypt from "bcryptjs";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import User from "../models/User.js";
 import { UserPermission } from "../models/UserPermission.js";
-import WorkspaceInvite from "../models/WorkspaceInvite.js";
 import { sendMail } from "../utils/mailer.js";
 import { buildEmailShell, escapeHtml } from "./approvals.email.js";
 import {
@@ -244,71 +243,10 @@ router.post("/", async (req, res) => {
   }
 });
 
-/* ── POST /api/signup/invite/accept ──────────────────────────────── */
-router.post("/invite/accept", async (req, res) => {
-  try {
-    const { token, password } = req.body as { token?: string; password?: string };
-    if (!token || !password) {
-      return res.status(400).json({ error: "token and password are required" });
-    }
-    if (String(password).length < 8) {
-      return res.status(400).json({ error: "Password must be at least 8 characters" });
-    }
-
-    const invite = await WorkspaceInvite.findOne({ token: String(token) });
-    if (!invite) {
-      return res.status(400).json({ error: "Invalid or expired invite link" });
-    }
-    if (invite.status !== "pending") {
-      return res.status(400).json({ error: "This invite has already been used or revoked" });
-    }
-    if (invite.expiresAt < new Date()) {
-      invite.status = "expired";
-      await invite.save();
-      return res.status(400).json({ error: "This invite link has expired" });
-    }
-
-    // This sets the password of an EXISTING login (one created by HR with a
-    // random temp password). It used to set it on whichever user owned
-    // invite.email, in any workspace — so anyone holding an invite token
-    // could take over any account. Proceed only for a login that belongs to
-    // the inviting workspace, is active, and has never had a password of its
-    // own. Every refusal is the same generic answer: an invite link must not
-    // reveal whether an account exists.
-    const user: any = await User.findOne({ email: invite.email });
-    const ws: any = await CustomerWorkspace.findById(invite.workspaceId).select("customerId").lean();
-    const inInviteWorkspace =
-      !!user &&
-      (String(user.workspaceId || "") === String(invite.workspaceId) ||
-        (!!ws?.customerId && String(user.customerId || "") === String(ws.customerId)));
-    const hasOwnPassword = !!user?.passwordHash && user?.tempPassword !== true;
-    if (!user || !inInviteWorkspace || hasOwnPassword || String(user.status || "ACTIVE") !== "ACTIVE") {
-      sbtLogger.warn("[INVITE ACCEPT] refused", {
-        inviteId: String(invite._id),
-        reason: !user ? "no_user" : !inInviteWorkspace ? "other_workspace" : hasOwnPassword ? "has_password" : "inactive",
-      });
-      return res.status(400).json({ error: "Invalid or expired invite link" });
-    }
-
-    // Claim the invite atomically before touching the password, so one token
-    // can never be redeemed twice.
-    const claimed = await WorkspaceInvite.findOneAndUpdate(
-      { _id: invite._id, status: "pending" },
-      { $set: { status: "accepted", acceptedAt: new Date() } },
-    );
-    if (!claimed) {
-      return res.status(400).json({ error: "This invite has already been used or revoked" });
-    }
-
-    user.passwordHash = await bcrypt.hash(String(password), 12);
-    user.tempPassword = false;
-    await user.save();
-
-    return res.json({ ok: true, email: invite.email });
-  } catch (err: any) {
-    sbtLogger.error("[INVITE ACCEPT] Error:", err);
-    return res.status(500).json({ error: "Something went wrong. Please try again." });
-  }
-});
+// ── POST /api/signup/invite/accept: REMOVED (audit §23.1 I-3) ──────────────
+// It set the password of a temp-password login from a WorkspaceInvite token.
+// No email or page ever linked to it: invite emails open /join (POST
+// /api/auth/accept-invite), and the /invite/:token page that called it now
+// redirects there. Gone, so there is one accept path to keep safe.
 
 export default router;

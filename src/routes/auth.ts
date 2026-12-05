@@ -1064,6 +1064,65 @@ const loginSchema = z.object({
   password: z.string().min(1),
 });
 
+/**
+ * The session a correct password earns: login's own path, shared so that a
+ * person who has just chosen a password (set-password link, /join invite) is
+ * signed in exactly as /login would sign them in. A person of two or more
+ * companies gets the company pick instead (needsPick), as at /login.
+ */
+export async function issuePasswordSession(req: any, res: any, user: any, event: "LOGIN" | "PASSWORD_SET" | "INVITE_ACCEPT") {
+  // Company switcher Phase 4 (MULTI_WORKSPACE_LOGIN): a person of two or
+  // more companies picks one first. No session yet, only a short-lived pick
+  // token for POST /auth/select-workspace. Everyone else: unchanged.
+  const companies = await switchableCompanies(user);
+  if (companies.length >= 2) {
+    authLogger.info("Login needs a company pick", { userId: user._id, companies: companies.length, ip: req.ip, via: event });
+    return {
+      needsPick: true,
+      pickToken: signPickToken(user),
+      memberships: await Promise.all(companies.map((c) => companyCard(c))),
+    };
+  }
+
+  const { built, claims } = await ownSessionClaims(user);
+  const membership = await sessionMembershipFor(user, claims);
+  const accessToken = signAccessToken({ ...claims, membership });
+  const refreshToken = signRefresh(user, membership);
+
+  clearStaleRefreshCookies(res);
+  setRefreshCookie(res, refreshToken);
+  setAccessCookie(res, accessToken);
+
+  authLogger.info("User login", { userId: user._id, email: built.safe.email, role: built.roles[0], ip: req.ip, via: event });
+  SessionLog.create({
+    userId: user._id,
+    email: built.safe.email,
+    role: built.roles[0],
+    event: "LOGIN",
+    ipAddress: req.ip || req.headers["x-forwarded-for"] as string,
+    userAgent: req.headers["user-agent"],
+    success: true,
+  }).catch(() => {});
+
+  return { accessToken, user: built.safe };
+}
+
+/**
+ * May this login be signed in straight after choosing a password? The gates
+ * /login applies before its password check: disabled, inactive, or an
+ * internal login with no active UserPermission. A refusal is not an error:
+ * the password is set, and the person meets /login's own answer there.
+ */
+export async function canSignInAfterPasswordSet(user: any): Promise<boolean> {
+  if (!user || !user.passwordHash || isLoginDisabled(user) || !isUserActive(user)) return false;
+  const roles: string[] = Array.isArray(user.roles) ? user.roles : [];
+  const external = ["CUSTOMER", "VENDOR", "CLIENT", "WORKSPACE_LEADER", "REQUESTER", "APPROVER"].some((r) => roles.includes(r));
+  const sa = roles.includes("SuperAdmin") || user.hrmsAccessRole === "SuperAdmin";
+  if (external || sa) return true;
+  const permission: any = await UserPermission.findOne({ email: normalizeEmail(user.email || "") }).lean();
+  return !!permission && permission.status !== "revoked" && permission.status !== "suspended";
+}
+
 r.post("/login", loginLimiter, async (req, res) => {
   try {
     const result = loginSchema.safeParse(req.body);
@@ -1185,42 +1244,7 @@ r.post("/login", loginLimiter, async (req, res) => {
       return res.status(400).json({ error: "Invalid credentials" });
     }
 
-    // Company switcher Phase 4 (MULTI_WORKSPACE_LOGIN): a person of two or
-    // more companies picks one first. No session yet, only a short-lived pick
-    // token for POST /auth/select-workspace. Everyone else: unchanged.
-    const companies = await switchableCompanies(user);
-    if (companies.length >= 2) {
-      authLogger.info("Login needs a company pick", { userId: user._id, companies: companies.length, ip: req.ip });
-      return res.json({
-        needsPick: true,
-        pickToken: signPickToken(user),
-        memberships: await Promise.all(companies.map((c) => companyCard(c))),
-      });
-    }
-
-    const { built, claims } = await ownSessionClaims(user);
-    const membership = await sessionMembershipFor(user, claims);
-
-    const accessToken = signAccessToken({ ...claims, membership });
-
-    const refreshToken = signRefresh(user, membership);
-
-    clearStaleRefreshCookies(res);
-    setRefreshCookie(res, refreshToken);
-    setAccessCookie(res, accessToken);
-
-    authLogger.info("User login", { userId: user._id, email: built.safe.email, role: built.roles[0], ip: req.ip });
-    SessionLog.create({
-      userId: user._id,
-      email: built.safe.email,
-      role: built.roles[0],
-      event: "LOGIN",
-      ipAddress: req.ip || req.headers["x-forwarded-for"] as string,
-      userAgent: req.headers["user-agent"],
-      success: true,
-    }).catch(() => {});
-
-    res.json({ accessToken, user: built.safe });
+    res.json(await issuePasswordSession(req, res, user, "LOGIN"));
   } catch (err) {
     authLogger.error("Login failed", { error: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined });
     res.status(500).json({ error: "Server error" });
@@ -1811,7 +1835,12 @@ r.post("/reset-password", async (req, res) => {
     user.resetTokenExpiry = undefined;
     await user.save();
 
-    res.json({ ok: true });
+    // Signed in straight away, through /login's own path (accessToken +
+    // refresh cookie, or the company pick). When /login's gates would refuse
+    // this login, just { ok: true }: the person meets that answer at /login.
+    if (!(await canSignInAfterPasswordSet(user))) return res.json({ ok: true, signedIn: false });
+    const session: any = await issuePasswordSession(req, res, user, "PASSWORD_SET");
+    res.json({ ok: true, signedIn: !!session.accessToken, ...session });
   } catch (err: any) {
     authLogger.error("Reset password error", { error: err?.message, stack: err?.stack });
     res.status(500).json({ error: "Server error" });

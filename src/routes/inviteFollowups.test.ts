@@ -3,9 +3,8 @@
 //
 //  - tempPassword is cleared whenever the person sets their own password:
 //    reset-password (forgot-password + every set-password link), both
-//    change-password routes, and invite accept. /signup/invite/accept trusts
-//    tempPassword===true to mean "this login has no password of its own yet",
-//    so a stale true would let an invite overwrite a password someone chose.
+//    change-password routes. (The old invite accept that trusted tempPassword,
+//    POST /signup/invite/accept, is gone: audit §23.1 I-3.)
 //  - ADMIN / HR can only be granted by a SuperAdmin's invite: those roles pass
 //    role-only gates (requireAdmin etc.) that reach other workspaces.
 //  - the invite body the frontend now sends ({ rows }) is the one the route reads.
@@ -39,7 +38,12 @@ vi.mock("../services/email.service.js", async (importOriginal) => ({
 }));
 vi.mock("../utils/mailer.js", async (importOriginal) => ({
   ...(await importOriginal<any>()),
-  sendMail: vi.fn(async () => ({ messageId: "test" })),
+  // The shared invite email (services/inviteEmail.ts) goes out through sendMail.
+  sendMail: vi.fn(async (args: any) => {
+    const m = String(args?.text || "").match(/https?:\/\/\S+\/join\?token=[a-f0-9]+/);
+    if (m) inviteMails.push({ to: String(args.to), inviteUrl: m[0] });
+    return { messageId: "test" };
+  }),
 }));
 
 const { default: User } = await import("../models/User.js");
@@ -115,6 +119,29 @@ describe("tempPassword is cleared when the person sets their own password", () =
     const res = await request(app).post("/api/auth/reset-password").send({ token, newPassword: "Chosen-by-me-1" });
     expect(res.status).toBe(200);
     expect(await tempFlag(u._id)).toBe(false);
+    // An internal EMPLOYEE login with no UserPermission: /login would refuse
+    // it, so setting the password does not sign it in either.
+    expect(res.body.ok).toBe(true);
+    expect(res.body.signedIn).toBe(false);
+    expect(res.body.accessToken).toBeUndefined();
+  });
+
+  it("reset-password signs an invited client user straight in (audit §23.1)", async () => {
+    const u = await User.create({
+      email: "invitee@a.com", passwordHash: await bcrypt.hash("temp-x", 4), tempPassword: true, status: "ACTIVE",
+      roles: ["CUSTOMER", "REQUESTER"], customerId: String(CUST_A), workspaceId: WS_A._id, name: "Ivy Invitee",
+    } as any);
+    const link = await issueSetPasswordLink(u._id, RESET_LINK_TTL_MS);
+    const token = new URL(link).searchParams.get("token");
+    const res = await request(app).post("/api/auth/reset-password").send({ token, newPassword: "Chosen-by-me-1" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.signedIn).toBe(true);
+    expect(res.body.accessToken).toBeTruthy();
+    expect(res.body.user?.email).toBe("invitee@a.com");
+    expect(String(res.headers["set-cookie"] || "")).toMatch(/refreshToken=/);
+    // the link is single-use
+    const again = await request(app).post("/api/auth/reset-password").send({ token, newPassword: "Other-pass-12" });
+    expect(again.status).toBe(400);
   });
 
   it("POST /api/auth/change-password", async () => {
@@ -137,25 +164,9 @@ describe("tempPassword is cleared when the person sets their own password", () =
     expect(await tempFlag(u._id)).toBe(false);
   });
 
-  it("invite accept, and a second invite can then no longer overwrite that password", async () => {
-    const u = await tempUser("hire@a.com");
-    const mk = (token: string) =>
-      WorkspaceInvite.create({
-        workspaceId: WS_A._id, email: "hire@a.com", role: "EMPLOYEE", invitedBy: oid(), token,
-        status: "pending", expiresAt: new Date(Date.now() + 86_400_000),
-      } as any);
-    await mk("first-invite");
-    await mk("second-invite");
-
-    const first = await request(app).post("/api/signup/invite/accept").send({ token: "first-invite", password: "Chosen-by-me-1" });
-    expect(first.status).toBe(200);
-    expect(await tempFlag(u._id)).toBe(false);
-
-    const second = await request(app).post("/api/signup/invite/accept").send({ token: "second-invite", password: "Attacker-pw-1" });
-    expect(second.status).toBe(400);
-    const after: any = await User.findById(u._id).lean();
-    expect(await bcrypt.compare("Chosen-by-me-1", after.passwordHash)).toBe(true);
-  });
+  // (The invite-accept case that was here used POST /signup/invite/accept,
+  // removed in audit §23.1 I-3. A /join accept never touches an existing login:
+  // inviteAccountTakeover.test.ts.)
 
   it("a wrong current password changes nothing (flag stays)", async () => {
     const u = await tempUser("wrong@a.com");

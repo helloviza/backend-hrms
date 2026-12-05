@@ -15,6 +15,10 @@ export interface WorkspaceInviteDocument extends Document {
   expiresAt: Date;
   status: InviteStatus;
   acceptedAt?: Date;
+  /** The login this invite created (/auth/accept-invite). */
+  acceptedUserId?: Schema.Types.ObjectId;
+  /** When that login was first signed in by the accept itself. */
+  sessionIssuedAt?: Date;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -56,6 +60,8 @@ const WorkspaceInviteSchema = new Schema<WorkspaceInviteDocument>(
       index: true,
     },
     acceptedAt: { type: Date },
+    acceptedUserId: { type: Schema.Types.ObjectId, ref: "User" },
+    sessionIssuedAt: { type: Date },
   },
   { timestamps: true },
 );

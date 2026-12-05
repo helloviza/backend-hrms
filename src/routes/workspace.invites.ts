@@ -8,12 +8,15 @@ import User from "../models/User.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import WorkspaceInvite from "../models/WorkspaceInvite.js";
 import { sendEmployeeInvite } from "../services/email.service.js";
+import { INVITE_LINK_TTL_MS, buildInviteEmail, inviteContext, sendInviteEmail } from "../services/inviteEmail.js";
+import { publicAppUrl } from "../utils/publicAppUrl.js";
 import { actorName } from "../services/actorNames.js";
 
 const router = Router();
 
-const INVITE_LINK_BASE = "https://plumbox.plumtrips.com/join";
-const INVITE_TTL_DAYS = 7;
+// The /join link is built from this environment's public app URL (it was
+// hard-coded to prod, so staging and local invites pointed at prod).
+const inviteLinkBase = () => `${publicAppUrl()}/join`;
 const MAX_EMAILS_PER_REQUEST = 50;
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -146,7 +149,7 @@ async function processInvites(
 
       /* ── 3. Create invite ──────────────────────────────────────── */
       const token = crypto.randomBytes(32).toString("hex");
-      const expiresAt = new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000);
+      const expiresAt = new Date(Date.now() + INVITE_LINK_TTL_MS);
 
       await WorkspaceInvite.create({
         workspaceId: ctx.workspaceObjectId,
@@ -162,13 +165,27 @@ async function processInvites(
       });
 
       /* ── 4. Send invite email ──────────────────────────────────── */
-      const inviteUrl = `${INVITE_LINK_BASE}?token=${token}`;
-      await sendEmployeeInvite(email, {
-        companyName: ctx.companyName,
-        inviterName: ctx.inviterName,
-        inviteUrl,
-        expiresAt,
+      const inviteUrl = `${inviteLinkBase()}?token=${token}`;
+      const mailCtx = await inviteContext({
+        workspaceId: ctx.workspaceObjectId,
+        inviteeEmail: email,
+        inviter: { userId: ctx.invitedById },
       });
+      if (mailCtx.cstep) {
+        // A CSTEP workspace keeps the email it has today.
+        await sendEmployeeInvite(email, {
+          companyName: ctx.companyName,
+          inviterName: ctx.inviterName,
+          inviteUrl,
+          expiresAt,
+        });
+      } else {
+        if (!mailCtx.inviterName) mailCtx.inviterName = ctx.inviterName;
+        await sendInviteEmail(
+          email,
+          buildInviteEmail({ ctx: mailCtx, inviteeName: normStr(row.name), role, url: inviteUrl, expiresAt, action: "JOIN" }),
+        );
+      }
 
       sent.push(email);
     } catch (err: any) {
