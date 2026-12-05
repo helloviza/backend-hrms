@@ -157,6 +157,8 @@ export async function markRequestDone(opts: {
             referenceModel: "ApprovalRequest",
             bookedAt: new Date(),
             metadata: { approvalId: doc._id },
+            // Spend by project (cstep-config-audit §8).
+            ...(doc.project?.projectId ? { projectId: doc.project.projectId, projectCode: doc.project.code || "" } : {}),
           },
           { upsert: true, new: true },
         );

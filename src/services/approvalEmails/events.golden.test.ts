@@ -278,9 +278,15 @@ describe("approval emails — every event, unchanged (golden)", () => {
       return;
     }
     const golden = JSON.parse(fs.readFileSync(GOLDEN, "utf8"));
-    expect(rec.length).toBe(golden.length);
+    // Events added to the map since the record are not in it; every recorded
+    // event must still match exactly. Only these may be new:
+    const recorded = new Set(golden.map((g: any) => g.event));
+    const ADDED_SINCE = ["request_passed_to_lead", "request_passed_fyi"]; // workspace projects, cstep-config-audit §8
+    expect(Array.from(new Set(rec.map((r) => r.event).filter((e) => !recorded.has(e))))).toEqual(ADDED_SINCE);
+    const old = rec.filter((r) => recorded.has(r.event));
+    expect(old.length).toBe(golden.length);
     for (let i = 0; i < golden.length; i++) {
-      expect({ i, ...rec[i] }).toEqual({ i, ...golden[i] });
+      expect({ i, ...old[i] }).toEqual({ i, ...golden[i] });
     }
   }, 120_000);
 });

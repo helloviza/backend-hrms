@@ -617,6 +617,10 @@ router.get("/config", async (req: AnyObj, res) => {
       if (ws.config.features.partnerCasesEnabled !== undefined) {
         config.features.partnerCasesEnabled = ws.config.features.partnerCasesEnabled;
       }
+      // Workspace projects tab (Workspace Manager only).
+      if (ws.config.features.projectsEnabled !== undefined) {
+        config.features.projectsEnabled = ws.config.features.projectsEnabled;
+      }
     }
 
     // Attach per-user formTier and travelerId from CustomerMember

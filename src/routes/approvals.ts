@@ -20,7 +20,7 @@ import {
   enterOpsQueue,
   DecisionError,
 } from "../services/approvalDecisions.js";
-import { performRequestAction, type RequestAction } from "../services/requestActions.js";
+import { performRequestAction, passableLeads, canPassToLead, type RequestAction } from "../services/requestActions.js";
 import {
   enterTravelDesk,
   isDeskAdmin,
@@ -95,6 +95,7 @@ import { withRequestBookings } from "../services/requestBookings.js";
 import { CLOSE_REASONS } from "../services/closeReasons.js";
 import { activeWorkflowFor } from "../services/approvalWorkflow/store.js";
 import { checkPurpose } from "../services/approvalWorkflow/config.js";
+import { checkProjectPick, projectHistoryText, projectOptionsFor, type RequestProjectSnapshot } from "../services/workspaceProjects.js";
 import {
   buildWorkflowSnapshot,
   WorkflowRoutingError,
@@ -566,6 +567,7 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
     // None = today's routing below, unchanged.
     const workflowVersion = await activeWorkflowFor(req.workspaceObjectId);
     let workflowBuilt: Awaited<ReturnType<typeof buildWorkflowSnapshot>> | null = null;
+    let requestProject: RequestProjectSnapshot | null = null;
     if (workflowVersion) {
       // D8: the trip's purpose, from the workspace's list.
       const purpose = checkPurpose(workflowVersion, req.body?.purpose);
@@ -573,6 +575,13 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
         const bad = purpose as Extract<typeof purpose, { ok: false }>;
         return res.status(400).json({ error: bad.error, code: "PURPOSE_REQUIRED", field: "purpose" });
       }
+      // §8 (cstep-config-audit): the project and its lead, as the form offers them.
+      const pick = await checkProjectPick(workflowVersion.project?.mode || "OFF", req.workspaceObjectId, { id: sub, email }, req.body?.project);
+      if (pick.ok === false) {
+        const bad = pick as Extract<typeof pick, { ok: false }>;
+        return res.status(400).json({ error: bad.error, code: bad.code, field: "project" });
+      }
+      requestProject = pick.project;
       // Request-only mode: nothing was searched, so nothing can be picked.
       if (workflowVersion.requestOnlyMode && snapshots.length) {
         return res.status(400).json({ error: "Your company raises requests without picking a fare or hotel.", code: "REQUEST_ONLY_MODE" });
@@ -580,6 +589,7 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
       try {
         workflowBuilt = await buildWorkflowSnapshot({
           purpose: (purpose as any).purpose,
+          project: requestProject ? { projectId: requestProject.projectId, leadUserId: requestProject.leadUserId } : null,
           version: workflowVersion,
           ws: ws || loginWs,
           workspaceId: req.workspaceObjectId,
@@ -695,6 +705,7 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
         ? { approvedByEmail: approverEmail, approvedByName: managerName }
         : {}),
       ...(workflowBuilt ? { workflow: workflowBuilt.workflow } : {}),
+      ...(requestProject ? { project: requestProject } : {}),
 
       meta: {
         ...(wsInternalId ? { customerWorkspaceId: wsInternalId } : {}),
@@ -716,6 +727,20 @@ router.post("/requests", requireAuth, requireWorkspace, requireTravelMode("APPRO
           ...actorStamp(req.user, hasQueueView(req) ? "staff" : "customer"),
           actorName: name,
         },
+        ...(requestProject
+          ? [
+              {
+                action: "project_selected",
+                at: new Date(),
+                by: sub || "unknown",
+                comment: projectHistoryText(requestProject),
+                userEmail: email,
+                userName: name,
+                ...actorStamp(req.user, "customer"),
+                actorName: name,
+              },
+            ]
+          : []),
         ...(isSelfApproval
           ? [
               {
@@ -827,12 +852,24 @@ router.get("/request-context", requireAuth, requireWorkspace, requireTravelMode(
     const wfVersion = await activeWorkflowFor(req.workspaceObjectId);
     if (wfVersion) {
       const companyName = normStr((picked.ws as any)?.name || (picked.ws as any)?.displayName || loginWs.name || "");
+      const requester = { id: String(req.user?.sub || req.user?._id || ""), email };
+      const projectMode = wfVersion.project?.mode || "OFF";
       const form = {
         requestOnlyMode: !!wfVersion.requestOnlyMode,
         purpose: { required: !!wfVersion.purpose?.required, options: wfVersion.purpose?.options || [] },
+        // §8: the projects this requester may pick, with their leads (names and locations only).
+        // Absent when the workflow does not ask for a project (the response stays as before).
+        ...(projectMode !== "OFF" ? { project: { mode: projectMode, options: await projectOptionsFor(req.workspaceObjectId, requester) } } : {}),
       };
+      // The approver preview for the project / lead picked so far (an invalid pick previews without one).
+      const pick =
+        projectMode !== "OFF" && req.query?.projectId
+          ? await checkProjectPick(projectMode, req.workspaceObjectId, requester, { projectId: req.query.projectId, leadUserId: req.query.leadUserId })
+          : null;
+      const chosen = pick?.ok ? (pick as any).project : null;
       try {
         const built = await buildWorkflowSnapshot({
+          project: chosen ? { projectId: chosen.projectId, leadUserId: chosen.leadUserId } : null,
           version: wfVersion,
           ws: picked.ws || loginWs,
           workspaceId: req.workspaceObjectId,
@@ -1411,6 +1448,54 @@ router.put("/requests/:id/acknowledge", requireAuth, requireWorkspace, async (re
           name: normStr(req.user?.name || req.user?.firstName || ""),
           via: "app",
         },
+      });
+      return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
+    } catch (e) {
+      if (e instanceof DecisionError) return res.status(e.status).json({ error: e.message, code: e.code || undefined });
+      throw e;
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ────────────────────────────────────────────────────────────────
+ * "Pass to another lead of this project" (docs/audits/cstep-config-audit.md §8)
+ *   GET /requests/:id/pass-leads   { canPass, leads: [{ userId, label }] } —
+ *                                  names and locations only
+ *   PUT /requests/:id/pass-to-lead { toLeadUserId, reason } → performRequestAction
+ * ──────────────────────────────────────────────────────────────── */
+router.get("/requests/:id/pass-leads", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
+  try {
+    setNoStore(res);
+    const id = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+    const ar: any = await ApprovalRequest.findOne({ _id: id, workspaceId: req.workspaceObjectId }).lean().exec();
+    if (!ar) return res.status(404).json({ error: "Request not found" });
+    if (!(await canPassToLead(ar, normEmail(req.user?.email)))) return res.json({ ok: true, canPass: false, leads: [] });
+    const leads = (await passableLeads(ar)).map((l) => ({ userId: l.userId, label: l.label }));
+    res.json({ ok: true, canPass: leads.length > 0, leads });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put("/requests/:id/pass-to-lead", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
+  try {
+    const id = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+    try {
+      const out = await performRequestAction({
+        requestId: id,
+        workspaceId: req.workspaceObjectId,
+        action: "pass_to_lead",
+        actor: {
+          userId: String(req.user?.sub || req.user?._id || ""),
+          email: normEmail(req.user?.email),
+          name: normStr(req.user?.name || req.user?.firstName || ""),
+          via: "app",
+        },
+        input: { toLeadUserId: normStr(req.body?.toLeadUserId), reason: normStr(req.body?.reason) },
       });
       return res.json({ ok: true, request: forViewer(out.doc, req), message: out.message });
     } catch (e) {

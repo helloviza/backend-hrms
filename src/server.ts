@@ -960,6 +960,13 @@ import { clientTravelPolicyRouter, staffTravelPolicyRouter } from "./routes/trav
 app.use("/api/workspace/travel-policy", requireAuth, requireWorkspace, clientTravelPolicyRouter);
 app.use("/api/admin/travel-policy", requireAuth, staffTravelPolicyRouter);
 
+// Workspace projects (docs/audits/cstep-config-audit.md §8). Client entry:
+// Workspace Leaders of their own workspace. Staff entry: SuperAdmin, or a
+// HOUSE user with ADMIN or Admin Queue WRITE.
+import { clientProjectsRouter, staffProjectsRouter } from "./routes/workspaceProjects.js";
+app.use("/api/workspace/projects", requireAuth, requireWorkspace, clientProjectsRouter);
+app.use("/api/admin/workspace-projects", requireAuth, staffProjectsRouter);
+
 // SUPERADMIN provisioning
 import { requireSuperAdmin } from "./middleware/requireSuperAdmin.js";
 import superadminWorkspacesRouter from "./routes/superadmin.workspaces.js";

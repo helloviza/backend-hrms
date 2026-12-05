@@ -114,6 +114,10 @@ const TravelBookingSchema = new Schema(
     // (admin.unified.billing.ts), the single shared match every endpoint in
     // that router filters through.
     isActive: { type: Boolean, default: true },
+    // The workspace project of the approval request this booking was made for
+    // (cstep-config-audit §8), for spend by project. null / "" = none.
+    projectId: { type: Schema.Types.ObjectId, ref: "WorkspaceProject", default: null },
+    projectCode: { type: String, default: "" },
   },
   { timestamps: true },
 );
@@ -126,5 +130,6 @@ TravelBookingSchema.index({ service: 1, bookedAt: -1 });
 TravelBookingSchema.index({ status: 1 });
 TravelBookingSchema.index({ reference: 1 }, { unique: true, sparse: true });
 TravelBookingSchema.index({ travelDate: -1 });
+TravelBookingSchema.index({ workspaceId: 1, projectId: 1 }, { sparse: true });
 
 export default model<ITravelBooking>("TravelBooking", TravelBookingSchema);

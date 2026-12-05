@@ -26,6 +26,7 @@ import mongoose from "mongoose";
 import TravellerProfile from "../../models/TravellerProfile.js";
 import Department from "../../models/Department.js";
 import User from "../../models/User.js";
+import WorkspaceProject from "../../models/WorkspaceProject.js";
 import { isUserInactive } from "../approvalDeciders.js";
 import type { WorkflowConfig, WorkflowStep } from "./config.js";
 
@@ -63,6 +64,8 @@ export type FallbackReason =
   | "NO_PROJECT_LEAD"
   | "PROJECT_LEAD_INACTIVE"
   | "REQUESTER_IS_PROJECT_LEAD"
+  | "CHOSEN_LEAD_INACTIVE"
+  | "CHOSEN_LEAD_NOT_ON_PROJECT"
   | "NO_DEFAULT_APPROVER";
 
 export const FALLBACK_TEXT: Record<FallbackReason, string> = {
@@ -78,6 +81,8 @@ export const FALLBACK_TEXT: Record<FallbackReason, string> = {
   NO_PROJECT_LEAD: "no project lead on the traveller profile",
   PROJECT_LEAD_INACTIVE: "the project lead's account is inactive",
   REQUESTER_IS_PROJECT_LEAD: "the requester is the project lead",
+  CHOSEN_LEAD_INACTIVE: "the project lead chosen on the request is no longer active",
+  CHOSEN_LEAD_NOT_ON_PROJECT: "the project lead chosen on the request is no longer a lead of that project",
   NO_DEFAULT_APPROVER: "no default approver or Workspace Leader",
 };
 
@@ -138,6 +143,8 @@ type Ctx = {
   requester: { id: string; email: string };
   leaderEmails: string[];
   profile?: { doc: AnyObj | null; reason: FallbackReason | null };
+  /** §8: the project picked on the form and the lead chosen for it (empty = the requester is its only lead). */
+  project?: { projectId: string; leadUserId: string } | null;
 };
 
 async function activeUserById(id: any, ctx: Ctx): Promise<Assignee | null> {
@@ -205,8 +212,47 @@ async function reportingManager(ctx: Ctx): Promise<Found> {
   return { assignees: [a], resolvedVia: "REPORTING_MANAGER", reason: null };
 }
 
+/**
+ * leadSource REQUEST_THEN_PROFILE (cstep-config-audit §8): the lead chosen on
+ * the request, re-checked now (still an active lead of an active project, still
+ * an active login, not the requester). No lead chosen = the requester is the
+ * project's only lead. null = no project on the request: the profile decides.
+ */
+async function chosenLead(ctx: Ctx): Promise<Found | null> {
+  const pick = ctx.project;
+  if (!pick?.projectId) return null;
+  if (!pick.leadUserId) return none("REQUESTER_IS_PROJECT_LEAD");
+  const p: any = oid(pick.projectId)
+    ? await WorkspaceProject.findOne({ _id: oid(pick.projectId), workspaceId: ctx.workspaceId }).select("isActive leads").lean().exec()
+    : null;
+  const lead = (p?.leads || []).find((l: AnyObj) => String(l.userId) === str(pick.leadUserId));
+  if (!p || !lead) return none("CHOSEN_LEAD_NOT_ON_PROJECT");
+  if (p.isActive === false || lead.isActive === false) return none("CHOSEN_LEAD_INACTIVE");
+  const a = await activeUserById(lead.userId, ctx);
+  if (!a) return none("CHOSEN_LEAD_INACTIVE");
+  if (a.userId === ctx.requester.id || a.email === norm(ctx.requester.email)) return none("REQUESTER_IS_PROJECT_LEAD");
+  return { assignees: [a], resolvedVia: "PROJECT_LEAD_CHOSEN", reason: null };
+}
+
+/**
+ * The project lead step. leadSource PROFILE (default; StatusNeo v1 / v2): the
+ * profile's pointer, as before. REQUEST_THEN_PROFILE: the chosen lead; if that
+ * lead can no longer act, the profile's pointer (noting why); the requester
+ * being the lead goes to selfRule as before.
+ */
+async function projectLead(ctx: Ctx, step?: WorkflowStep): Promise<Found> {
+  if (step?.leadSource === "REQUEST_THEN_PROFILE") {
+    const chosen = await chosenLead(ctx);
+    if (chosen && (chosen.assignees.length || chosen.reason === "REQUESTER_IS_PROJECT_LEAD")) return chosen;
+    const profiled = await profileLead(ctx);
+    if (chosen && profiled.assignees.length) return { ...profiled, reason: chosen.reason };
+    return chosen && profiled.reason !== "REQUESTER_IS_PROJECT_LEAD" ? chosen : profiled;
+  }
+  return profileLead(ctx);
+}
+
 /** The traveller profile's project lead (§24.3 a) — a single pointer, exactly like the reporting manager. */
-async function projectLead(ctx: Ctx): Promise<Found> {
+async function profileLead(ctx: Ctx): Promise<Found> {
   const p = await profileOf(ctx);
   if (!p.doc) return none(p.reason!);
   if (!p.doc.projectLeadId) return none("NO_PROJECT_LEAD");
@@ -234,7 +280,7 @@ async function resolveStep(step: WorkflowStep, ctx: Ctx): Promise<Found & { refu
   if (step.type === "DEFAULT_APPROVER") found = await defaultApprover(ctx);
   else if (step.type === "REPORTING_MANAGER") found = await reportingManager(ctx);
   else if (step.type === "DEPARTMENT_HEAD") found = await departmentHead(ctx);
-  else if (step.type === "PROJECT_LEAD") found = await projectLead(ctx);
+  else if (step.type === "PROJECT_LEAD") found = await projectLead(ctx, step);
   else throw new WorkflowRoutingError(500, "STEP_TYPE_NOT_SUPPORTED", `Step type ${step.type} is not supported.`);
   if (found.assignees.length) return found;
 
@@ -273,6 +319,8 @@ export async function buildWorkflowSnapshot(opts: {
   leaderEmails: string[];
   actorIsLeader: boolean;
   purpose?: { code: string; text: string } | null;
+  /** §8: the project and chosen lead from the form (already checked by checkProjectPick). */
+  project?: { projectId: string; leadUserId: string } | null;
   now?: Date;
 }): Promise<{ workflow: WorkflowSnapshot; approver: Assignee | null; autoApprove: boolean }> {
   const now = opts.now || new Date();
@@ -281,6 +329,7 @@ export async function buildWorkflowSnapshot(opts: {
     workspaceId: oid(opts.workspaceId)!,
     requester: { id: str(opts.requester.id), email: norm(opts.requester.email) },
     leaderEmails: opts.leaderEmails.map(norm),
+    project: opts.project || null,
   };
   const approversSoFar = new Set<string>();
   const steps: SnapshotStep[] = [];

@@ -183,6 +183,8 @@ export interface IManualBooking extends Document {
   sourceBookingId?: Schema.Types.ObjectId;
   /** Book Now: which requested service of that request this booking covers (ApprovalRequest cartItems[].itemKey). */
   sourceItemKey?: string;
+  /** Book Now: the request's workspace project (cstep-config-audit §8), copied by the route — never from the body. */
+  project?: { projectId: Schema.Types.ObjectId; code: string; name: string };
   sourceBookingRef?: string;
   itinerary: {
     origin?: string;
@@ -478,6 +480,13 @@ const ManualBookingSchema = new Schema<IManualBooking>(
     source: { type: String, enum: ["MANUAL", "SBT", "ADMIN_QUEUE", "SBT_AUTO"], default: "MANUAL" },
     sourceBookingId: { type: Schema.Types.ObjectId },
     sourceItemKey: { type: String },
+    project: {
+      type: new Schema(
+        { projectId: { type: Schema.Types.ObjectId, ref: "WorkspaceProject" }, code: { type: String, default: "" }, name: { type: String, default: "" } },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     sourceBookingRef: { type: String },
     itinerary: {
       origin: String,
@@ -1314,6 +1323,9 @@ export async function buildManualBookingMirror(doc: any): Promise<Record<string,
     // isActive field. Fires both ways since delete/restore both call
     // booking.save(), which triggers this sync via the post("save") hook.
     isActive: doc.isActive !== false,
+    // Spend by project (cstep-config-audit §8): the Book Now request's project, when it had one.
+    projectId: doc.project?.projectId || null,
+    projectCode: doc.project?.code || "",
     // Demo Platform parity — without these the mirror defaulted to
     // isDemo:false and demo bookings leaked into production travel spend.
     isDemo: doc.isDemo === true,

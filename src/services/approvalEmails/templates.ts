@@ -105,6 +105,8 @@ export type EmailCtx = {
    * actorEmail, else the requester for the events the requester caused.
    */
   sender?: { name: string; email: string } | null;
+  /** request_passed_to_lead / request_passed_fyi: the lead(s) the request was with before. */
+  passedFrom?: string;
   /** booking_done (§25 B): who booked what, one row per requested service (opt-in requests only). */
   serviceRows?: Array<{ label: string; text: string }>;
 };
@@ -191,6 +193,8 @@ function approverRequestHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient
       ? { badge: "Approval needed", tone: "orange", headline: `${who} answered your question`, instruction: `Review the reply${ctx.edited ? " and the edited request" : ""}, then approve, decline or ask again.` }
       : event === "request_resent"
       ? { badge: "Approval needed", tone: "orange", headline: `${theirs(ar, t)} needs your approval`, instruction: `${who} sent this request to you again. Please review it and take action.` }
+      : event === "request_passed_to_lead"
+      ? { badge: "Passed to you", tone: "orange", headline: `${theirs(ar, t)} needs your approval`, instruction: `${safe(ctx.actorName) || "A project lead"} passed it to you as a lead of this project. Please review it and take action.` }
       : { badge: "Approval needed", tone: "orange", headline: `${theirs(ar, t)} needs your approval`, instruction: "Please review the details below and take action." };
 
   const notes =
@@ -353,7 +357,10 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
   const forCancel = event === "request_cancelled_fyi";
   // §25 D: the approver hears what the travel desk sent to Plumtrips, with its edits.
   const forDeskApprover = event === "travel_desk_sent_approver";
-  const moment = forAdmins ? "approved" : forApprover ? "withdrawn" : forCancel ? "cancelled" : forDeskApprover ? "sent_to_plumtrips" : ctx.watcherEvent || "submitted";
+  // §8: passed to another lead of the project — the requester and the reporting manager hear.
+  const forPassed = event === "request_passed_fyi";
+  const toRequester = !!recipient && str(recipient).toLowerCase() === str(ar?.frontlinerEmail).toLowerCase();
+  const moment = forAdmins ? "approved" : forApprover ? "withdrawn" : forCancel ? "cancelled" : forDeskApprover ? "sent_to_plumtrips" : forPassed ? "passed" : ctx.watcherEvent || "submitted";
   const by = safe(ctx.actorName) || "the approver";
   const step = (ar?.workflow?.steps || []).find((s: AnyObj) => s?.role === "WATCHER" && s?.status === "WATCHING");
   const as = step
@@ -404,12 +411,20 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
       headline: `${theirs(ar, t)} was cancelled`,
       instruction: `The ${TRAVEL_DESK_NAME} cancelled it${ctx.wasPending ? " before it was decided" : ""}.`,
     },
+    passed: {
+      badge: "Passed to another lead",
+      tone: "blue",
+      headline: `${theirs(ar, t)} is now with ${safe(str(ar?.project?.leadName) || str(ar?.managerName) || "another project lead")}`,
+      instruction: `${by} passed it on from ${safe(ctx.passedFrom) || "the previous lead"}.`,
+    },
   };
   const l = lines[moment] || lines.submitted;
   // request_cancelled_fyi is one email per recipient: the approver it was
   // waiting on reads the approver line, the travel admins the admin line.
   const toPendingApprover = forCancel && !!ctx.wasPending && !!recipient && str(recipient).toLowerCase() === str(ar?.managerEmail).toLowerCase();
-  const note = forDeskApprover
+  const note = forPassed && toRequester
+    ? "It still needs a decision; you will hear once it is approved or declined."
+    : forDeskApprover
     ? "You approved this request. Your company's travel desk has now sent it to Plumtrips — what they added or changed is below. No action is needed."
     : forAdmins || (forCancel && !toPendingApprover)
     ? "You get this as a travel admin for your company. No action is needed."
@@ -422,7 +437,7 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
   const notes = [
     ...(ctx.override
       ? overrideNotes(ctx)
-      : moment === "declined" || ((moment === "withdrawn" || moment === "cancelled") && reasonText)
+      : moment === "declined" || ((moment === "withdrawn" || moment === "cancelled" || moment === "passed") && reasonText)
       ? [noteBox("Reason", safe(reasonText))]
       : []),
     ...notNeededNotes(ar, moment),
@@ -430,7 +445,7 @@ function workflowFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx, recipient = "
     ...purposeNotes(ar),
   ];
   return doc({
-    title: forAdmins ? "Request approved" : forApprover ? "Request withdrawn" : forCancel ? "Request cancelled" : "For your information",
+    title: forAdmins ? "Request approved" : forApprover ? "Request withdrawn" : forCancel ? "Request cancelled" : forPassed ? "Passed to another lead" : "For your information",
     preheader: `${caseCode(ar)}: ${l.headline.replace(/<[^>]+>/g, "")}. No action is needed from you.`,
     hero: { badge: l.badge, tone: l.tone, headline: l.headline, instruction: `${l.instruction} ${note}` },
     blocks: body(ar, t, deciderInboxUrl(), { notes, after: [viewButton(deciderInboxUrl())] }),
@@ -463,11 +478,25 @@ function routingNotes(ar: AnyObj): string[] {
   return [noteBox("Why this came to you", safe(note))];
 }
 
-/** The trip's purpose (approval workflow, D8) — no block at all when there is none. */
+/**
+ * The trip's purpose (approval workflow, D8) and its workspace project with
+ * the project lead it is with (cstep-config-audit §8) — no block at all for
+ * what a request does not have.
+ */
 function purposeNotes(ar: AnyObj): string[] {
   const p = ar?.workflow?.purpose;
-  if (!p?.code) return [];
-  return [noteBox("Purpose of travel", safe(p.text ? `${p.code} — ${p.text}` : p.code))];
+  const pr = ar?.project;
+  return [
+    ...(p?.code ? [noteBox("Purpose of travel", safe(p.text ? `${p.code} — ${p.text}` : p.code))] : []),
+    ...(pr?.code ? [noteBox("Project", safe(projectLine(pr)))] : []),
+  ];
+}
+
+/** "SOL-01 — Solar Training · Project Lead: Uma States (US)" */
+function projectLine(pr: AnyObj): string {
+  const title = [str(pr?.code), str(pr?.name)].filter(Boolean).join(" — ");
+  const lead = str(pr?.leadName) ? `${str(pr.leadName)}${str(pr?.leadLocation) ? ` (${str(pr.leadLocation)})` : ""}` : "";
+  return lead ? `${title} · Project Lead: ${lead}` : title;
 }
 
 /* ───────────────────────── ops (staff) ───────────────────────── */
@@ -864,7 +893,10 @@ function subjectFor(event: ApprovalEmailEvent, ctx: EmailCtx): string {
     case "request_submitted_approver":
     case "request_submitted_leaders":
     case "request_resent":
+    case "request_passed_to_lead":
       return `Approval Needed — ${cust} (${code})`;
+    case "request_passed_fyi":
+      return `Passed to another project lead — ${requesterName(ar)}'s travel request — ${code}`;
     case "request_resubmitted":
       return `Approval Needed (Resubmitted) — ${cust} (${code})`;
     case "request_reminder":
@@ -950,6 +982,8 @@ function subjectFor(event: ApprovalEmailEvent, ctx: EmailCtx): string {
 
 const KIND: Partial<Record<ApprovalEmailEvent, MailKind>> = {
   request_step_pending: "REQUESTS",
+  request_passed_to_lead: "REQUESTS",
+  request_passed_fyi: "APPROVALS",
   request_watcher_fyi: "APPROVALS",
   request_travel_admin_fyi: "APPROVALS",
   travel_desk_pending: "APPROVALS",
@@ -989,8 +1023,10 @@ export function renderApprovalEmail(event: ApprovalEmailEvent, ctx: EmailCtx, re
     case "request_resubmitted":
     case "request_reminder":
     case "clarification_answered":
+    case "request_passed_to_lead":
       html = approverRequestHtml(event, ctx, recipient);
       break;
+    case "request_passed_fyi":
     case "request_watcher_fyi":
     case "request_travel_admin_fyi":
     case "request_withdrawn":

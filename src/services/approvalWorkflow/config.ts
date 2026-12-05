@@ -9,7 +9,10 @@
 // Supported in this build (StatusNeo, 4 Dec): REQUEST-phase steps of type
 // DEPARTMENT_HEAD, REPORTING_MANAGER, DEFAULT_APPROVER and PROJECT_LEAD
 // (StatusNeo v2, TravellerProfile.projectLeadId), as APPROVER or
-// WATCHER, with decisionRule ANY. The SidVin types (TRAVELLER_ACK,
+// WATCHER, with decisionRule ANY. Workspace projects (cstep-config-audit §8):
+// project.mode asks the form for a project, and a PROJECT_LEAD step with
+// leadSource REQUEST_THEN_PROFILE goes to the lead chosen on the request
+// (default PROFILE = the profile pointer, as before). The SidVin types (TRAVELLER_ACK,
 // PROJECT_SPOC, FIXED_GROUP, COST_APPROVAL), raisedBy DESK and the COST phase
 // are named in the type for the next build but are refused here, so a config
 // can never promise routing the engine does not do.
@@ -31,6 +34,16 @@ export type StepRole = "APPROVER" | "WATCHER";
 export type StepFallback = "SKIP" | "DEFAULT_APPROVER" | "REFUSE_SUBMIT";
 export type WatcherEvent = "submitted" | "approved" | "declined" | "sent_to_plumtrips" | "booking_done" | "withdrawn" | "cancelled";
 export type LeadersMayDecide = "ALLOW" | "DENY" | "OVERRIDE_WITH_REASON";
+/**
+ * Where a PROJECT_LEAD step finds its person (docs/audits/cstep-config-audit.md §8):
+ *   PROFILE               the traveller profile's projectLeadId (StatusNeo v1 / v2, today)
+ *   REQUEST_THEN_PROFILE  the lead the requester chose for the request's project;
+ *                         else the profile's projectLeadId; then the step's fallback
+ */
+export type LeadSource = "PROFILE" | "REQUEST_THEN_PROFILE";
+export const LEAD_SOURCES: LeadSource[] = ["PROFILE", "REQUEST_THEN_PROFILE"];
+/** Is a project picked on the request form (workspace projects, §8)? */
+export type ProjectMode = "OFF" | "OPTIONAL" | "REQUIRED";
 
 export interface WorkflowStep {
   key: string;
@@ -45,6 +58,8 @@ export interface WorkflowStep {
   samePersonRule: "AUTO_PASS" | "ASK_AGAIN";
   /** The assignee is the requester. NEXT_IN_LINE for a department head = their reporting manager, then the fallback (D4). */
   selfRule: "SKIP" | "NEXT_IN_LINE" | "REFUSE";
+  /** PROJECT_LEAD only; every other type is PROFILE. */
+  leadSource: LeadSource;
   watcherEvents: WatcherEvent[];
   reminders: { afterHours: number[] };
 }
@@ -57,6 +72,8 @@ export interface WorkflowConfig {
   requestOnlyMode: boolean;
   /** D8. An option named "Other" needs free text. */
   purpose: { required: boolean; options: string[] };
+  /** §8: the request form asks for a project (and its lead). OFF = not asked, nothing stored. */
+  project: { mode: ProjectMode };
   /** D6. ALL_SERVICES_BOOKED: done when every requested service has a confirmed booking (or staff Close). */
   completion: "FIRST_BOOKING" | "ALL_SERVICES_BOOKED";
   /** D3. OVERRIDE_WITH_REASON: a Workspace Leader may approve / decline in-app with a mandatory reason. */
@@ -182,6 +199,8 @@ function sanitizeStep(raw: any, i: number, problems: string[]): WorkflowStep {
   }
   const samePersonRule = oneOf(raw?.samePersonRule, ["AUTO_PASS", "ASK_AGAIN"] as const, "AUTO_PASS", `${at}.samePersonRule`, problems);
   const selfRule = oneOf(raw?.selfRule, ["SKIP", "NEXT_IN_LINE", "REFUSE"] as const, "NEXT_IN_LINE", `${at}.selfRule`, problems);
+  const leadSource = oneOf(raw?.leadSource, LEAD_SOURCES, "PROFILE", `${at}.leadSource`, problems);
+  if (leadSource !== "PROFILE" && type !== "PROJECT_LEAD") problems.push(`${at}.leadSource: only a PROJECT_LEAD step takes its person from the request`);
 
   let watcherEvents: WatcherEvent[] = [];
   if (raw?.watcherEvents !== undefined) {
@@ -220,6 +239,7 @@ function sanitizeStep(raw: any, i: number, problems: string[]): WorkflowStep {
     fallbackUserId: null,
     samePersonRule,
     selfRule,
+    leadSource,
     watcherEvents,
     reminders: { afterHours: afterHours.sort((a, b) => a - b) },
   };
@@ -253,6 +273,10 @@ export function sanitizeWorkflowConfig(raw: any): WorkflowConfig {
   }
   const purpose = { required: p.required === true, options };
 
+  const pr = raw.project ?? {};
+  if (typeof pr !== "object" || Array.isArray(pr)) problems.push("project: must be { mode: OFF | OPTIONAL | REQUIRED }");
+  const project = { mode: oneOf(pr?.mode, ["OFF", "OPTIONAL", "REQUIRED"] as const, "OFF", "project.mode", problems) };
+
   const completion = oneOf(raw.completion, ["FIRST_BOOKING", "ALL_SERVICES_BOOKED"] as const, "FIRST_BOOKING", "completion", problems);
   const leadersMayDecide = leadersValue(raw.leadersMayDecide, problems);
 
@@ -265,6 +289,9 @@ export function sanitizeWorkflowConfig(raw: any): WorkflowConfig {
     keys.add(s.key);
   }
   if (!steps.some((s: WorkflowStep) => s.role === "APPROVER")) problems.push("steps: at least one APPROVER step is required");
+  if (project.mode === "OFF" && steps.some((s: WorkflowStep) => s.leadSource === "REQUEST_THEN_PROFILE")) {
+    problems.push("project.mode: a step takes the project lead from the request, so the form must ask for a project (OPTIONAL or REQUIRED)");
+  }
 
   if (raw.groups !== undefined && (!Array.isArray(raw.groups) || raw.groups.length)) {
     problems.push("groups: approver groups are not supported yet (SidVin build); use []");
@@ -327,6 +354,7 @@ export function sanitizeWorkflowConfig(raw: any): WorkflowConfig {
     raisedBy,
     requestOnlyMode,
     purpose,
+    project,
     completion,
     leadersMayDecide,
     steps,
@@ -345,6 +373,7 @@ export function configOf(v: any): WorkflowConfig {
     raisedBy: v?.raisedBy,
     requestOnlyMode: v?.requestOnlyMode,
     purpose: { required: v?.purpose?.required, options: v?.purpose?.options },
+    project: { mode: v?.project?.mode },
     completion: v?.completion,
     leadersMayDecide: v?.leadersMayDecide,
     steps: (v?.steps || []).map((s: any) => ({ ...s, ...(s?.role === "APPROVER" ? { watcherEvents: undefined } : {}) })),
@@ -364,7 +393,7 @@ export function configOf(v: any): WorkflowConfig {
 /** Field-level differences between two configs, for the audit row. */
 export function configChanges(from: WorkflowConfig | null, to: WorkflowConfig): { field: string; from: unknown; to: unknown }[] {
   const out: { field: string; from: unknown; to: unknown }[] = [];
-  const keys: (keyof WorkflowConfig)[] = ["enabled", "template", "raisedBy", "requestOnlyMode", "purpose", "completion", "leadersMayDecide", "steps", "groups", "email", "channels", "travelDesk"];
+  const keys: (keyof WorkflowConfig)[] = ["enabled", "template", "raisedBy", "requestOnlyMode", "purpose", "project", "completion", "leadersMayDecide", "steps", "groups", "email", "channels", "travelDesk"];
   for (const k of keys) {
     const a = from ? JSON.stringify(from[k]) : undefined;
     const b = JSON.stringify(to[k]);

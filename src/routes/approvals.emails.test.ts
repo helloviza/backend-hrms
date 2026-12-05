@@ -264,6 +264,7 @@ describe("the email design (one layout for every email)", () => {
     request_declined: "red", request_declined_fyi: "red", proposal_declined: "red", booking_cancelled: "red", ops_customer_cancelled: "red",
     request_submitted_confirmation: "blue", request_auto_approved: "blue", booking_started: "blue", booking_on_hold: "blue",
     case_assigned: "blue", ops_no_agent: "blue", ops_new_case: "blue", email_send_failed_alert: "blue", proposal_changes_requested: "blue",
+    request_passed_to_lead: "orange", request_passed_fyi: "blue",
   };
   const ctxFor = (event: string): any => ({
     ar: { _id: oid(), ticketId: "TKT-777", customerName: "Acme", frontlinerName: "Rita Requester", comments: "Window seat", cartItems: [flightItem] },

@@ -988,7 +988,7 @@ async function createBooking(req: any, res: any, enquiry: boolean) {
     // Book Now: the request this booking is for (checked below).
     const linkedRid = source === "ADMIN_QUEUE" && body.sourceBookingId ? String(body.sourceBookingId) : "";
     const linked: any = linkedRid && mongoose.isValidObjectId(linkedRid)
-      ? await ApprovalRequest.findById(linkedRid).select("customerId meta.source stage adminState cartItems.itemKey cartItems.type").lean()
+      ? await ApprovalRequest.findById(linkedRid).select("customerId meta.source stage adminState cartItems.itemKey cartItems.type project").lean()
       : null;
     // A partner lead case's booking (writes case history rows below).
     const isPartnerBooking = !!linked && isPartnerLeadCase(linked) && String(linked.customerId || "") === String(body.workspaceId);
@@ -1069,6 +1069,11 @@ async function createBooking(req: any, res: any, enquiry: boolean) {
       // Enquiry route only (see PROSPECT_COMPANY_REQUIRED above).
       ...(prospectCompanyName ? { prospectCompanyName } : {}),
       ...(dup.ack ? { duplicateAck: dup.ack } : {}),
+      // Book Now: the request's workspace project (cstep-config-audit §8), for
+      // spend by project — from the request, never the body.
+      ...(linked?.project?.projectId
+        ? { project: { projectId: linked.project.projectId, code: linked.project.code || "", name: linked.project.name || "" } }
+        : {}),
     });
 
     // Task automation hook for pending bookings

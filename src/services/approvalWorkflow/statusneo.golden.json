@@ -1,0 +1,790 @@
+{
+  "v1 · employee with head, RM and project lead": {
+    "approver": "head@sn.test",
+    "autoApprove": false,
+    "currentStep": 0,
+    "pendingEmails": [
+      "head@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": null,
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "head",
+        "type": "DEPARTMENT_HEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Hari Head <head@sn.test>"
+        ],
+        "resolvedVia": "DEPARTMENT_HEAD",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": []
+      },
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      }
+    ]
+  },
+  "v1 · no traveller profile": {
+    "approver": "bharat@sn.test",
+    "autoApprove": false,
+    "currentStep": 0,
+    "pendingEmails": [
+      "bharat@sn.test"
+    ],
+    "watcherEmails": [],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": null,
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "head",
+        "type": "DEPARTMENT_HEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Bharat Default <bharat@sn.test>"
+        ],
+        "resolvedVia": "FALLBACK_DEFAULT_APPROVER",
+        "fallbackReason": "NO_TRAVELLER_PROFILE",
+        "routingNote": "Routed to fallback: no traveller profile linked to the requester",
+        "watcherEvents": []
+      },
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "SKIPPED",
+        "assignees": [],
+        "resolvedVia": "NONE",
+        "fallbackReason": "NO_TRAVELLER_PROFILE",
+        "routingNote": "Skipped: no traveller profile linked to the requester",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      }
+    ]
+  },
+  "v1 · no project lead on the profile": {
+    "approver": "head@sn.test",
+    "autoApprove": false,
+    "currentStep": 0,
+    "pendingEmails": [
+      "head@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": null,
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "head",
+        "type": "DEPARTMENT_HEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Hari Head <head@sn.test>"
+        ],
+        "resolvedVia": "DEPARTMENT_HEAD",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": []
+      },
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      }
+    ]
+  },
+  "v1 · project lead inactive": {
+    "approver": "head@sn.test",
+    "autoApprove": false,
+    "currentStep": 0,
+    "pendingEmails": [
+      "head@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": null,
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "head",
+        "type": "DEPARTMENT_HEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Hari Head <head@sn.test>"
+        ],
+        "resolvedVia": "DEPARTMENT_HEAD",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": []
+      },
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      }
+    ]
+  },
+  "v1 · project lead raising their own request": {
+    "approver": "head@sn.test",
+    "autoApprove": false,
+    "currentStep": 0,
+    "pendingEmails": [
+      "head@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": null,
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "head",
+        "type": "DEPARTMENT_HEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Hari Head <head@sn.test>"
+        ],
+        "resolvedVia": "DEPARTMENT_HEAD",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": []
+      },
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      }
+    ]
+  },
+  "v1 · department head raising their own request": {
+    "approver": "rm@sn.test",
+    "autoApprove": false,
+    "currentStep": 0,
+    "pendingEmails": [
+      "rm@sn.test"
+    ],
+    "watcherEmails": [],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": null,
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "head",
+        "type": "DEPARTMENT_HEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER_REQUESTER_IS_HEAD",
+        "fallbackReason": "REQUESTER_IS_DEPARTMENT_HEAD",
+        "routingNote": "Routed to fallback: the requester is the department head",
+        "watcherEvents": []
+      },
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "SKIPPED",
+        "assignees": [],
+        "resolvedVia": "NONE",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      }
+    ]
+  },
+  "v1 · Workspace Leader requester": {
+    "approver": "head@sn.test",
+    "autoApprove": false,
+    "currentStep": 0,
+    "pendingEmails": [
+      "head@sn.test"
+    ],
+    "watcherEmails": [],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": null,
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "head",
+        "type": "DEPARTMENT_HEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Hari Head <head@sn.test>"
+        ],
+        "resolvedVia": "DEPARTMENT_HEAD",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": []
+      },
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "SKIPPED",
+        "assignees": [],
+        "resolvedVia": "NONE",
+        "fallbackReason": "NO_REPORTING_MANAGER",
+        "routingNote": "Skipped: no reporting manager set",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      }
+    ]
+  },
+  "v2 · employee with head, RM and project lead": {
+    "approver": "pl@sn.test",
+    "autoApprove": false,
+    "currentStep": 1,
+    "pendingEmails": [
+      "pl@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": {
+      "enabled": true,
+      "adminEmails": [
+        "travel@sn.test"
+      ],
+      "options": {
+        "edits": true,
+        "split": true
+      }
+    },
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "sent_to_plumtrips",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "pl",
+        "type": "PROJECT_LEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Priya Lead <pl@sn.test>"
+        ],
+        "resolvedVia": "PROJECT_LEAD",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": []
+      }
+    ]
+  },
+  "v2 · no traveller profile": {
+    "approver": "bharat@sn.test",
+    "autoApprove": false,
+    "currentStep": 1,
+    "pendingEmails": [
+      "bharat@sn.test"
+    ],
+    "watcherEmails": [],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": {
+      "enabled": true,
+      "adminEmails": [
+        "travel@sn.test"
+      ],
+      "options": {
+        "edits": true,
+        "split": true
+      }
+    },
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "SKIPPED",
+        "assignees": [],
+        "resolvedVia": "NONE",
+        "fallbackReason": "NO_TRAVELLER_PROFILE",
+        "routingNote": "Skipped: no traveller profile linked to the requester",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "sent_to_plumtrips",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "pl",
+        "type": "PROJECT_LEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Bharat Default <bharat@sn.test>"
+        ],
+        "resolvedVia": "FALLBACK_DEFAULT_APPROVER",
+        "fallbackReason": "NO_TRAVELLER_PROFILE",
+        "routingNote": "Routed to fallback: no traveller profile linked to the requester",
+        "watcherEvents": []
+      }
+    ]
+  },
+  "v2 · no project lead on the profile": {
+    "approver": "bharat@sn.test",
+    "autoApprove": false,
+    "currentStep": 1,
+    "pendingEmails": [
+      "bharat@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": {
+      "enabled": true,
+      "adminEmails": [
+        "travel@sn.test"
+      ],
+      "options": {
+        "edits": true,
+        "split": true
+      }
+    },
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "sent_to_plumtrips",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "pl",
+        "type": "PROJECT_LEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Bharat Default <bharat@sn.test>"
+        ],
+        "resolvedVia": "FALLBACK_DEFAULT_APPROVER",
+        "fallbackReason": "NO_PROJECT_LEAD",
+        "routingNote": "Routed to fallback: no project lead on the traveller profile",
+        "watcherEvents": []
+      }
+    ]
+  },
+  "v2 · project lead inactive": {
+    "approver": "bharat@sn.test",
+    "autoApprove": false,
+    "currentStep": 1,
+    "pendingEmails": [
+      "bharat@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": {
+      "enabled": true,
+      "adminEmails": [
+        "travel@sn.test"
+      ],
+      "options": {
+        "edits": true,
+        "split": true
+      }
+    },
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "sent_to_plumtrips",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "pl",
+        "type": "PROJECT_LEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Bharat Default <bharat@sn.test>"
+        ],
+        "resolvedVia": "FALLBACK_DEFAULT_APPROVER",
+        "fallbackReason": "PROJECT_LEAD_INACTIVE",
+        "routingNote": "Routed to fallback: the project lead's account is inactive",
+        "watcherEvents": []
+      }
+    ]
+  },
+  "v2 · project lead raising their own request": {
+    "approver": "rm@sn.test",
+    "autoApprove": false,
+    "currentStep": 1,
+    "pendingEmails": [
+      "rm@sn.test"
+    ],
+    "watcherEmails": [],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": {
+      "enabled": true,
+      "adminEmails": [
+        "travel@sn.test"
+      ],
+      "options": {
+        "edits": true,
+        "split": true
+      }
+    },
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "SKIPPED",
+        "assignees": [],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "sent_to_plumtrips",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "pl",
+        "type": "PROJECT_LEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER_REQUESTER_IS_LEAD",
+        "fallbackReason": "REQUESTER_IS_PROJECT_LEAD",
+        "routingNote": "Routed to fallback: the requester is the project lead",
+        "watcherEvents": []
+      }
+    ]
+  },
+  "v2 · department head raising their own request": {
+    "approver": "pl@sn.test",
+    "autoApprove": false,
+    "currentStep": 1,
+    "pendingEmails": [
+      "pl@sn.test"
+    ],
+    "watcherEmails": [
+      "rm@sn.test"
+    ],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": {
+      "enabled": true,
+      "adminEmails": [
+        "travel@sn.test"
+      ],
+      "options": {
+        "edits": true,
+        "split": true
+      }
+    },
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "WATCHING",
+        "assignees": [
+          "Mira Manager <rm@sn.test>"
+        ],
+        "resolvedVia": "REPORTING_MANAGER",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "sent_to_plumtrips",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "pl",
+        "type": "PROJECT_LEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Priya Lead <pl@sn.test>"
+        ],
+        "resolvedVia": "PROJECT_LEAD",
+        "fallbackReason": null,
+        "routingNote": "",
+        "watcherEvents": []
+      }
+    ]
+  },
+  "v2 · Workspace Leader requester": {
+    "approver": "bharat@sn.test",
+    "autoApprove": false,
+    "currentStep": 1,
+    "pendingEmails": [
+      "bharat@sn.test"
+    ],
+    "watcherEmails": [],
+    "travelAdminEmails": [
+      "travel@sn.test"
+    ],
+    "travelDesk": {
+      "enabled": true,
+      "adminEmails": [
+        "travel@sn.test"
+      ],
+      "options": {
+        "edits": true,
+        "split": true
+      }
+    },
+    "completion": "ALL_SERVICES_BOOKED",
+    "leadersMayDecide": "OVERRIDE_WITH_REASON",
+    "requestOnlyMode": true,
+    "steps": [
+      {
+        "key": "rm",
+        "type": "REPORTING_MANAGER",
+        "role": "WATCHER",
+        "status": "SKIPPED",
+        "assignees": [],
+        "resolvedVia": "NONE",
+        "fallbackReason": "NO_REPORTING_MANAGER",
+        "routingNote": "Skipped: no reporting manager set",
+        "watcherEvents": [
+          "submitted",
+          "approved",
+          "declined",
+          "sent_to_plumtrips",
+          "booking_done",
+          "withdrawn",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "pl",
+        "type": "PROJECT_LEAD",
+        "role": "APPROVER",
+        "status": "PENDING",
+        "assignees": [
+          "Bharat Default <bharat@sn.test>"
+        ],
+        "resolvedVia": "FALLBACK_DEFAULT_APPROVER",
+        "fallbackReason": "NO_PROJECT_LEAD",
+        "routingNote": "Routed to fallback: no project lead on the traveller profile",
+        "watcherEvents": []
+      }
+    ]
+  }
+}

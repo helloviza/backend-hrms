@@ -46,6 +46,8 @@
 //   pendingApprover approval workflow only: the approver the request was
 //                  waiting on when it was withdrawn or cancelled before a
 //                  decision (managerEmail); nobody once it was decided
+//   reportingManager approval workflow only: the people on a WATCHING
+//                  reporting-manager step, whatever events that step lists
 
 export type EmailRole =
   | "requester"
@@ -60,7 +62,8 @@ export type EmailRole =
   | "travelAdmins"
   | "deskAdmins"
   | "closureWatchers"
-  | "pendingApprover";
+  | "pendingApprover"
+  | "reportingManager";
 
 export type LinkType = "decision-request" | "decision-proposal" | "login" | "staff-login" | "none";
 
@@ -239,6 +242,26 @@ export const APPROVAL_EMAIL_MAP = {
     template: "workflowFyiHtml",
     subject: "FYI: {requester}'s travel request {state} — {code}",
     notes: "No decision links: a watcher can view the request but never decide it (in-app or by link).",
+  },
+  request_passed_to_lead: {
+    label: "Approval needed (passed to another project lead)",
+    flows: BOTH,
+    trigger: "Approval workflow with workspace projects: the project lead the request waits on (or a Workspace Leader) passes it to another lead of the same project",
+    to: ["approver"], cc: [], exclude: ["requester"], excludeActor: false,
+    replyTo: "desk", audience: "customer", perRecipient: true, link: "decision-request",
+    template: "approverRequestHtml",
+    subject: "Approval Needed — {customer} ({code})",
+    notes: "cstep-config-audit §8. The new lead gets their own step-bound decision links; the previous lead's links stop working (they are no longer the step's approver). Says who passed it on and why.",
+  },
+  request_passed_fyi: {
+    label: "Passed to another project lead (requester, reporting manager)",
+    flows: BOTH,
+    trigger: "Approval workflow with workspace projects: a request is passed to another lead of its project",
+    to: ["requester", "reportingManager"], cc: [], exclude: [], excludeActor: true,
+    replyTo: "desk", audience: "customer", perRecipient: false, link: "login",
+    template: "workflowFyiHtml",
+    subject: "Passed to another project lead — {requester}'s travel request — {code}",
+    notes: "cstep-config-audit §8. No decision links. The reporting manager is the reporting-manager watcher step, whatever events it lists.",
   },
   request_travel_admin_fyi: {
     label: "Request approved (client travel admins)",
@@ -497,6 +520,7 @@ export const ROLE_LABEL: Record<EmailRole, string> = {
   deskAdmins: "Client travel admins on the request's travel desk (approval workflow)",
   closureWatchers: "Watchers whose step lists booking_done (approval workflow, e.g. the reporting manager)",
   pendingApprover: "The approver it was waiting on (approval workflow, withdrawn / cancelled before a decision)",
+  reportingManager: "The requester's reporting manager (approval workflow, the reporting-manager watcher step)",
 };
 
 /** The five people/mailboxes the per-role tables are written for. */
@@ -506,6 +530,6 @@ export const ROLE_VIEWS: Array<{ title: string; roles: EmailRole[] }> = [
   { title: "Workspace Leader", roles: ["leaders", "deciders", "asker"] },
   { title: "Assigned ops agent", roles: ["agent", "proposalStaff"] },
   { title: "Ops desk (ops@plumtrips.com)", roles: ["desk"] },
-  { title: "Watcher (approval workflow)", roles: ["watchers", "closureWatchers"] },
+  { title: "Watcher (approval workflow)", roles: ["watchers", "closureWatchers", "reportingManager"] },
   { title: "Client travel admin (approval workflow)", roles: ["travelAdmins", "deskAdmins"] },
 ];

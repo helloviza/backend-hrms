@@ -108,6 +108,14 @@ async function resolveRole(role: EmailRole, spec: EmailEventSpec, ctx: EmailCtx,
     case "pendingApprover":
       out = hasWorkflow(ar) && ctx.wasPending ? [norm(ar.managerEmail)] : [];
       break;
+    case "reportingManager":
+      // The reporting-manager watcher step's people (§8 pass to another lead), whatever events it lists.
+      out = hasWorkflow(ar)
+        ? (ar.workflow.steps || [])
+            .filter((s: AnyObj) => s?.type === "REPORTING_MANAGER" && s?.role === "WATCHER" && s?.status === "WATCHING")
+            .flatMap((s: AnyObj) => (s.assignees || []).map((a: AnyObj) => a?.email))
+        : [];
+      break;
   }
   out = out.map(norm).filter(Boolean);
   cache.set(key, out);

@@ -32,7 +32,11 @@ export const REMINDER_WINDOW_MS = (MAX_REMINDERS + 1) * REMINDER_EVERY_MS;
 const MIN_GAP_MS = 23 * 3600_000;
 
 // step_approved: an approval workflow moved to its next approver step — that step's clock starts now.
-const REQUEST_SINCE_ACTIONS = new Set(["submitted", "resubmitted", "clarification_replied", "step_approved", "email_step_approved"]);
+// passed_to_lead: §8 — the new project lead's clock starts when it reaches them.
+const REQUEST_SINCE_ACTIONS = new Set([
+  "submitted", "resubmitted", "clarification_replied", "step_approved", "email_step_approved",
+  "passed_to_lead", "email_passed_to_lead", "whatsapp_passed_to_lead",
+]);
 
 function latestAt(history: any[], match: (action: string) => boolean): Date | null {
   let best: Date | null = null;

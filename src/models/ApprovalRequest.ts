@@ -139,6 +139,16 @@ export interface ApprovalHistoryItem {
   bookingRef?: string;
 }
 
+export interface RequestProject {
+  projectId: Schema.Types.ObjectId | string;
+  code: string;
+  name: string;
+  /** The project's lead the request is with now (chosen on the form, or passed to). Empty = none chosen. */
+  leadUserId: string;
+  leadName: string;
+  leadLocation: string;
+}
+
 export interface ApprovalRequestDocument extends Document {
   ticketId?: string;
 
@@ -188,6 +198,12 @@ export interface ApprovalRequestDocument extends Document {
   meta?: any;
   /** Approval-workflow snapshot (services/approvalWorkflow/engine.ts WorkflowSnapshot); absent = today's routing. */
   workflow?: any;
+  /**
+   * The workspace project picked on the form (docs/audits/cstep-config-audit.md §8),
+   * a snapshot: a later rename never rewrites it. Locked after submit; the lead
+   * changes only through "Pass to another lead". Absent = no project.
+   */
+  project?: RequestProject;
 
   // pricing (admin write; viewer sanitization happens in routes)
   bookingAmount?: number; // customer-facing amount
@@ -526,6 +542,20 @@ const ApprovalRequestSchema = new Schema<ApprovalRequestDocument>(
     // workspace has a workflow in force (services/approvalWorkflow/). Absent on
     // every other request — absent = today's routing.
     workflow: { type: Schema.Types.Mixed, default: undefined },
+    project: {
+      type: new Schema(
+        {
+          projectId: { type: Schema.Types.ObjectId, ref: "WorkspaceProject", required: true },
+          code: { type: String, default: "" },
+          name: { type: String, default: "" },
+          leadUserId: { type: String, default: "" },
+          leadName: { type: String, default: "" },
+          leadLocation: { type: String, default: "" },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
 
     // pricing
     bookingAmount: { type: Number },
@@ -675,6 +705,7 @@ ApprovalRequestSchema.index({ workspaceId: 1, status: 1, updatedAt: -1 });
 // requests raised under a workflow carry them.
 ApprovalRequestSchema.index({ "workflow.pendingEmails": 1 }, { sparse: true });
 ApprovalRequestSchema.index({ "workflow.watcherEmails": 1 }, { sparse: true });
+ApprovalRequestSchema.index({ "project.projectId": 1 }, { sparse: true });
 
 const ApprovalRequest: Model<ApprovalRequestDocument> =
   mongoose.models.ApprovalRequest ||

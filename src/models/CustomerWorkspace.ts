@@ -49,6 +49,13 @@ export interface WorkspaceFeatures {
   // false; not in any plan preset — Workspace Manager toggle only. Plumtrips
   // staff can prepare a policy from Admin → Travel Policy while it is off.
   travelPolicyEnabled?: boolean;
+  // Workspace projects (docs/audits/cstep-config-audit.md §8): the client
+  // portal's Projects tab + /api/workspace/projects for the Workspace Leader.
+  // SCHEMA DEFAULT false; Workspace Manager toggle only. Plumtrips staff manage
+  // any workspace's projects from Admin → Projects whatever this says, and the
+  // request form offers a workspace's projects whenever its published
+  // workflow asks for one (project.mode) — this switch is client editing only.
+  projectsEnabled?: boolean;
   // Partner revenue share dashboard (/api/my-bookings/revenue). SCHEMA
   // DEFAULT false; set only by routes/admin.partnerRevenue.ts when a partner
   // config is saved (= its `enabled`) or removed (false).
@@ -389,6 +396,7 @@ const CustomerWorkspaceSchema = new Schema<CustomerWorkspaceDocument>(
         // Plumtrips Rewards client view — visibility only, see the interface.
         loyaltyRewardsEnabled: { type: Boolean, default: false },
         travelPolicyEnabled: { type: Boolean, default: false },
+        projectsEnabled: { type: Boolean, default: false },
         // Approval live-search prices — see the interface.
         approvalFlightPricesEnabled: { type: Boolean, default: false },
         approvalHotelPricesEnabled: { type: Boolean, default: false },

@@ -77,6 +77,7 @@ const StepSchema = new Schema(
     fallbackUserId: { type: String, default: null },
     samePersonRule: { type: String, enum: ["AUTO_PASS", "ASK_AGAIN"], default: "AUTO_PASS" },
     selfRule: { type: String, enum: ["SKIP", "NEXT_IN_LINE", "REFUSE"], default: "NEXT_IN_LINE" },
+    leadSource: { type: String, enum: ["PROFILE", "REQUEST_THEN_PROFILE"], default: "PROFILE" },
     watcherEvents: { type: [String], default: [] },
     reminders: { afterHours: { type: [Number], default: [] } },
   },
@@ -98,6 +99,9 @@ const ApprovalWorkflowVersionSchema = new Schema<IApprovalWorkflowVersion>(
     purpose: {
       required: { type: Boolean, default: false },
       options: { type: [String], default: [] },
+    },
+    project: {
+      mode: { type: String, enum: ["OFF", "OPTIONAL", "REQUIRED"], default: "OFF" },
     },
     completion: { type: String, enum: ["FIRST_BOOKING", "ALL_SERVICES_BOOKED"], default: "FIRST_BOOKING" },
     leadersMayDecide: { type: String, enum: ["ALLOW", "DENY", "OVERRIDE_WITH_REASON"], default: "ALLOW" },

@@ -57,6 +57,7 @@ export const EVENT_ACTIONS: Partial<Record<ApprovalEmailEvent | string, RequestA
   request_resent: ["approve", "decline", "clarify"],
   request_resubmitted: ["approve", "decline", "clarify"],
   request_reminder: ["approve", "decline", "clarify"],
+  request_passed_to_lead: ["approve", "decline", "clarify"],
   clarification_answered: ["approve", "decline", "clarify"],
   clarification_asked: ["answer"],
   request_watcher_fyi: ["acknowledge"],
