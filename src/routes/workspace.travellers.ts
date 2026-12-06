@@ -462,9 +462,12 @@ async function ensureRequesterMayCreateSelf(
   workspaceId: any,
   member: any | null,
   userId: string,
+  forSelf = false,
 ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   if (!member) return { ok: true }; // SUPERADMIN
-  if (normalizeRole(member.role) !== "REQUESTER") return { ok: true };
+  // A REQUESTER only ever creates themselves. Any other role is held to the
+  // same once-only rule when the create is for themselves (audit §27).
+  if (normalizeRole(member.role) !== "REQUESTER" && !forSelf) return { ok: true };
 
   const existing = await TravellerProfile.findOne({
     workspaceId,
@@ -482,6 +485,35 @@ async function ensureRequesterMayCreateSelf(
     };
   }
   return { ok: true };
+}
+
+/**
+ * The signed-in login's own email: the User record's, falling back to the
+ * session's. A self profile takes this as its Work Email (audit §27), so the
+ * profile, the login and the member row name the same address.
+ */
+async function loginEmailOf(req: any, uid: string): Promise<string> {
+  if (uid && mongoose.isValidObjectId(uid)) {
+    const u: any = await User.findById(uid).select("email").lean();
+    const e = normalizeEmail(u?.email);
+    if (e) return e;
+  }
+  return normalizeEmail(req.user?.email);
+}
+
+/**
+ * An empty Work Email is filled once, and only from the login the profile is
+ * linked to (claimedBy). Never from a request body: an email typed on an edit
+ * would be the login-provisioning side effect the edit lock exists to stop.
+ * Returns true when it set one (the caller saves).
+ */
+async function fillEmailFromLinkedLogin(traveller: any): Promise<boolean> {
+  if (normalizeEmail(traveller?.email) || !traveller?.claimedBy) return false;
+  const u: any = await User.findById(traveller.claimedBy).select("email").lean();
+  const e = normalizeEmail(u?.email);
+  if (!e) return false;
+  traveller.email = e;
+  return true;
 }
 
 /**
@@ -1502,7 +1534,12 @@ router.get("/", async (req: any, res: any) => {
     // isClaimable, then stripped before the response row is built — the
     // caller sees only the derived booleans, never the raw ownership ids.
     const docs = await TravellerProfile.find(filter)
-      .select("travelerId firstName middleName lastName email mobile dob nationality passportNo createdBy linkedMemberId departmentId tourApproverId officialUserId financeUserId")
+      .select(
+        "travelerId firstName middleName lastName email mobile dob nationality passportNo createdBy linkedMemberId claimedBy departmentId tourApproverId officialUserId financeUserId " +
+          // Columns picker (audit §27): org facts and a few profile fields a
+          // leader can switch on. Names are resolved below; ids never leave.
+          "reportingManagerId projectLeadId designationId employeeId gender passportExpiry costCenterId workLocation homeAirport",
+      )
       .sort({ firstName: 1, lastName: 1 })
       .limit(100)
       .lean();
@@ -1517,6 +1554,30 @@ router.get("/", async (req: any, res: any) => {
       for (const d of depts as any[]) deptNameById.set(String(d._id), d.name);
     }
 
+    // Reporting manager / project lead names (User ids in this workspace, the
+    // same lookup as the dossier's describeReportingManager) and designation
+    // names — looked up by id AND workspaceId, like departments.
+    const personIds = [
+      ...new Set(
+        (docs as any[]).flatMap((d) => [d.reportingManagerId, d.projectLeadId]).filter(Boolean).map(String),
+      ),
+    ];
+    const personNameById = new Map<string, string>();
+    if (personIds.length) {
+      const people = await User.find({ _id: { $in: personIds }, workspaceId }).select("_id firstName lastName name email").lean();
+      for (const u of people as any[]) {
+        const name = u.name || [u.firstName, u.lastName].filter(Boolean).join(" ").trim() || u.email || "";
+        if (name) personNameById.set(String(u._id), name);
+      }
+    }
+    const desigIds = [...new Set((docs as any[]).map((d) => d.designationId).filter(Boolean).map(String))];
+    const desigNameById = new Map<string, string>();
+    if (desigIds.length) {
+      const ds = await Designation.find({ _id: { $in: desigIds }, workspaceId }).select("_id name").lean();
+      for (const d of ds as any[]) desigNameById.set(String(d._id), d.name);
+    }
+    const nameOf = (id: any) => (id ? personNameById.get(String(id)) ?? null : null);
+
     const travellers = (docs as any[]).map((d) => ({
       _id: d._id,
       travelerId: d.travelerId,
@@ -1530,8 +1591,19 @@ router.get("/", async (req: any, res: any) => {
       passportMasked: maskTailId(d.passportNo),
       departmentId: d.departmentId ? String(d.departmentId) : null,
       departmentName: d.departmentId ? deptNameById.get(String(d.departmentId)) ?? null : null,
+      reportingManagerName: nameOf(d.reportingManagerId),
+      projectLeadName: nameOf(d.projectLeadId),
+      designationName: d.designationId ? desigNameById.get(String(d.designationId)) ?? null : null,
+      employeeId: d.employeeId || null,
+      gender: d.gender || null,
+      passportExpiry: d.passportExpiry || null,
+      costCenterId: d.costCenterId || null,
+      workLocation: d.workLocation || null,
+      homeAirport: d.homeAirport || null,
       canManage: ensureTravellerWriteAccess(uid, member, approverCanManage, d, "edit").ok,
       isClaimable: canClaimTraveller(actorEmail, member?._id, d),
+      // Linked to a login (audit §27). A boolean only — never the login id.
+      isLinked: !!d.claimedBy,
       // CSTEP Phase 5 (+ three-person mapping addition) — not sensitive (org
       // routing facts, not PII); the controls to CHANGE these stay
       // isCstepAdmin-gated on the dedicated PATCH /:id/tour-approver route
@@ -1544,6 +1616,11 @@ router.get("/", async (req: any, res: any) => {
     const capabilities = {
       canCreate: ensureTravellerWriteAccess(uid, member, approverCanManage, null, "create").ok,
       canBulkImport: ensureTravellerWriteAccess(uid, member, approverCanManage, null, "bulk").ok,
+      // "Link to login" — the same gate PATCH /:id/link-member applies.
+      canLinkLogin: await mayLinkLogins(req, member),
+      // The Project Lead column is offered only where the approval workflow
+      // routes by project lead, or a profile already has one (as the form).
+      showProjectLead: (docs as any[]).some((d) => d.projectLeadId) || (await projectLeadInUse(workspaceId)),
     };
 
     res.json({ ok: true, travellers, capabilities });
@@ -1632,7 +1709,7 @@ router.get("/me", async (req: any, res: any) => {
     // with no claimed profile is exactly who that branch exists for; asking
     // the same gate POST / will apply means the button never appears where
     // the create would be refused.
-    const selfCreateGate = await ensureRequesterMayCreateSelf(workspaceId, member, uid);
+    const selfCreateGate = await ensureRequesterMayCreateSelf(workspaceId, member, uid, true);
     const capabilities = {
       canCreateSelf:
         selfCreateGate.ok &&
@@ -1641,7 +1718,17 @@ router.get("/me", async (req: any, res: any) => {
 
     const result = await resolveMyTravellerProfiles(workspaceId, uid);
     if (!result.resolved) {
-      return res.json({ ok: true, ...result, capabilities, identityCapture: identityCaptureState() });
+      return res.json({
+        ok: true,
+        ...result,
+        capabilities,
+        identityCapture: identityCaptureState(),
+        // My Profile's set-up form (audit §27): what this role may set at
+        // create — the same list POST / checks — and the Work Email the
+        // server will give the profile, shown read-only.
+        createEditableFields: [...editableFieldsForRole(member, approverCanManage), ...CREATE_ONLY_SELF_SETTABLE],
+        loginEmail: member ? await loginEmailOf(req, uid) : "",
+      });
     }
 
     // resolveMyTravellerProfiles returns the identity-shaped projection.
@@ -2048,6 +2135,71 @@ function isWorkspaceLeaderActor(req: any, member: any | null): boolean {
   return normalizeRole(member.role) === "WORKSPACE_LEADER";
 }
 
+/**
+ * Who may link a traveller profile to a login: a Workspace Leader (SUPERADMIN
+ * included) or a staff member with the visa-ops write grant. One function for
+ * the route, the candidate list and the list's capability flag (audit §27).
+ */
+async function mayLinkLogins(req: any, member: any | null): Promise<boolean> {
+  if (isWorkspaceLeaderActor(req, member)) return true;
+  return actorHasVisaOpsWriteGrant(req);
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+ * GET /link-candidates — the people a profile can be linked to: this
+ * company's active members who have a login. Feeds the Travellers list's
+ * "Link to login" control (audit §27). Same gate as PATCH /:id/link-member.
+ * Registered ahead of GET /:id (one path segment, same method).
+ * ───────────────────────────────────────────────────────────────────── */
+router.get("/link-candidates", async (req: any, res: any) => {
+  try {
+    const gate = await requireActiveMember(req, res);
+    if (!gate) return;
+    if (!requireWorkspaceContext(req, res)) return;
+    if (!(await mayLinkLogins(req, gate.member))) {
+      return res.status(403).json({ error: "Only a workspace leader or visa ops can link a traveller to a login" });
+    }
+    const workspaceId = req.workspaceObjectId;
+    const customerId = String(req.workspace?.customerId || "");
+    const members: any[] = await CustomerMember.find({ customerId, isActive: true })
+      .select("_id email name travelerId")
+      .sort({ name: 1, email: 1 })
+      .limit(500)
+      .lean();
+    const emails = members.map((m) => normalizeEmail(m.email)).filter(Boolean);
+    const users: any[] = emails.length
+      ? await User.find({ email: { $in: emails } }).select("_id email name firstName lastName").lean()
+      : [];
+    const userByEmail = new Map(users.map((u) => [normalizeEmail(u.email), u]));
+    const claimed = new Set(
+      (
+        await TravellerProfile.find({ workspaceId, isActive: true, claimedBy: { $in: users.map((u) => u._id) } })
+          .select("claimedBy")
+          .lean()
+      ).map((p: any) => String(p.claimedBy)),
+    );
+    const candidates = members
+      .map((m) => {
+        const u = userByEmail.get(normalizeEmail(m.email));
+        if (!u) return null;
+        const name = normStr(m.name) || [u.firstName, u.lastName].filter(Boolean).join(" ") || normStr(u.name);
+        return {
+          memberId: String(m._id),
+          name,
+          email: normalizeEmail(m.email),
+          travelerId: m.travelerId || null,
+          hasProfile: claimed.has(String(u._id)),
+        };
+      })
+      .filter(Boolean);
+    res.set("Cache-Control", "no-store");
+    res.json({ ok: true, candidates });
+  } catch (err: any) {
+    console.error("[workspace.travellers GET link-candidates]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 /** Gate + workspace context for every department WRITE route. */
 async function requireDepartmentManager(
   req: any,
@@ -2380,17 +2532,31 @@ router.post("/", async (req: any, res: any) => {
     const workspaceId = req.workspaceObjectId;
     const customerId = req.workspace?.customerId;
     const role = normalizeRole(member?.role);
+    const body = req.body || {};
+
+    // SELF CREATE (audit §27): a profile someone makes for themselves, in any
+    // role. A REQUESTER can only ever create themselves; anyone else is
+    // creating themselves when My Profile's set-up says so (forSelf) or the
+    // Work Email typed is their own login's. A self profile is linked to the
+    // login, takes the login's email and the member's traveller id, and there
+    // is only one per person.
+    const loginEmail = member ? await loginEmailOf(req, uid) : "";
+    const typedEmail = normalizeEmail(body.email);
+    const isSelfCreate =
+      !!member &&
+      (role === "REQUESTER" || body.forSelf === true || (!!typedEmail && !!loginEmail && typedEmail === loginEmail));
+    delete body.forSelf;
 
     // ACT-FOR CONTROL 2 — a REQUESTER may only create themselves, and only
-    // once. Checked before any validation or the travelerId mint, so a
-    // refused create consumes nothing.
-    const selfGate = await ensureRequesterMayCreateSelf(workspaceId, member, uid);
+    // once; so may anyone creating themselves. Checked before any validation
+    // or the travelerId mint, so a refused create consumes nothing.
+    const selfGate = await ensureRequesterMayCreateSelf(workspaceId, member, uid, isSelfCreate);
     if (!selfGate.ok) {
       return res.status((selfGate as any).status).json({ error: (selfGate as any).error });
     }
     const isRequesterSelfCreate = !!member && role === "REQUESTER";
-
-    const body = req.body || {};
+    // The self profile's Work Email is the login's, whatever the form sent.
+    if (isSelfCreate && loginEmail) body.email = loginEmail;
     const firstName = normStr(body.firstName);
     const lastName = normStr(body.lastName);
     if (!firstName || !lastName) {
@@ -2468,7 +2634,7 @@ router.post("/", async (req: any, res: any) => {
         workspaceId,
         customerId,
         email: body.email,
-        linkedMemberId: linkedMemberId || (isRequesterSelfCreate ? member?._id : undefined),
+        linkedMemberId: linkedMemberId || (isSelfCreate ? member?._id : undefined),
       });
     if (cstepWs) {
       travelerId = normalizeEmployeeId(body.employeeId);
@@ -2568,7 +2734,11 @@ router.post("/", async (req: any, res: any) => {
     // record they themselves are creating. linkedMemberId is set to their
     // own member row for the same reason the existing self-link branch
     // allows it — asserting a profile is your own is always safe.
-    if (isRequesterSelfCreate) {
+    //
+    // Since audit §27 this covers every role's self create, not only a
+    // REQUESTER's: a Workspace Leader or approver setting up My Profile was
+    // left with an unlinked, email-less profile and a second traveller id.
+    if (isSelfCreate) {
       traveller.claimedBy = uid as any;
       traveller.claimedAt = new Date();
       if (!traveller.linkedMemberId) traveller.linkedMemberId = member._id;
@@ -2581,7 +2751,9 @@ router.post("/", async (req: any, res: any) => {
     // exact TravellerProfile just created, not an email search).
     let loginNote: string | undefined;
     let signInAccess: false | undefined;
-    if (traveller.email) {
+    // A self profile is already linked to the login it was made from: no
+    // login to find or create, and no invite.
+    if (traveller.email && !isSelfCreate) {
       const login = await ensureCstepTravellerLogin({
         email: traveller.email,
         name: [traveller.firstName, traveller.lastName].filter(Boolean).join(" "),
@@ -2680,6 +2852,11 @@ router.put("/:id", async (req: any, res: any) => {
         cstepEmployeeId = next;
       }
     }
+
+    // ONE EXCEPTION (audit §27): an EMPTY Work Email on a profile linked to a
+    // login is filled from that login — once, never from the body. The login
+    // already exists, so nothing is provisioned and nothing is sent.
+    await fillEmailFromLinkedLogin(traveller);
 
     // EMAIL IS NOT ACCEPTED HERE, for anyone. Not an allowlist omission —
     // the assignment is gone. See the SELF_EDITABLE_FIELDS block's note and
@@ -4016,7 +4193,7 @@ router.patch("/:id/link-member", async (req: any, res: any) => {
       customerId: String(customerId),
       isActive: true,
     })
-      .select("_id email name")
+      .select("_id email name travelerId")
       .lean();
     if (!target) return res.status(404).json({ error: "Member not found in this workspace" });
 
@@ -4054,7 +4231,22 @@ router.patch("/:id/link-member", async (req: any, res: any) => {
     traveller.claimedBy = targetUser._id;
     traveller.claimedAt = new Date();
     traveller.linkedMemberId = target._id;
+    // Audit §27: the link also gives the profile the login's email when it
+    // has none, and one traveller id for the person — the member's, unless
+    // another profile here holds it; a member with no id takes the profile's.
+    // Same rule as POST /:id/claim. CSTEP ids are employee ids: untouched.
+    // The login was found by the member's email just above, so that is the
+    // linked login's address.
+    if (!normalizeEmail(traveller.email) && normalizeEmail(target.email)) traveller.email = normalizeEmail(target.email);
+    if (!(await isCstepWorkspace(workspaceId))) {
+      const own = String(target.travelerId || "");
+      if (own && own !== traveller.travelerId) {
+        const held = await TravellerProfile.exists({ workspaceId, travelerId: own, _id: { $ne: traveller._id } });
+        if (!held) traveller.travelerId = own;
+      }
+    }
     await traveller.save();
+    if (!target.travelerId) await ensureMemberTravellerId(target._id, { keepBlankInCstep: true });
 
     identityLogger.info("visa.identity.link_member.linked", {
       actorUserId: actorUserId(req),

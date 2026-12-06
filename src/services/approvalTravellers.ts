@@ -12,6 +12,11 @@
 //                   TravellerProfile, CustomerMember, User or any other
 //                   collection, and the company travellers list is never read.
 //
+// fillSelfTravellerGaps (audit §27) is the one write: the request form's
+// inline fields for what the owner's OWN profile is missing (date of birth,
+// nationality, passport number and expiry, phone). It fills empty fields
+// only, on the profile claimed by the caller, never anyone else's.
+//
 // The only TravellerProfile read is resolveMyTravellerProfiles — claimedBy ===
 // the owner — the same strict resolve the My Profile tab uses.
 
@@ -19,6 +24,7 @@ import crypto from "crypto";
 import TravellerProfile from "../models/TravellerProfile.js";
 import { resolveMyTravellerProfiles } from "./travellerIdentity.service.js";
 import { maskTailId } from "../utils/piiMask.js";
+import { normaliseToIso2 } from "../utils/countryCodes.js";
 
 export type TravellerKind = "self" | "manual";
 
@@ -98,6 +104,106 @@ export async function loadSelfTraveller(workspaceId: any, userId: string): Promi
     missing: SELF_ALWAYS.filter((k) => !(traveller as any)[k]),
     missingInternational: INTERNATIONAL.filter((k) => !(traveller as any)[k]),
   };
+}
+
+/**
+ * The fields the self-traveller check can ask for (approvalItemRules
+ * travellerIssues): date of birth (flights, hotels, visas, cabs), nationality,
+ * passport number and expiry (international), phone (eSIM, when there is no
+ * email). First and last name are required on every profile, so never missing.
+ */
+export const SELF_FILLABLE_FIELDS = ["dob", "nationality", "passportNumber", "passportExpiry", "phone"] as const;
+export type SelfFillableField = (typeof SELF_FILLABLE_FIELDS)[number];
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+function validIsoDate(v: string): boolean {
+  if (!ISO_DATE.test(v)) return false;
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
+
+/**
+ * Fill what the caller's OWN profile is missing, from the request form
+ * (audit §27). Only empty fields are written — a value already on the profile
+ * is kept (changing it is My Profile's job, with its own rules). Only the
+ * profile claimed by this login is ever touched.
+ *
+ * Returns the fields written. Throws TravellerError: 409 SELF_PROFILE_NONE /
+ * SELF_PROFILE_DUPLICATE when there is no single own profile, 400
+ * SELF_FILL_INVALID naming the field when a value is not usable.
+ */
+export async function fillSelfTravellerGaps(
+  workspaceId: any,
+  userId: string,
+  input: Record<string, any>,
+  today: string,
+): Promise<{ filled: SelfFillableField[] }> {
+  const resolved: any = workspaceId && userId ? await resolveMyTravellerProfiles(workspaceId, userId) : { resolved: false, reason: "none" };
+  if (!resolved.resolved) {
+    const e = new TravellerError(
+      resolved.reason === "duplicate_claims" ? "SELF_PROFILE_DUPLICATE" : "SELF_PROFILE_NONE",
+      resolved.reason === "duplicate_claims"
+        ? "More than one traveller profile is linked to your login. Ask your workspace leader to fix this."
+        : "Your traveller profile isn't set up yet. Set it up in My Profile.",
+    );
+    e.status = 409;
+    throw e;
+  }
+  const p: any = await TravellerProfile.findOne({ _id: resolved.traveller.id, workspaceId, claimedBy: userId })
+    .select("dob nationality passportNo passportExpiry mobile mobileCountryCode email")
+    .lean();
+  if (!p) {
+    const e = new TravellerError("SELF_PROFILE_NONE", "Your traveller profile isn't set up yet. Set it up in My Profile.");
+    e.status = 409;
+    throw e;
+  }
+
+  const bad = (field: string, message: string) => new TravellerError("SELF_FILL_INVALID", message, [field]);
+  const set: Record<string, any> = {};
+  const filled: SelfFillableField[] = [];
+  const given = (k: SelfFillableField) => str(input?.[k], 60);
+
+  const dob = given("dob");
+  if (dob && !str(p.dob)) {
+    if (!validIsoDate(dob) || dob < "1900-01-01" || dob > today) throw bad("dob", "Enter a valid date of birth.");
+    set.dob = dob;
+    filled.push("dob");
+  }
+  const nationality = given("nationality");
+  if (nationality && !str(p.nationality)) {
+    const iso2 = normaliseToIso2(nationality);
+    if (!iso2) throw bad("nationality", "Choose your nationality from the list.");
+    set.nationality = iso2;
+    filled.push("nationality");
+  }
+  const passport = given("passportNumber").toUpperCase().replace(/\s+/g, "");
+  if (passport && !str(p.passportNo)) {
+    if (!/^[A-Z0-9]{5,20}$/.test(passport)) throw bad("passportNumber", "Enter the passport number as printed (letters and digits).");
+    set.passportNo = passport;
+    filled.push("passportNumber");
+  }
+  const expiry = given("passportExpiry");
+  if (expiry && !str(p.passportExpiry)) {
+    if (!validIsoDate(expiry)) throw bad("passportExpiry", "Enter a valid passport expiry date.");
+    set.passportExpiry = expiry;
+    filled.push("passportExpiry");
+  }
+  const phone = given("phone");
+  if (phone && !str(p.mobile)) {
+    const m = phone.match(/^\s*(\+\d{1,4})?[\s-]*([\d\s-]{6,20})\s*$/);
+    const digits = m ? m[2].replace(/\D/g, "") : "";
+    if (!m || digits.length < 6 || digits.length > 15) throw bad("phone", "Enter a valid phone number.");
+    set.mobile = digits;
+    if (m[1] && !str(p.mobileCountryCode)) set.mobileCountryCode = m[1];
+    filled.push("phone");
+  }
+
+  if (filled.length) {
+    // Conditional on the link still being this caller's: a profile re-linked
+    // meanwhile is not written.
+    await TravellerProfile.updateOne({ _id: p._id, workspaceId, claimedBy: userId }, { $set: { ...set, updatedBy: userId } });
+  }
+  return { filled };
 }
 
 /** Every passport stored on these cart items, for restoring masked round-trips. */

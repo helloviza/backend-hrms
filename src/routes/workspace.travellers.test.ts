@@ -137,6 +137,22 @@ vi.mock("./customerUsers.js", () => ({
   isStaffPrivileged: () => false,
 }));
 
+// Audit §27: the routes read the signed-in login's email (a self profile
+// takes it), an empty email's linked login, and the visa-ops grant behind
+// "Link to login". No login and no grant unless a test says so.
+const userFindByIdMock = vi.fn(async () => null);
+vi.mock("../models/User.js", () => ({
+  default: {
+    findById: (...args: any[]) => ({ select: () => ({ lean: () => (userFindByIdMock as any)(...args) }) }),
+    findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }), lean: () => Promise.resolve(null) }),
+    find: () => ({ select: () => ({ lean: () => Promise.resolve([]) }) }),
+  },
+}));
+vi.mock("../models/UserPermission.js", () => ({
+  UserPermission: { findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }) }) },
+  hasAccess: () => false,
+}));
+
 const cwFindByIdMock = vi.fn();
 vi.mock("../models/CustomerWorkspace.js", () => ({
   default: {

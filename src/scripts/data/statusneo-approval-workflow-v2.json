@@ -7,6 +7,7 @@
     "required": true,
     "options": ["Client meeting", "Project-delivery", "Training", "Internal meeting", "Conference-event", "Other"]
   },
+  "project": { "mode": "REQUIRED" },
   "completion": "ALL_SERVICES_BOOKED",
   "leadersMayDecide": "OVERRIDE_WITH_REASON",
   "steps": [
@@ -25,6 +26,7 @@
       "phase": "REQUEST",
       "type": "PROJECT_LEAD",
       "role": "APPROVER",
+      "leadSource": "REQUEST_THEN_PROFILE",
       "decisionRule": "ANY",
       "fallback": "DEFAULT_APPROVER",
       "selfRule": "NEXT_IN_LINE",
@@ -33,8 +35,8 @@
   ],
   "groups": [],
   "email": {
-    "travelAdminEmails": [],
-    "sender": { "level": "A", "mode": "ACTOR", "displayName": "StatusNeo Travel via Plumtrips", "replyTo": "" },
+    "travelAdminEmails": ["bharat.bhardwaj@statusneo.com"],
+    "sender": { "level": "A", "mode": "ACTOR", "displayName": "StatusNeo Travel via Plumtrips", "replyTo": "bharat.bhardwaj@statusneo.com" },
     "events": {}
   },
   "channels": { "email": true, "whatsapp": false },

@@ -29,6 +29,7 @@ import type { PolicyActor } from "../../models/TravelPolicyVersion.js";
 import { employeeIdProblem, isCstepWorkspace, normalizeEmployeeId } from "../cstepTravellerIds.js";
 import { assignNewProfileTravellerId } from "../../utils/travelerId.js";
 import { normalizeEmail } from "../../utils/travellerMatch.js";
+import { linkProfileEmailToExistingLoginSafe } from "../travellerProfileLink.js";
 import { cellToString, normalizeHeader } from "../../utils/sheetImport.js";
 import logger from "../../utils/logger.js";
 import { TravelPolicyError, appendAudit } from "../travelPolicy.service.js";
@@ -424,6 +425,17 @@ export async function applyImport(workspaceId: Oid, actor: PolicyActor, rawRows:
         }
         created++;
         audit.push({ category: "TRAVELLER", field: r.travellerName, from: null, to: r.changes.map((c) => `${c.field}: ${c.to}`).join(" · ") });
+      }
+      // Audit §27: a profile that just got an email is linked to the login
+      // that already exists for it (no login is made, nothing is sent). CSTEP
+      // is skipped inside: its travellers get their login when added.
+      if (set.email) {
+        await linkProfileEmailToExistingLoginSafe({
+          workspaceId,
+          customerId: ws?.customerId ? String(ws.customerId) : undefined,
+          email: set.email,
+          where: "travelPolicy:travellerImport",
+        });
       }
     } catch (err: any) {
       logger.warn("[travelPolicy] traveller import row failed", { row: r.rowNumber, message: err?.message });

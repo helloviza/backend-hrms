@@ -83,9 +83,11 @@ import {
   cartHasOptionRefs,
   SelectionError,
 } from "../services/approvalSearch/cartSelections.js";
+import { todayIST } from "../services/approvalItemRules.js";
 import {
   prepareCartTravellers,
   loadSelfTraveller,
+  fillSelfTravellerGaps,
   TravellerError,
 } from "../services/approvalTravellers.js";
 import { checkCartItems, CartItemError } from "../services/approvalCartItems.js";
@@ -825,6 +827,27 @@ router.get("/self-traveller", requireAuth, requireWorkspace, async (req: AnyObj,
       traveller: result.traveller ? forViewer(result.traveller, req) : null,
     });
   } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * PATCH /api/approvals/self-traveller — the request form's inline fields
+ * (audit §27): fills what the caller's OWN profile is missing (date of birth,
+ * nationality, passport number and expiry, phone). Empty fields only; the
+ * profile claimed by this login only. Returns the refreshed "You" card.
+ */
+router.patch("/self-traveller", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
+  try {
+    const sub = String(req.user?.sub || req.user?._id || "");
+    const { filled } = await fillSelfTravellerGaps(req.workspaceObjectId, sub, req.body || {}, todayIST());
+    const result = await loadSelfTraveller(req.workspaceObjectId, sub);
+    setNoStore(res);
+    res.json({ ok: true, filled, ...result, traveller: result.traveller ? forViewer(result.traveller, req) : null });
+  } catch (err: any) {
+    if (err instanceof TravellerError) {
+      return res.status(err.status || 400).json({ ok: false, code: err.code, message: err.message, ...(err.missing ? { field: err.missing[0] } : {}) });
+    }
     next(err);
   }
 });

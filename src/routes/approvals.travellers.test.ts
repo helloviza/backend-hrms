@@ -243,6 +243,84 @@ describe("incomplete own profile blocks submit while self is included", () => {
   });
 });
 
+describe("the request form fills gaps in your own profile (audit §27)", () => {
+  const fill = (who: Who, body: any, wsId: any = WS_DIRECT) =>
+    as(request(app).patch("/api/approvals/self-traveller"), who, wsId).send(body);
+  const mine = async () => (await col("travellerprofiles").findOne({ claimedBy: new mongoose.Types.ObjectId(REQUESTER.sub) })) as any;
+
+  it("date of birth missing: filled from the form, then the request submits with it", async () => {
+    await col("travellerprofiles").updateOne({}, { $unset: { dob: "" } });
+    const blocked = await submit(REQUESTER, [{ kind: "self" }], { scope: "domestic" });
+    expect(blocked.body.missing).toEqual(["dob"]);
+
+    const r = await fill(REQUESTER, { dob: "1991-07-15" });
+    expect(r.status).toBe(200);
+    expect(r.body.filled).toEqual(["dob"]);
+    expect(r.body.missing).toEqual([]);
+    expect((await mine()).dob).toBe("1991-07-15");
+    expect(String((await mine()).updatedBy)).toBe(REQUESTER.sub);
+
+    const ok = await submit(REQUESTER, [{ kind: "self" }], { scope: "domestic" });
+    expect(ok.status).toBe(200);
+    expect((await stored(ok.body.request._id))[0].dob).toBe("1991-07-15");
+  });
+
+  it("every field the self check can ask for: nationality, passport number + expiry, phone", async () => {
+    await col("travellerprofiles").updateOne({}, { $unset: { nationality: "", passportNo: "", passportExpiry: "", mobile: "", email: "" } });
+    const r = await fill(REQUESTER, { nationality: "India", passportNumber: "k 1234567", passportExpiry: "2032-02-29", phone: "+91 98111 22233" });
+    expect(r.status).toBe(200);
+    expect(r.body.filled).toEqual(["nationality", "passportNumber", "passportExpiry", "phone"]);
+    const p = await mine();
+    expect(p).toMatchObject({ nationality: "IN", passportNo: "K1234567", passportExpiry: "2032-02-29", mobile: "9811122233", mobileCountryCode: "+91" });
+    // Customers see the passport last 4 only, as on GET.
+    expect(r.body.traveller.passportNumber).toBe("****4567");
+    const ok = await submit(REQUESTER, [{ kind: "self" }]);
+    expect(ok.status).toBe(200);
+  });
+
+  it("never overwrites a value already on the profile", async () => {
+    const r = await fill(REQUESTER, { dob: "2000-01-01", passportNumber: "X0000000", nationality: "FR" });
+    expect(r.status).toBe(200);
+    expect(r.body.filled).toEqual([]);
+    expect(await mine()).toMatchObject({ dob: "1990-04-02", passportNo: PROFILE_PASSPORT, nationality: "Indian" });
+  });
+
+  it("refuses an unusable value, naming the field, and writes nothing", async () => {
+    await col("travellerprofiles").updateOne({}, { $unset: { dob: "", nationality: "" } });
+    for (const [body, field] of [
+      [{ dob: "2099-01-01" }, "dob"],
+      [{ dob: "15/07/1991" }, "dob"],
+      [{ nationality: "Atlantis" }, "nationality"],
+      [{ dob: "1991-07-15", passportNumber: "****4567" }, "passportNumber"],
+    ] as const) {
+      await col("travellerprofiles").updateOne({}, { $unset: { passportNo: "" } });
+      const r = await fill(REQUESTER, body);
+      expect([r.status, r.body.code, r.body.field]).toEqual([400, "SELF_FILL_INVALID", field]);
+    }
+    expect((await mine()).dob).toBeUndefined();
+  });
+
+  it("only your own profile: someone else's is never touched; no profile → 409", async () => {
+    // The approver has no profile here; the requester's (with gaps) must stay as it is.
+    await col("travellerprofiles").updateOne({}, { $unset: { dob: "" } });
+    const r = await fill(APPROVER_USER, { dob: "1980-01-01" });
+    expect([r.status, r.body.code]).toEqual([409, "SELF_PROFILE_NONE"]);
+    expect((await mine()).dob).toBeUndefined();
+    // A profile in another workspace is not this workspace's "you".
+    const other = await fill(REQUESTER, { dob: "1980-01-01" }, WS_FLOW);
+    expect([other.status, other.body.code]).toEqual([409, "SELF_PROFILE_NONE"]);
+    expect((await mine()).dob).toBeUndefined();
+  });
+
+  it("two linked profiles → 409, nothing written", async () => {
+    await col("travellerprofiles").updateOne({}, { $unset: { dob: "" } });
+    await col("travellerprofiles").insertOne(profileFor(REQUESTER, WS_DIRECT, { travelerId: "T-DUP", dob: undefined }) as any);
+    const r = await fill(REQUESTER, { dob: "1980-01-01" });
+    expect([r.status, r.body.code]).toEqual([409, "SELF_PROFILE_DUPLICATE"]);
+    expect(await col("travellerprofiles").countDocuments({ dob: "1980-01-01" })).toBe(0);
+  });
+});
+
 describe("at least one traveller", () => {
   it("refuses a request with no traveller", async () => {
     const r = await submit(REQUESTER, []);

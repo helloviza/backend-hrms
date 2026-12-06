@@ -22,6 +22,7 @@ import mongoose from "mongoose";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import CustomerMember from "../models/CustomerMember.js";
 import TravellerProfile from "../models/TravellerProfile.js";
+import User from "../models/User.js";
 import logger from "../utils/logger.js";
 
 const str = (v: any) => (v === null || v === undefined ? "" : String(v).trim());
@@ -111,6 +112,43 @@ export async function linkLoginToUnlinkedProfile(p: {
     where: p.where, workspaceId: String(workspaceId), email, userId: String(userId), profileId: String(profile._id),
   });
   return { linked: true, profileId: String(profile._id), travelerId: profileId };
+}
+
+/**
+ * The other direction (audit §27): a profile just got an email (Travel Policy
+ * traveller import) and a login for that email ALREADY exists in this
+ * company. Links them under the same rules as above (exactly one unlinked
+ * profile, a login that claims nothing, CSTEP skipped). Never creates a login
+ * and never sends anything.
+ *
+ * The login lookup is routes/customerUsers.ts findWorkspaceLogin's (email,
+ * officialEmail or personalEmail; this company or workspace), repeated here
+ * because that module imports this one.
+ */
+export async function linkProfileEmailToExistingLoginSafe(p: {
+  workspaceId: any;
+  customerId?: string;
+  email: string;
+  where: string;
+}): Promise<ProfileLinkResult | null> {
+  try {
+    const email = str(p.email).toLowerCase();
+    if (!email) return { linked: false, reason: "NO_PROFILE" };
+    const scope: any[] = [];
+    if (p.customerId) scope.push({ customerId: str(p.customerId) }, { businessId: str(p.customerId) });
+    if (p.workspaceId) scope.push({ workspaceId: p.workspaceId });
+    if (!scope.length) return { linked: false, reason: "NO_WORKSPACE" };
+    const login: any = await User.findOne({
+      $and: [{ $or: [{ email }, { officialEmail: email }, { personalEmail: email }] }, { $or: scope }],
+    })
+      .select("_id")
+      .lean();
+    if (!login?._id) return { linked: false, reason: "NO_PROFILE" };
+    return await linkLoginToUnlinkedProfile({ ...p, email, userId: login._id });
+  } catch (err: any) {
+    logger.error("[travellerLink] link from profile email failed", { where: p.where, email: p.email, error: err?.message });
+    return null;
+  }
 }
 
 /** The same, never failing the login it follows: an error is logged. */

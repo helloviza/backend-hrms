@@ -131,6 +131,15 @@ vi.mock("../models/CustomerMember.js", () => ({
   default: { findOne: (filter: any) => findOneish(() => members.query(filter)[0] ?? null) },
 }));
 
+// link-member gives a member with no traveller id the profile's (audit §27,
+// one id per person) — tested on a real database in
+// workspace.travellers.selfProfile.test.ts; stubbed here like the models.
+const ensureMemberTravellerIdMock = vi.fn(async () => "");
+vi.mock("../utils/travelerId.js", async (orig) => ({
+  ...(await orig<any>()),
+  ensureMemberTravellerId: (...args: any[]) => (ensureMemberTravellerIdMock as any)(...args),
+}));
+
 vi.mock("../models/User.js", () => ({
   default: { findOne: (filter: any) => findOneish(() => users.query(filter)[0] ?? null) },
 }));

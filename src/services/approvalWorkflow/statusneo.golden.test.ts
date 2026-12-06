@@ -26,15 +26,27 @@ for (const [k, v] of Object.entries({
 
 const { buildWorkflowSnapshot, WorkflowRoutingError } = await import("./engine.js");
 const { sanitizeWorkflowConfig } = await import("./config.js");
+const { checkProjectPick } = await import("../workspaceProjects.js");
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const GOLDEN = path.join(here, "statusneo.golden.json");
 const V1 = JSON.parse(fs.readFileSync(path.join(here, "../../scripts/data/statusneo-approval-workflow.json"), "utf8"));
 const V2 = JSON.parse(fs.readFileSync(path.join(here, "../../scripts/data/statusneo-approval-workflow-v2.json"), "utf8"));
 const TA = "travel@sn.test";
+// v2 as built before workspace projects (leadSource PROFILE, no project on the
+// form): the golden pins that behaviour. The shipped v2 file now takes the lead
+// from the request (REQUEST_THEN_PROFILE, project REQUIRED): the submit refuses
+// a request without a project (checkProjectPick), and the engine itself, given
+// none, still resolves exactly like the golden ("v2-file" below).
+const V2_PROFILE = {
+  ...V2,
+  project: { mode: "OFF" },
+  steps: V2.steps.map((s: any) => (s.type === "PROJECT_LEAD" ? { ...s, leadSource: "PROFILE" } : s)),
+};
 const CONFIGS: Record<string, any> = {
   v1: { ...V1, email: { ...V1.email, travelAdminEmails: [TA] } },
-  v2: { ...V2, email: { ...V2.email, travelAdminEmails: [TA] } },
+  v2: { ...V2_PROFILE, email: { ...V2.email, travelAdminEmails: [TA] } },
+  "v2-file": { ...V2, email: { ...V2.email, travelAdminEmails: [TA] } },
 };
 
 let mongod: MongoMemoryServer;
@@ -144,5 +156,24 @@ describe("GOLDEN — StatusNeo v1 and v2 resolve exactly as before workspace pro
     expect(out).toEqual(golden);
     // A project (and chosen lead) sent with the request changes nothing under leadSource PROFILE.
     for (const cfg of ["v1", "v2"]) for (const [name, who] of CASES) expect(await resolve(cfg, who, true)).toEqual(golden[`${cfg} · ${name}`]);
+    // The shipped v2 file (REQUEST_THEN_PROFILE): no project on the request = the profile decides, as before.
+    for (const [name, who] of CASES) expect(await resolve("v2-file", who, false)).toEqual(golden[`v2 · ${name}`]);
+  });
+
+  it("the shipped v2 file asks every request for a project and takes its lead from it", async () => {
+    const cfg: any = sanitizeWorkflowConfig(V2);
+    expect(cfg.project).toEqual({ mode: "REQUIRED" });
+    expect(cfg.steps.find((s: any) => s.type === "PROJECT_LEAD").leadSource).toBe("REQUEST_THEN_PROFILE");
+    expect(cfg.email.travelAdminEmails).toEqual(["bharat.bhardwaj@statusneo.com"]);
+    expect(cfg.email.sender.replyTo).toBe("bharat.bhardwaj@statusneo.com");
+    expect(cfg.travelDesk.adminEmails).toEqual(["bharat.bhardwaj@statusneo.com"]);
+    // No project on the request: refused with a clear message, before any routing.
+    for (const raw of [undefined, {}, { projectId: "" }]) {
+      expect(await checkProjectPick(cfg.project.mode, WS, { id: String(P.emp._id), email: P.emp.email }, raw)).toEqual({
+        ok: false,
+        error: "Choose the project for this trip.",
+        code: "PROJECT_REQUIRED",
+      });
+    }
   });
 });
