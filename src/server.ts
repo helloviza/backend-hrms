@@ -1013,6 +1013,7 @@ import sbtCityImageRouter from "./routes/sbt.cityImage.js";
 import travelFormRouter from "./routes/travelForm.js";
 // Customer-facing READ-ONLY booking history (TravelBooking mirror, no feature gate)
 import myBookingsRouter from "./routes/myBookings.js";
+import webCheckinCustomerRouter from "./routes/webCheckin.customer.js";
 import myBookingsRevenueRouter from "./routes/myBookings.revenue.js";
 import partnerCasesRouter from "./routes/partner.cases.js";
 
@@ -1034,7 +1035,9 @@ if (env.DEPLOYMENT_MODE === "plumbox") {
   // Its own partnerCasesEnabled gate + requireInvoiceAccess inside.
   app.use("/api/partner/cases", requireAuth, requireWorkspace, partnerCasesRouter);
   // Read-only booking history for any authenticated workspace member — NO requireFeature
-  app.use("/api/my-bookings", requireAuth, requireWorkspace, myBookingsRouter);
+  // Web check-in (routes/webCheckin.customer.ts) shares the path and the ONE
+  // middleware run; its router falls through to myBookingsRouter on no match.
+  app.use("/api/my-bookings", requireAuth, requireWorkspace, webCheckinCustomerRouter, myBookingsRouter);
 }
 
 // SBT Admin (offer config)
@@ -1097,6 +1100,7 @@ import manualBookingsRouter from "./routes/manualBookings.js";
 import invoicesRouter, { workspaceRouter as invoicesWorkspaceRouter } from "./routes/invoices.js";
 import creditNotesAdminRouter, { workspaceRouter as creditNotesWorkspaceRouter } from "./routes/creditNotes.js";
 import adminLoyaltyRouter from "./routes/admin.loyalty.js";
+import adminWebCheckinRouter from "./routes/admin.webCheckin.js";
 import adminPaymentRequestsRouter from "./routes/admin.paymentRequests.js";
 import myRewardsRouter from "./routes/myRewards.js";
 import { requireInvoiceAccess } from "./middleware/requireInvoiceAccess.js";
@@ -1153,6 +1157,8 @@ if (env.DEPLOYMENT_MODE === "plumbox") {
   // requires the per-person `loyalty` capability — see its header. Before the
   // broad /api/admin routers for the same interception reason as above.
   app.use("/api/admin/loyalty", requireAuth, requireWorkspace, requireHouse, adminLoyaltyRouter);
+  // Web check-in Ops queue: HOUSE only; manualBookings READ/WRITE + canAccessBooking inside.
+  app.use("/api/admin/web-checkin", requireAuth, requireWorkspace, requireHouse, adminWebCheckinRouter);
   // Plumtrips Rewards client view (loyalty Phase 2): the workspace switch
   // (visibility only), then the client invoice pages' access rule. Scoped by
   // req.workspace.customerId inside — see routes/myRewards.ts.
@@ -1421,6 +1427,10 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
       // Travel Policy: one-draft-per-workspace + versionNumber uniqueness.
       const { ensureTravelPolicyIndexes } = await import("./bootstrap/ensureTravelPolicyIndexes.js");
       await ensureTravelPolicyIndexes().catch((e: unknown) => logger.warn("[TRAVEL POLICY INDEXES] ensure failed", { e }));
+
+      // Web check-in: one open request per booking leg.
+      const { ensureWebCheckinIndexes } = await import("./bootstrap/ensureWebCheckinIndexes.js");
+      await ensureWebCheckinIndexes().catch((e: unknown) => logger.warn("[WEBCHECKIN INDEXES] ensure failed", { e }));
 
       // CRM dispositions: seed the default calling pipeline ("Corporate
       // Calling") when the DB has none. The ONLY automatic seed — requests

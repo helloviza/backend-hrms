@@ -29,6 +29,7 @@ import { countedBookingMatch, CANCELLED_OR_DELETED_MATCH } from "../utils/bookin
 import Customer from "../models/Customer.js";
 import CustomerMember from "../models/CustomerMember.js";
 import { canCustomerAccessBookingAttachments, customerVisibleAttachments } from "../utils/bookingCustomerAccess.js";
+import { escapeRegex } from "../utils/escapeRegex.js";
 import { presignGetObject } from "../utils/s3Presign.js";
 import { env } from "../config/env.js";
 import logger from "../utils/logger.js";
@@ -62,7 +63,7 @@ function norm(v: unknown): string {
  * how /manual and /stats were able to silently drift apart before; keeping
  * one function is what prevents that recurring — same rationale as
  * resolveWorkspaceForUser in requireWorkspace.ts. */
-function isOrgScopeUser(user: any): boolean {
+export function isOrgScopeUser(user: any): boolean {
   const roles: string[] = (Array.isArray(user?.roles) ? user.roles : []).map(norm);
   const accessRole = norm(user?.hrmsAccessRole);
   const memberRole = norm(user?.customerMemberRole);
@@ -96,6 +97,34 @@ function resolveScopeFilter(req: Request): { filter: Record<string, any>; scope:
   const userId =
     uid && mongoose.isValidObjectId(uid) ? new mongoose.Types.ObjectId(String(uid)) : uid;
   return { filter: { userId }, scope: "OWN" };
+}
+
+/* ── OWN scope: the concierge bookings the caller travels on ─────────
+ * A concierge booking's mirror row carries userId = the STAFF booker
+ * (ManualBooking.ts mirror sync), so the { userId } filter above never
+ * matches a traveller's own concierge booking (audit F-2,
+ * docs/audits/web-checkin-audit.md). The list therefore also takes the
+ * mirror rows of every ManualBooking the caller may see under the SAME rule
+ * as GET /manual and the attachment routes: canCustomerAccessBookingAttachments
+ * — tenant = req.workspace.customerId, and the caller's login email is one
+ * of passengers[].email (case-insensitive). The Mongo query is a coarse
+ * pre-filter; the predicate is the authority. Returns ManualBooking ids. */
+async function ownPassengerManualBookingIds(req: Request): Promise<mongoose.Types.ObjectId[]> {
+  const user: any = (req as any).user;
+  const customerId = (req as any).workspace?.customerId ?? null;
+  const email = String(user?.email ?? "").trim().toLowerCase();
+  if (!customerId || !mongoose.isValidObjectId(customerId) || !email) return [];
+
+  const docs: any[] = await ManualBooking.find({
+    workspaceId: customerId,
+    isActive: { $ne: false },
+    "passengers.email": { $regex: `^\\s*${escapeRegex(email)}\\s*$`, $options: "i" },
+  })
+    .select("_id workspaceId passengers.email")
+    .lean();
+
+  const ctx = { customerId, isOrgScope: false, email };
+  return docs.filter((b) => canCustomerAccessBookingAttachments(ctx, b)).map((b) => b._id);
 }
 
 /** Mirror rows whose ManualBooking is a partner lead booking (services/partnerLeadBooking.ts). */
@@ -152,7 +181,13 @@ function toSafeRow(doc: any) {
 router.get("/", async (req: Request, res: Response) => {
   try {
     const { filter, scope } = resolveScopeFilter(req);
-    const match: Record<string, any> = { ...filter };
+    let match: Record<string, any> = { ...filter };
+    if (scope === "OWN") {
+      const ids = await ownPassengerManualBookingIds(req);
+      if (ids.length) {
+        match = { $or: [filter, { referenceModel: "ManualBooking", reference: { $in: ids } }] };
+      }
+    }
 
     const from = req.query.from as string | undefined;
     const to = req.query.to as string | undefined;

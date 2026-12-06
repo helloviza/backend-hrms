@@ -24,6 +24,7 @@ const ALLOWED: Record<string, [number, string]> = {
   "routes/manualBookings.ts": [4, "body pick of pricing inputs (PUT is checked by lockedPricingChanges + the model guard); response masking; a query filter; bulk import INSERT (new rows are never locked)"],
   "scripts/seed-demo-inteletek.ts": [1, "demo seed: creates its own demo bookings"],
   "scripts/seedTestBookings.ts": [4, "local seed: creates new bookings"],
+  "seed/seed-web-checkin-qc.ts": [1, "local QC seed: creates its own new bookings (never SBT-linked); refuses any non-local MONGO_URI"],
   "services/d2cInvoicing.ts": [1, "creates the D2C visa ManualBooking (never SBT-linked)"],
   "services/travelIntake.create.ts": [1, "creates the intake ManualBooking (never SBT-linked)"],
   "services/visaBillingSync.ts": [2, "visa billing ManualBookings (never SBT-linked)"],

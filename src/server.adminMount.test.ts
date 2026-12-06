@@ -424,3 +424,23 @@ describe("task-automations: HOUSE admins only", () => {
     }
   });
 });
+
+// Web check-in: the real mount order and middleware chain.
+describe("web check-in mounts", () => {
+  it("Ops queue: manualBookings grant → 200; no grant → module 403; customer / vendor / tenant staff → 403", async () => {
+    expect((await get(chiragMb, "/api/admin/web-checkin")).status).toBe(200);
+    expect((await get(superAdmin, "/api/admin/web-checkin")).status).toBe(200);
+    const ng = await get(chirag, "/api/admin/web-checkin");
+    expect(ng.status).toBe(403);
+    expect(isAdminWall(ng)).toBe(false);
+    for (const w of [customer, vendorInHouse, tenantStaff]) {
+      expect((await get(w, "/api/admin/web-checkin")).status).toBe(403);
+      expect((await patch(w, `/api/admin/web-checkin/${oid()}/pick-up`)).status).toBe(403);
+    }
+  });
+  it("customer routes sit on /api/my-bookings without breaking it", async () => {
+    expect((await get(customer, "/api/my-bookings/MB-0000-0000/web-checkin")).status).toBe(404);
+    expect((await post(customer, `/api/my-bookings/web-checkin/${oid()}/cancel`)).status).toBe(404);
+    expect((await get(customer, "/api/my-bookings")).status).toBe(200);
+  });
+});

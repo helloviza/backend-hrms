@@ -7,6 +7,8 @@ export const NOTIFICATION_TYPES = [
   'TASK_ASSIGNED',
   'TASK_COMPLETED_BY_OTHER',
   'TICKET_ASSIGNED',
+  // A customer asked for web check-in on a concierge flight (routes/webCheckin.customer.ts).
+  'WEBCHECKIN_REQUESTED',
 ] as const
 
 export type NotificationType = typeof NOTIFICATION_TYPES[number]
