@@ -32,7 +32,8 @@ function knownWorkspaceId(req: any): string {
   );
 }
 
-const INTERNAL_DOMAINS = new Set(["plumtrips.com", "helloviza.com"]);
+/** Plumtrips staff email domains (the HOUSE fallback below). */
+export const INTERNAL_DOMAINS = new Set(["plumtrips.com", "helloviza.com"]);
 
 /**
  * Is this token (or User document) a HOUSE login? Its workspaceId is HOUSE —

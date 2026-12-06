@@ -16,6 +16,7 @@ import SessionLog from "../models/SessionLog.js";
 import Customer from "../models/Customer.js";
 import Vendor from "../models/Vendor.js";
 
+import mongoose from "mongoose";
 import CustomerMember from "../models/CustomerMember.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import {
@@ -28,6 +29,7 @@ import WorkspaceMembership from "../models/WorkspaceMembership.js";
 import { ensureCustomerWorkspace } from "../services/customerWorkspace.service.js";
 import MasterData from "../models/MasterData.js";
 import { UserPermission } from "../models/UserPermission.js";
+import { INTERNAL_DOMAINS } from "../middleware/requirePlatformAdmin.js";
 import { ensureMemberTravellerIdLogged } from "../utils/travelerId.js";
 import TenantSetupProgress from "../models/TenantSetupProgress.js";
 import { stripTravelFields } from "../utils/stripTravelFields.js";
@@ -955,73 +957,71 @@ export async function buildAuthSafeUserCore(userDoc: any) {
   };
 }
 
-/* =========================================================
- * Workspace -> User resolver for admin reset
- * ======================================================= */
-async function findCustomerMemberByEmail(email: string) {
-  const e = normalizeEmail(email);
-  const rx = new RegExp(`^${escapeRegExp(e)}$`, "i");
-  return CustomerMember.findOne({ email: rx }).lean().exec();
-}
-
-async function findWorkspaceByCustomerId(customerId: string) {
-  if (!customerId) return null;
-  return CustomerWorkspace.findOne({ customerId }).lean().exec();
-}
-
 /* ───────────────────────────────────────────────
  * REGISTER
+ *
+ * Creates a login for an email that already holds a non-revoked Access
+ * Console permission row and has no account yet. The workspace comes from
+ * that permission row and nowhere else:
+ *   - a workspaceId in the body is accepted only if it is the row's own
+ *     workspace; any other value is refused (403 WORKSPACE_MISMATCH);
+ *   - the Plumtrips HOUSE workspace is never granted here (403), so this
+ *     public route can't make anyone platform staff;
+ *   - the row's workspace must be a real workspace (else 403);
+ *   - a Plumtrips staff email domain is refused: its CUSTOMER token carries
+ *     neither workspaceId nor customerId, so isHouseUser() would count it as
+ *     HOUSE by domain. Staff logins are created by an admin, never here.
+ * There is no hard-coded email bypass. Roles are always CUSTOMER.
  * ─────────────────────────────────────────────── */
+export const REGISTER_HOUSE_WORKSPACE_ID = "69679a7628330a58d29f2254";
+
 r.post("/register", async (req, res) => {
   try {
-    const { email, password, firstName, lastName, workspaceId: bodyWsId, inviteToken } = req.body;
+    const { email, password, firstName, lastName, workspaceId: bodyWsId } = req.body || {};
 
     if (!email || !password) {
       return res.status(400).json({ error: "Email and password are required" });
     }
 
     const normalizedEmail = normalizeEmail(email);
+    const refuse = () =>
+      res.status(403).json({
+        error: "You are not authorized to create an account. Please contact your administrator to request access.",
+      });
 
-    // Check pre-existing permission grant
-    // SuperAdmin emails bypass this check
-    const SUPERADMIN_EMAILS = [
-      'admin@plumtrips.com',
-      'imran.ali@plumtrips.com',
-    ];
-
-    const isSAEmail = SUPERADMIN_EMAILS.includes(normalizedEmail);
-
-    if (!isSAEmail) {
-      const permission = await UserPermission.findOne({
-        email: normalizedEmail,
-        status: { $ne: 'revoked' },
-      }).lean();
-
-      if (!permission) {
-        return res.status(403).json({
-          error: 'You are not authorized to create an account. Please contact your administrator to request access.',
-        });
-      }
+    const domain = normalizedEmail.split("@")[1] || "";
+    if (INTERNAL_DOMAINS.has(domain)) {
+      authLogger.warn("Register refused: staff email domain");
+      return refuse();
     }
+
+    // A pre-existing permission grant is required — for every email.
+    const permission: any = await UserPermission.findOne({
+      email: normalizedEmail,
+      status: { $ne: "revoked" },
+    }).lean();
+    if (!permission) return refuse();
 
     const existing = await User.findOne({ email: normalizedEmail });
     if (existing) return res.status(400).json({ error: "User already exists" });
 
+    // The workspace is the permission row's; the body may only repeat it.
+    const grantWsId = String(permission.workspaceId || "");
+    if (bodyWsId !== undefined && bodyWsId !== null && bodyWsId !== "" && String(bodyWsId) !== grantWsId) {
+      authLogger.warn("Register refused: body workspaceId differs from the grant");
+      return res.status(403).json({ error: "This workspace does not match your access grant.", code: "WORKSPACE_MISMATCH" });
+    }
+    if (grantWsId === REGISTER_HOUSE_WORKSPACE_ID) {
+      authLogger.warn("Register refused: HOUSE workspace grant");
+      return refuse();
+    }
+    const workspace: any = mongoose.isValidObjectId(grantWsId)
+      ? await CustomerWorkspace.findById(grantWsId).select("_id").lean()
+      : null;
+    if (!workspace?._id) return refuse();
+
     // Never accept roles from request body — all self-registrations are CUSTOMER
     const finalRoles: string[] = ["CUSTOMER"];
-
-    // Resolve workspaceId: explicit body param → invite token → member lookup
-    let resolvedWsId = bodyWsId || null;
-    if (!resolvedWsId && inviteToken) {
-      const member: any = await findCustomerMemberByEmail(normalizedEmail);
-      if (member?.customerId) {
-        const ws = await findWorkspaceByCustomerId(String(member.customerId));
-        resolvedWsId = ws?._id || member.customerId;
-      }
-    }
-    if (!resolvedWsId) {
-      return res.status(400).json({ error: "workspaceId is required" });
-    }
 
     const passwordHash = await bcrypt.hash(password, 12);
     const user = await User.create({
@@ -1032,7 +1032,7 @@ r.post("/register", async (req, res) => {
       lastName,
       roles: finalRoles,
       passwordHash,
-      workspaceId: resolvedWsId,
+      workspaceId: workspace._id,
     });
     await syncMembershipFromUser(user._id, { source: "auth:register" });
 
