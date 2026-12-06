@@ -33,6 +33,7 @@ import {
   requestInQueueScope,
 } from "./approvals.security.js";
 import { markRequestDone, notifyRequesterProgress, notifyProposalReady, closedCaseRefusal } from "../services/approvalProgress.js";
+import { markDoneRefusal } from "../services/bookingDocuments.js";
 import { actorNamesOnResponse, hydrateActorName } from "../services/actorNames.js";
 
 type AnyObj = Record<string, any>;
@@ -1421,6 +1422,9 @@ router.post(
       if (ar.stage !== "BOOKING_IN_PROGRESS") {
         return res.status(400).json({ error: "Start the booking before marking it done" });
       }
+      // The queue's rule: a request that completes when every service is booked is not marked done with services still to book.
+      const refusal = await markDoneRefusal(ar);
+      if (refusal) return res.status(refusal.status).json({ error: refusal.error, code: refusal.code, missing: refusal.missing });
       // Same path as the queue's Mark Done: request COMPLETED, proposal DONE,
       // one email to the requester with the approver and leaders copied.
       const adminUser: AnyObj = (req as AuthedReq).user || {};

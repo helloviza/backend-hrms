@@ -203,6 +203,10 @@ export async function markRequestDone(opts: {
     ...(doc.workflow?.travelDesk?.options?.split || doc.workflow?.travelDesk?.options?.edits
       ? { serviceRows: await import("./bookingDocuments.js").then((m) => m.serviceTableRows(doc)).catch(() => undefined) }
       : {}),
+    // Several services (completion ALL_SERVICES_BOOKED): the closure says they are all booked.
+    ...(doc.workflow?.completion === "ALL_SERVICES_BOOKED"
+      ? await import("./bookingDocuments.js").then((m) => m.closureProgressOf(doc)).catch(() => ({}))
+      : {}),
   };
   const who = await recipientsFor("booking_done", ctx);
   const row = { by, userEmail: adminEmail, userName: adminName, ...staffActor };
@@ -251,6 +255,8 @@ export async function notifyDocumentsReady(
   doc: AnyObj,
   files: Array<{ filename: string; s3Key: string; contentType?: string }>,
   actor: { sub?: string; email?: string; name?: string } = {},
+  // A request with several services: which one this booking covers and how many are booked (QC 2026-12-06).
+  extra: { serviceProgress?: { booked: string[]; done: number; total: number; remaining: string[] } } = {},
 ): Promise<{ to: string[]; cc: string[]; queued: boolean; skipped?: string }> {
   if (!files.length) return { to: [], cc: [], queued: false, skipped: "no-files" };
   if (DISABLE_EMAILS) return { to: [], cc: [], queued: false, skipped: "disabled" };
@@ -258,7 +264,11 @@ export async function notifyDocumentsReady(
   const requesterLookup = await userNames([ar.frontlinerId, norm(ar.frontlinerEmail)]);
   const requesterName =
     requesterLookup.get(String(ar.frontlinerId || "")) || requesterLookup.get(norm(ar.frontlinerEmail)) || str(ar.frontlinerName);
-  const ctx = { ar: { ...ar, frontlinerName: requesterName || ar.frontlinerName }, attachmentNames: files.map((f) => f.filename) };
+  const ctx = {
+    ar: { ...ar, frontlinerName: requesterName || ar.frontlinerName },
+    attachmentNames: files.map((f) => f.filename),
+    ...(extra.serviceProgress && extra.serviceProgress.total > 1 ? { serviceProgress: extra.serviceProgress } : {}),
+  };
   const who = await recipientsFor("documents_ready", ctx);
   const row = {
     by: str(actor.sub) || "system",

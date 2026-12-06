@@ -109,6 +109,12 @@ export type EmailCtx = {
   passedFrom?: string;
   /** booking_done (§25 B): who booked what, one row per requested service (opt-in requests only). */
   serviceRows?: Array<{ label: string; text: string }>;
+  /**
+   * documents_ready / booking_done, a request with several services
+   * (completion ALL_SERVICES_BOOKED): the service(s) just booked and `done`
+   * of `total` booked; `remaining` still to book (empty once all are booked).
+   */
+  serviceProgress?: { booked: string[]; done: number; total: number; remaining: string[] };
 };
 
 export type Rendered = { subject: string; html: string; kind: MailKind };
@@ -271,7 +277,7 @@ function requestApprovedHtml(ctx: EmailCtx) {
           : `The ${TRAVEL_DESK_NAME} will now ${direct ? "book it" : "prepare a proposal for you"}.`
       }`,
     },
-    blocks: body(ar, t, myRequestsUrl(), { notes: overrideNotes(ctx), after: [viewButton(myRequestsUrl())] }),
+    blocks: body(ar, t, myRequestsUrl(), { notes: [...overrideNotes(ctx), ...projectNotes(ar)], after: [viewButton(myRequestsUrl())] }),
   });
 }
 
@@ -295,7 +301,7 @@ function requestDeclinedHtml(ctx: EmailCtx) {
       instruction: `${by} declined it${ctx.override ? " (Workspace Leader override)" : ""}. You can edit and resubmit it from My Requests.`,
     },
     blocks: body(ar, t, myRequestsUrl(), {
-      notes: ctx.override ? overrideNotes(ctx) : [noteBox("Reason", safe(ctx.reason))],
+      notes: [...(ctx.override ? overrideNotes(ctx) : [noteBox("Reason", safe(ctx.reason))]), ...projectNotes(ar)],
       after: [viewButton(myRequestsUrl())],
     }),
   });
@@ -314,7 +320,7 @@ function clarificationAskedHtml(ctx: EmailCtx) {
       headline: `${by} has a question about your ${escapeHtml(t.noun)}`,
       instruction: "Reply from My Requests — you can also edit the request first. Your reply goes back to whoever asked.",
     },
-    blocks: body(ar, t, myRequestsUrl(), { notes: [noteBox("Question", safe(ctx.reason))], after: [viewButton(myRequestsUrl())] }),
+    blocks: body(ar, t, myRequestsUrl(), { notes: [noteBox("Question", safe(ctx.reason)), ...projectNotes(ar)], after: [viewButton(myRequestsUrl())] }),
   });
 }
 
@@ -339,7 +345,10 @@ function decisionFyiHtml(event: ApprovalEmailEvent, ctx: EmailCtx) {
       headline,
       instruction: `Decided by ${by}${ctx.override ? " (Workspace Leader override)" : ""}. No action is needed from you.`,
     },
-    blocks: body(ar, t, href, { notes: ctx.override ? overrideNotes(ctx) : [noteBox("Note", safe(ctx.reason))], after: [viewButton(href)] }),
+    blocks: body(ar, t, href, {
+      notes: [...(ctx.override ? overrideNotes(ctx) : [noteBox("Note", safe(ctx.reason))]), ...(isProposal ? [] : projectNotes(ar))],
+      after: [viewButton(href)],
+    }),
   });
 }
 
@@ -491,6 +500,23 @@ function purposeNotes(ar: AnyObj): string[] {
     ...(pr?.code ? [noteBox("Project", safe(projectLine(pr)))] : []),
   ];
 }
+
+/**
+ * The same Purpose + Project block as the approval-needed email, for the
+ * emails that follow a decision or a booking — only when the request has a
+ * workspace project (QC 2026-12-06): a request without one reads as before.
+ */
+function projectNotes(ar: AnyObj): string[] {
+  return ar?.project?.code ? purposeNotes(ar) : [];
+}
+
+/** Several services: "1 of 2 services booked — more to follow" / "All 2 services booked". */
+function progressText(p: EmailCtx["serviceProgress"]): string {
+  if (!p || p.total < 2) return "";
+  return p.done >= p.total ? `All ${p.total} services booked` : `${p.done} of ${p.total} services booked — more to follow`;
+}
+const partial = (p: EmailCtx["serviceProgress"]) => !!p && p.total > 1 && p.done < p.total;
+const allBooked = (p: EmailCtx["serviceProgress"]) => !!p && p.total > 1 && p.done >= p.total;
 
 /** "SOL-01 — Solar Training · Project Lead: Uma States (US)" */
 function projectLine(pr: AnyObj): string {
@@ -746,7 +772,10 @@ function progressHtml(event: ApprovalEmailEvent, ctx: EmailCtx) {
     title: c.title,
     preheader: `${c.title} — ${caseCode(ar)}`,
     hero: { badge: c.badge, tone: c.tone, headline: c.headline, instruction: c.instruction },
-    blocks: body(ar, t, myRequestsUrl(), { notes: [noteBox(c.note, safe(ctx.reason))], after: [viewButton(myRequestsUrl())] }),
+    blocks: body(ar, t, myRequestsUrl(), {
+      notes: [noteBox(c.note, safe(ctx.reason)), ...(event === "booking_started" ? projectNotes(ar) : [])],
+      after: [viewButton(myRequestsUrl())],
+    }),
   });
 }
 
@@ -826,22 +855,25 @@ function bookingDoneHtml(ctx: EmailCtx) {
         files.map((f, i) => ({ label: `Document ${i + 1}`, value: escapeHtml(f) })),
       )}`)
     : "";
+  // Several services: the closure says they are all booked (the earlier documents emails said "X of Y").
+  const all = allBooked(ctx.serviceProgress) ? `${progressText(ctx.serviceProgress)}. ` : "";
   return doc({
     title: "Booking processed",
-    preheader: `Your booking ${caseCode(ar)} is done.${files.length ? " Your documents are attached." : ""}`,
+    preheader: `${all}Your booking ${caseCode(ar)} is done.${files.length ? " Your documents are attached." : ""}`,
     hero: {
-      badge: "Booked",
+      badge: all ? "All booked" : "Booked",
       tone: "green",
       headline: `${yours(t)} is booked`,
-      instruction: bookedByClient(ar)
+      instruction: all + (bookedByClient(ar)
         ? `${safe(str(ar?.meta?.travelDesk?.bookedBy?.name)) || "Your company's travel desk"} booked it.${files.length ? " The tickets and vouchers are attached to this email." : ""}`
-        : files.length ? "Your tickets and vouchers are attached to this email." : `The ${TRAVEL_DESK_NAME} has completed your booking.`,
+        : files.length ? "Your tickets and vouchers are attached to this email." : `The ${TRAVEL_DESK_NAME} has completed your booking.`),
     },
     blocks: body(ar, t, href, {
       notes: [
         bookedByClient(ar)
           ? noteBox("Booking reference", safe(str(ar?.meta?.travelDesk?.reference)))
           : noteBox(`Message from the ${TRAVEL_DESK_NAME}`, safe(sanitizeAdminCommentForEmail(ctx.doneComment))),
+        ...projectNotes(ar),
       ],
       after: [
         // §25 B: who booked what — one row per requested service.
@@ -868,16 +900,34 @@ function documentsReadyHtml(ctx: EmailCtx) {
         files.map((f, i) => ({ label: `Document ${i + 1}`, value: escapeHtml(f) })),
       )}`)
     : "";
+  const p = ctx.serviceProgress;
+  const attached = `${files.length === 1 ? "It is" : "They are"} attached to this email.`;
+  // Several services (QC 2026-12-06): which one is booked, "X of Y services booked — more to follow", what is still to book.
+  const hero: Hero = partial(p)
+    ? {
+        badge: `${p!.done} of ${p!.total} booked`,
+        tone: "green",
+        headline: `Your ${escapeHtml(p!.booked.join(" and ").toLowerCase())} ${p!.booked.length > 1 ? "are" : "is"} booked`,
+        instruction: `${escapeHtml(progressText(p))}.${p!.remaining.length ? ` Still to book: ${escapeHtml(p!.remaining.join(", "))}.` : ""} The documents for what is booked are attached to this email; the rest follow as each service is booked.`,
+      }
+    : allBooked(p)
+    ? {
+        badge: "All booked",
+        tone: "green",
+        headline: `Your documents for your ${thing(t)} are ready`,
+        instruction: `${escapeHtml(progressText(p))}. The ${TRAVEL_DESK_NAME} has added ${files.length === 1 ? "a document" : "documents"} to your booking. ${attached}`,
+      }
+    : {
+        badge: "Documents",
+        tone: "green",
+        headline: `Your documents for your ${thing(t)} are ready`,
+        instruction: `The ${TRAVEL_DESK_NAME} has added ${files.length === 1 ? "a document" : "documents"} to your booking. ${attached}`,
+      };
   return doc({
     title: "Documents ready",
-    preheader: `Your documents for ${caseCode(ar)} are attached.`,
-    hero: {
-      badge: "Documents",
-      tone: "green",
-      headline: `Your documents for your ${thing(t)} are ready`,
-      instruction: `The ${TRAVEL_DESK_NAME} has added ${files.length === 1 ? "a document" : "documents"} to your booking. ${files.length === 1 ? "It is" : "They are"} attached to this email.`,
-    },
-    blocks: body(ar, t, "", { notes: [], after: [docs] }),
+    preheader: partial(p) || allBooked(p) ? `${progressText(p)} — your documents for ${caseCode(ar)} are attached.` : `Your documents for ${caseCode(ar)} are attached.`,
+    hero,
+    blocks: body(ar, t, "", { notes: projectNotes(ar), after: [docs] }),
   });
 }
 
@@ -972,9 +1022,16 @@ function subjectFor(event: ApprovalEmailEvent, ctx: EmailCtx): string {
     case "request_cancelled_fyi":
       return `Cancelled — ${requesterName(ar)}'s travel request — ${code}`;
     case "booking_done":
-      return `Your Booking has been Processed — ${cust} (${code})`;
-    case "documents_ready":
+      return allBooked(ctx.serviceProgress)
+        ? `Your Booking has been Processed — ${progressText(ctx.serviceProgress).toLowerCase()} — ${cust} (${code})`
+        : `Your Booking has been Processed — ${cust} (${code})`;
+    case "documents_ready": {
+      // Several services: "Your travel documents — Flight booked (1 of 2 services booked — more to follow) — …"
+      const p = ctx.serviceProgress;
+      if (partial(p)) return `Your travel documents — ${p!.booked.join(", ")} booked (${progressText(p)}) — ${cust} (${code})`;
+      if (allBooked(p)) return `Your travel documents — ${progressText(p).toLowerCase()} — ${cust} (${code})`;
       return `Your travel documents — ${cust} (${code})`;
+    }
     case "email_send_failed_alert":
       return `Email not delivered — ${code} — ${ctx.failure?.subject || ""}`;
   }

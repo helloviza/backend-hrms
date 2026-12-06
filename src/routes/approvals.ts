@@ -74,7 +74,7 @@ import travelDeskRouter from "./approvals.travelDesk.js";
 import { assignCase, TravelDeskError, flagNeedsReassignment } from "../services/travelDesk.js";
 import ApprovalSelectionSnapshot from "../models/ApprovalSelectionSnapshot.js";
 import { markRequestDone, notifyRequesterProgress, latestProposalsFor, closedCaseRefusal } from "../services/approvalProgress.js";
-import { FinishError, finishPartlyBooked, requestDocumentsVisibleTo, sendRequestDocument } from "../services/bookingDocuments.js";
+import { FinishError, finishPartlyBooked, markDoneRefusal, requestDocumentsVisibleTo, sendRequestDocument } from "../services/bookingDocuments.js";
 import { actsAsWorkspaceLeader, getActiveMembership } from "../services/activeMembership.js";
 import { travelRequestInboxQuery, TRAVEL_INBOX_SORT, type TravelInboxScope } from "../services/approvalInbox.service.js";
 import {
@@ -2060,6 +2060,11 @@ router.put("/admin/:id/done", requireApprovalsAdminWrite, async (req: AnyObj, re
     if (doc.stage !== "BOOKING_IN_PROGRESS") {
       return res.status(400).json({ error: "Only in-progress bookings can be marked done" });
     }
+    // Same rule as the queue UI (QC 2026-12-06): a request that completes when
+    // every service is booked can't be marked done with services still to book
+    // — 409; a partly booked one is finished with "Mark done (rest not needed)".
+    const refusal = await markDoneRefusal(doc);
+    if (refusal) return res.status(refusal.status).json({ error: refusal.error, code: refusal.code, missing: refusal.missing });
 
     // The one "booking done" path (also used by the proposal page's Done).
     const out = await markRequestDone({

@@ -293,6 +293,9 @@ describe("ALL_SERVICES_BOOKED", () => {
     expect(doneMails()).toHaveLength(0);
     expect(docsMails()).toHaveLength(1);
     expect(docsMails()[0].attachments.map((a: any) => a.filename)).toEqual(["ticket.pdf"]);
+    // QC 2026-12-06: the partial documents email names the booked service and "X of Y".
+    expect(String(docsMails()[0].subject).startsWith("Your travel documents — Flight booked (1 of 3 services booked — more to follow) — ")).toBe(true);
+    expect(String(docsMails()[0].html)).toContain("Still to book: Hotel, Cab.");
     // The requester sees "Partly booked" data on My Requests (the label is the frontend's).
     const mine = await as(request(app).get("/api/approvals/requests/mine"), ASHA);
     expect(mine.body.rows[0].meta.partlyBooked.missing).toEqual(["HOTEL", "CAB"]);
@@ -305,6 +308,7 @@ describe("ALL_SERVICES_BOOKED", () => {
     doc = await getDoc(rid);
     expect(doc.meta.partlyBooked).toMatchObject({ booked: ["FLIGHT", "HOTEL"], missing: ["CAB"] });
     expect(docsMails().map((m) => m.attachments.map((a: any) => a.filename))).toEqual([["voucher.pdf"]]); // the ticket is not sent twice
+    expect(String(docsMails()[0].subject).startsWith("Your travel documents — Hotel booked (2 of 3 services booked — more to follow) — ")).toBe(true);
     expect(doneMails()).toHaveLength(0);
 
     // Re-saving a booking already counted changes nothing and sends nothing.
@@ -320,6 +324,9 @@ describe("ALL_SERVICES_BOOKED", () => {
     expect(doc).toMatchObject({ stage: "COMPLETED", adminState: "done" });
     expect(doc.meta.partlyBooked).toMatchObject({ booked: ["FLIGHT", "HOTEL", "CAB"], missing: [] });
     expect(doneMails()).toHaveLength(1);
+    // The closure says they are all booked.
+    expect(doneMails()[0].subject).toMatch(/^Your Booking has been Processed — all 3 services booked — /);
+    expect(String(doneMails()[0].html)).toContain("All 3 services booked.");
   });
 
   it("a cancelled booking does not count; a TRANSFER booking covers the cab", async () => {
@@ -333,14 +340,36 @@ describe("ALL_SERVICES_BOOKED", () => {
     expect((await confirm(t._id)).body.requestSync).toBe("completed");
   });
 
-  it("staff Mark done finishes a partly booked request", async () => {
+  it("staff Mark done is refused (409) while services are still to book — same rule as the queue; finish it with 'rest not needed'", async () => {
     const rid = await approvedTrip();
     const f = await book(rid, "FLIGHT");
     await confirm(f._id);
+    // A cancelled booking does not count as booked.
+    const dead = await book(rid, "HOTEL");
+    await as(request(app).put(`/api/admin/manual-bookings/${dead._id}`), OPS).send({ status: "CANCELLED" });
     expect((await getDoc(rid)).stage).toBe("BOOKING_IN_PROGRESS");
+    mails.length = 0;
     const r = await as(request(app).put(`/api/approvals/admin/${rid}/done`), OPS).send({ comment: "Hotel and cab booked by the client" });
-    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.status, JSON.stringify(r.body)).toBe(409);
+    expect(r.body).toMatchObject({ code: "SERVICES_NOT_BOOKED", missing: ["Hotel", "Cab"] });
+    expect(r.body.error).toBe(
+      'Not every service on this request is booked yet — still to book: Hotel, Cab. Book them first, or use "Mark done (rest not needed)" with a note.',
+    );
+    expect(await getDoc(rid)).toMatchObject({ stage: "BOOKING_IN_PROGRESS", adminState: "in_progress" });
+    expect(mails).toHaveLength(0);
+
+    // Once the rest is marked not needed the request is done (finish-partly-booked completes it).
+    const fin = await as(request(app).put(`/api/approvals/admin/${rid}/finish-partly-booked`), OPS).send({ note: "Client booked the rest" });
+    expect(fin.status, JSON.stringify(fin.body)).toBe(200);
     expect(await getDoc(rid)).toMatchObject({ stage: "COMPLETED", adminState: "done" });
+  });
+
+  it("staff Mark done: one service left → the message names it", async () => {
+    const rid = await approvedTrip([flightItem, hotelItem]);
+    await confirm((await book(rid, "FLIGHT"))._id);
+    const r = await as(request(app).put(`/api/approvals/admin/${rid}/done`), OPS).send({});
+    expect(r.status).toBe(409);
+    expect(r.body.error).toBe('Not every service on this request is booked yet — still to book: Hotel. Book it first, or use "Mark done (rest not needed)" with a note.');
   });
 
   it("a one-service request completes on its one booking", async () => {
@@ -356,6 +385,14 @@ describe("today's first-booking rule stays", () => {
     const rid = await approvedTrip();
     const f = await book(rid, "FLIGHT");
     expect((await confirm(f._id)).body.requestSync).toBe("completed");
+  });
+
+  it("FIRST_BOOKING: staff Mark done needs no booked service (no all-services rule)", async () => {
+    await publish("FIRST_BOOKING");
+    const rid = await approvedTrip();
+    const r = await as(request(app).put(`/api/approvals/admin/${rid}/done`), OPS).send({ comment: "Booked offline" });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await getDoc(rid)).toMatchObject({ stage: "COMPLETED", adminState: "done" });
   });
 
   it("no workflow: the first confirmed booking completes it", async () => {

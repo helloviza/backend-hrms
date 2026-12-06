@@ -273,6 +273,59 @@ export async function serviceCoverage(
 }
 
 /**
+ * Where a request with several services stands, for the customer emails
+ * (QC 2026-12-06): `booked` = the service(s) the booking just confirmed
+ * (every booked one when none is given), `done` of `total` services booked
+ * (booked by Plumtrips or by the client's travel desk; a service marked not
+ * needed is not counted in either), `remaining` = what is still to book.
+ */
+export type ServiceProgress = { booked: string[]; done: number; total: number; remaining: string[] };
+export function serviceProgressOf(lines: ServiceLine[], bookingId = ""): ServiceProgress {
+  const isBooked = (l: ServiceLine) => l.state === "BOOKED" || l.state === "CLIENT_BOOKED";
+  const mine = bookingId ? lines.filter((l) => l.bookingId === bookingId) : [];
+  return {
+    booked: uniq((mine.length ? mine : lines.filter(isBooked)).map((l) => serviceName(l.service))),
+    done: lines.filter(isBooked).length,
+    total: lines.filter((l) => l.state !== "NOT_NEEDED").length,
+    remaining: uniq(lines.filter((l) => l.state === "TO_BOOK").map((l) => serviceName(l.service))),
+  };
+}
+
+/**
+ * The closure ("Booking processed") of a request with several services
+ * (completion ALL_SERVICES_BOOKED): it is complete, so every service not
+ * marked not needed is booked — "all N services booked". {} for one service.
+ */
+export function closureProgressOf(doc: AnyObj): { serviceProgress?: ServiceProgress } {
+  const own: AnyObj = doc?.meta?.services && typeof doc.meta.services === "object" ? doc.meta.services : {};
+  const live = requestServices(doc).filter((s) => str(own[s.key]?.status) !== "NOT_NEEDED");
+  if (live.length < 2) return {};
+  return { serviceProgress: { booked: uniq(live.map((s) => serviceName(s.service))), done: live.length, total: live.length, remaining: [] } };
+}
+
+/**
+ * Staff "mark done" (queue PUT /admin/:id/done, proposal page booking/done)
+ * follows the queue's rule for an approval-workflow request that completes
+ * when every service is booked (completion ALL_SERVICES_BOOKED, D6): it is
+ * done only when no service is still to book — each one booked (by Plumtrips
+ * or the client's travel desk) or marked not needed. A partly booked request
+ * is finished with "Mark done (rest not needed)" and a note
+ * (finishPartlyBooked). Null = may be marked done. Other requests: no rule.
+ */
+export async function markDoneRefusal(doc: AnyObj): Promise<{ status: 409; code: "SERVICES_NOT_BOOKED"; error: string; missing: string[] } | null> {
+  if (str(doc?.workflow?.completion) !== "ALL_SERVICES_BOOKED") return null;
+  const cover = await serviceCoverage(doc, {});
+  if (!cover.missing.length) return null;
+  const missing = cover.missing.map(serviceName);
+  return {
+    status: 409,
+    code: "SERVICES_NOT_BOOKED",
+    error: `Not every service on this request is booked yet — still to book: ${missing.join(", ")}. Book ${missing.length === 1 ? "it" : "them"} first, or use "Mark done (rest not needed)" with a note.`,
+    missing,
+  };
+}
+
+/**
  * §25 B: the closure's per-service table — one row per requested service:
  * booked by Plumtrips (booking ref, supplier), booked by the client's travel
  * desk (who, reference), not needed (reason). A request the travel desk
@@ -391,7 +444,15 @@ export async function syncRequestFromManualBooking(
       setDocs();
       if (fresh.length) doc.meta.documentsEmailed = [...emailed, ...fresh.map((d) => str(d.attachmentId))];
       await doc.save();
-      if (fresh.length) await notifyDocumentsReady(doc, emailAttachmentsOf(fresh), actorOf(actor));
+      if (fresh.length) {
+        // A request with several services (completion ALL_SERVICES_BOOKED) is
+        // complete here: the email says they are all booked.
+        const progress =
+          doc.workflow?.completion === "ALL_SERVICES_BOOKED" && requestServices(doc).length > 1
+            ? serviceProgressOf((await serviceCoverage(doc, booking)).lines, String(booking._id))
+            : undefined;
+        await notifyDocumentsReady(doc, emailAttachmentsOf(fresh), actorOf(actor), progress ? { serviceProgress: progress } : {});
+      }
       return "documents_updated";
     }
 
@@ -427,7 +488,12 @@ export async function syncRequestFromManualBooking(
           ];
         }
         await doc.save();
-        if (fresh.length) await notifyDocumentsReady(doc, emailAttachmentsOf(fresh), actorOf(actor));
+        // Says which service this booking covers and "X of Y services booked — more to follow".
+        if (fresh.length) {
+          await notifyDocumentsReady(doc, emailAttachmentsOf(fresh), actorOf(actor), {
+            serviceProgress: serviceProgressOf(cover.lines, String(booking._id)),
+          });
+        }
         return "partly_booked";
       }
     }
