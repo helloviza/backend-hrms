@@ -38,6 +38,7 @@ import {
   type Refusal,
 } from "./sbtPaymentGate.js";
 import { createRazorpayOrder, razorpayConfigured, razorpayKeyId } from "./sbtRazorpay.js";
+import { pgChargePaise, rupeesToPaise } from "./paymentRequestMath.js";
 import { requestBookingRefusal, markRequestBooked } from "./sbtRequestBooking.js";
 import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
@@ -755,6 +756,13 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
           amount: p.amount, baseAmount: p.base, addOnAmount: p.addOn, addOnBreakdown: p.addOnBreakdown,
           legAmounts: legShares(p.legs, p.base), margin: p.margin,
         };
+        // PG charges on top of cart value when the customer opts in via the popup
+        if (b.addPgCharges === true) {
+          const pgPctVal = 2.75;
+          const pgChargePaiseVal = pgChargePaise(rupeesToPaise(p.amount), pgPctVal);
+          row.pgCharge = pgChargePaiseVal / 100; // rupees, stored for audit
+          row.amount = p.amount + row.pgCharge;
+        }
       } else if (kind === "HOTEL_VOUCHER") {
         const p = await priceHeldHotel(scope, b.heldBookingId);
         if (isRefusal(p)) return send(res, p);

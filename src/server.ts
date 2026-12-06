@@ -599,6 +599,17 @@ import consumerApplicationsRouter from "./routes/consumer.applications.js";
 app.use("/api/consumer/applications", consumerApplicationsRouter);
 
 /* ────────────────────────────────────────────────────────────────
+ * The consumer's payment gateway — /api/consumer/payment-gateway.
+ *
+ * Popup-facing endpoints: /calculate returns the PG-charge breakdown
+ * (Cart Value + 2.75% PG Charges = Total Value); /order mints a Razorpay
+ * order for the Total Value so the frontend can open checkout. Requires a
+ * live consumer session (requireConsumer). See routes/consumer.paymentGateway.ts.
+ */
+import consumerPaymentGatewayRouter from "./routes/consumer.paymentGateway.js";
+app.use("/api/consumer/payment-gateway", consumerPaymentGatewayRouter);
+
+/* ────────────────────────────────────────────────────────────────
  * The consumer's payment history — /api/consumer/payments.
  *
  * READ-ONLY, and one row per payment Razorpay actually captured. It

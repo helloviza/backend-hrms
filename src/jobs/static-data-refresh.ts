@@ -7,6 +7,7 @@ import logger from "../utils/logger.js";
 import { tboFetchFailed } from "../utils/tboFetchGuard.js";
 import { HOTEL_INDEX_CITIES, type HotelCity } from "../shared/cities.js";
 import { TBO_URLS } from "../config/tboUrls.js";
+import { hotelStaticAuthHeader } from "../services/tbo.hotel.shared.js";
 
 // ── Inline model for refresh log (avoids separate model file) ──────────────
 
@@ -74,6 +75,34 @@ export const TBOHotelMaster =
   (mongoose.models["TBOHotelMaster"] as ReturnType<typeof model>) ??
   model("TBOHotelMaster", hotelMasterSchema);
 
+// Upsert hotel detail documents (full TBO HotelDetails content: images,
+// facilities, description, contact, map, check-in/out times, etc.).
+const hotelDetailSchema = new Schema({
+  hotelCode: { type: String, unique: true, required: true },
+  hotelName: { type: String, default: "" },
+  description: { type: String, default: "" },
+  hotelFacilities: { type: String, default: "" },
+  attractions: { type: String, default: "" },
+  images: { type: [String], default: [] },
+  address: { type: String, default: "" },
+  pinCode: { type: String, default: "" },
+  cityId: { type: String, default: "" },
+  cityName: { type: String, default: "" },
+  countryName: { type: String, default: "" },
+  countryCode: { type: String, default: "", index: true },
+  phoneNumber: { type: String, default: "" },
+  faxNumber: { type: String, default: "" },
+  hotelRating: { type: String, default: "" },
+  map: { type: String, default: "" }, // latitude, longitude information
+  checkInTime: { type: String, default: "" },
+  checkOutTime: { type: String, default: "" },
+  refreshedAt: { type: Date, default: Date.now },
+});
+hotelDetailSchema.index({ searchName: "text" });
+export const TBOHotelDetail =
+  (mongoose.models["TBOHotelDetail"] as ReturnType<typeof model>) ??
+  model("TBOHotelDetail", hotelDetailSchema);
+
 // ── Helpers: search normalization, concurrency pool, index sync ────────────
 
 // Search-friendly form for autocomplete: strip diacritics, lowercase, collapse
@@ -117,8 +146,9 @@ export async function ensureStaticDataIndexes(): Promise<void> {
       (TBOCountry as any).syncIndexes(),
       (TBOCity as any).syncIndexes(),
       (TBOHotelMaster as any).syncIndexes(),
+      (TBOHotelDetail as any).syncIndexes(),
     ]);
-    logger.info("[StaticRefresh] Indexes synced (tbocountries, tbocities, tbohotelmasters)");
+    logger.info("[StaticRefresh] Indexes synced (tbocountries, tbocities, tbohotelmasters, tbohoteldetails)");
   } catch (err: any) {
     logger.warn("[StaticRefresh] Index sync failed", { err: err?.message });
   }
@@ -192,18 +222,65 @@ async function fetchHotelCodes(
   countryCode: string,
 ): Promise<{ HotelCode: string; HotelName: string; Latitude: string; Longitude: string; HotelRating: string; Address: string }[]> {
   const url = TBO_URLS.TBO_HOTEL_CODE_LIST;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: staticAuthHeader(),
-    },
-    body: JSON.stringify({ CityCode: cityCode, CountryCode: countryCode }),
-    signal: AbortSignal.timeout(60_000),
-  });
-  if (await tboFetchFailed(`TBOHotelCodeList[${cityCode}/${countryCode}]`, url, res)) return [];
-  const data = (await res.json()) as { Hotels?: any[] };
-  return data?.Hotels ?? [];
+  const fetchOnce = async (): Promise<any[] | null> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60_000);
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: staticAuthHeader(),
+        },
+        body: JSON.stringify({ CityCode: cityCode, CountryCode: countryCode }),
+        signal: controller.signal,
+      });
+      if (await tboFetchFailed(`TBOHotelCodeList[${cityCode}/${countryCode}]`, url, res)) return null;
+      const data = (await res.json()) as { Hotels?: any[] };
+      return data?.Hotels ?? [];
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  let hotels = await fetchOnce();
+  if (hotels === null) hotels = await fetchOnce(); // single retry on transient failure
+  return hotels ?? [];
+}
+
+// Hotel Details (POST) — full static content for one or more hotel codes.
+// Mirrors TBO's HotelDetails contract: { Hotelcodes, Language, IsRoomDetailRequired }.
+async function fetchHotelDetails(hotelCodes: string): Promise<any[]> {
+  const tboPayload = { Hotelcodes: hotelCodes, Language: "en", IsRoomDetailRequired: true };
+
+  const fetchOnce = async (): Promise<any[] | null> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const tboRes = await fetch(TBO_URLS.HOTEL_DETAILS, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: hotelStaticAuthHeader(),
+        },
+        body: JSON.stringify(tboPayload),
+        signal: controller.signal,
+      });
+      if (await tboFetchFailed("HotelDetails", TBO_URLS.HOTEL_DETAILS, tboRes)) return null;
+      const data = (await tboRes.json()) as { HotelDetails?: any[]; Hotels?: any[] };
+      return data?.HotelDetails ?? data?.Hotels ?? [];
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  let hotels = await fetchOnce();
+  if (hotels === null) hotels = await fetchOnce(); // single retry on transient failure
+  return hotels ?? [];
 }
 
 // ── City name → CityCode resolver ──────────────────────────────────────────
@@ -233,7 +310,7 @@ export function resolveCityCode(
 
 export async function runStaticDataRefresh(
   triggeredBy: "cron" | "manual" | "seed" = "cron",
-): Promise<{ countriesCount: number; citiesCount: number; citiesSkipped: number; hotelCodesCount: number; errors: string[] }> {
+): Promise<{ countriesCount: number; citiesCount: number; citiesSkipped: number; hotelCodesCount: number; hotelDetailsCount: number; errors: string[] }> {
   const errors: string[] = [];
   let countriesCount = 0;
   let citiesCount = 0;
@@ -330,6 +407,8 @@ export async function runStaticDataRefresh(
   // 3. Hotel codes for indexed cities — resolve CityCode dynamically against
   // the freshly-fetched CityList so the boot job is self-healing against TBO
   // CityId drift. Falls back to the catalog cityId only if resolution fails.
+  // cityName → hotel codes fetched here, reused by step 4 for detail fetch.
+  const cityHotelCodes = new Map<string, string[]>();
   for (const city of HOTEL_INDEX_CITIES) {
     const resolvedCode = resolveCityCode(city, cityIndex.get(city.countryCode) ?? []);
     if (!resolvedCode) {
@@ -348,6 +427,7 @@ export async function runStaticDataRefresh(
 
     try {
       const hotels = await fetchHotelCodes(cityCodeToUse, city.countryCode);
+      cityHotelCodes.set(city.cityName, hotels.map((h) => h.HotelCode));
       for (const h of hotels) {
         await (TBOHotelMaster as any).findOneAndUpdate(
           { hotelCode: h.HotelCode },
@@ -375,8 +455,77 @@ export async function runStaticDataRefresh(
       logger.warn(`[StaticRefresh] ${msg}`);
     }
   }
+  if (hotelCodesCount === 0) {
+    logger.warn("[StaticRefresh] No hotel codes collected — step 4 will have nothing to process");
+  }
 
-  // 4. Persist refresh log
+  // 4. Hotel details — full static content for the hotel codes collected in step 3,
+  // upserted into TBOHotelDetail. Batched per TBO's comma-separated Hotelcodes contract.
+  const hotelDetailBatchSize = 20;
+  const detailCities = process.env.TBO_STATIC_DETAIL_CITIES
+    ? process.env.TBO_STATIC_DETAIL_CITIES.split(",").map((s) => s.trim()).filter(Boolean)
+    : null;
+
+  // Case-insensitive contains match so "Delhi" matches "New Delhi", etc.
+  const detailCitySet = detailCities
+    ? new Set(detailCities.map((s) => s.toLowerCase()))
+    : null;
+
+  let hotelDetailsCount = 0;
+  for (const city of HOTEL_INDEX_CITIES) {
+    if (detailCitySet && !detailCitySet.has(city.cityName.toLowerCase())) continue;
+
+    const hotelCodes = cityHotelCodes.get(city.cityName) ?? [];
+    if (!hotelCodes.length) {
+      logger.warn(`[StaticRefresh] No hotel codes for ${city.cityName} — skipping hotel details`);
+      continue;
+    }
+
+    for (let i = 0; i < hotelCodes.length; i += hotelDetailBatchSize) {
+      const batch = hotelCodes.slice(i, i + hotelDetailBatchSize);
+      try {
+        const details = await fetchHotelDetails(batch.join(","));
+        if (!details.length) {
+          logger.warn(`[StaticRefresh] Hotel details returned empty for ${city.cityName} batch ${Math.floor(i / hotelDetailBatchSize) + 1}`);
+        }
+        for (const h of details) {
+          await (TBOHotelDetail as any).findOneAndUpdate(
+            { hotelCode: String(h?.HotelCode) },
+            {
+              hotelName: h.HotelName || "",
+              description: h.Description || "",
+              hotelFacilities: h.HotelFacilities || "",
+              attractions: h.Attractions || "",
+              images: Array.isArray(h.Images) ? h.Images : [],
+              address: h.Address || "",
+              pinCode: String(h.PinCode || ""),
+              cityId: String(h.CityId || ""),
+              cityName: h.CityName || "",
+              countryName: h.CountryName || "",
+              countryCode: String(h.CountryCode || ""),
+              phoneNumber: h.PhoneNumber || "",
+              faxNumber: String(h.FaxNumber || ""),
+              hotelRating: String(h.HotelRating || ""),
+              map: h.Map || "",
+              checkInTime: h.CheckInTime || "",
+              checkOutTime: h.CheckOutTime || "",
+              refreshedAt: now,
+            },
+            { upsert: true, new: true },
+          );
+        }
+        hotelDetailsCount += details.length;
+        logger.info(`[StaticRefresh] Hotel details upserted for ${city.cityName}: ${details.length}`);
+      } catch (err: any) {
+        const msg = `Hotel details failed for ${city.cityName}: ${err?.message}`;
+        errors.push(msg);
+        logger.warn(`[StaticRefresh] ${msg}`);
+      }
+    }
+  }
+  logger.info(`[StaticRefresh] Hotel details done — upserted ${hotelDetailsCount}`);
+
+  // 5. Persist refresh log
   try {
     await (TBOStaticRefreshLog as any).create({
       refreshedAt: now,
@@ -384,6 +533,7 @@ export async function runStaticDataRefresh(
       citiesCount,
       citiesSkippedCount: citiesSkipped,
       hotelCodesCount,
+      hotelDetailsCount,
       errors,
       triggeredBy,
     });
@@ -392,9 +542,9 @@ export async function runStaticDataRefresh(
   }
 
   logger.info(
-    `[StaticRefresh] Complete — countries=${countriesCount} cities=${citiesCount} citiesSkipped=${citiesSkipped} hotels=${hotelCodesCount} errors=${errors.length}`,
+    `[StaticRefresh] Complete — countries=${countriesCount} cities=${citiesCount} citiesSkipped=${citiesSkipped} hotels=${hotelCodesCount} hotelDetails=${hotelDetailsCount} errors=${errors.length}`,
   );
-  return { countriesCount, citiesCount, citiesSkipped, hotelCodesCount, errors };
+  return { countriesCount, citiesCount, citiesSkipped, hotelCodesCount, hotelDetailsCount, errors };
 }
 
 // ── Seed on first deploy (collections empty) ───────────────────────────────
