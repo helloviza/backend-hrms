@@ -102,6 +102,11 @@ export function mailFromAddress(kind?: MailKind | string): string {
   return (m ? m[1] : raw).trim();
 }
 
+/** The full From header a send with this kind / override goes out with (services/requestEmailLog.ts). */
+export function fromHeaderFor(kind?: MailKind | string, from?: string): string {
+  return pickFrom({ kind, from } as any);
+}
+
 function pickFrom(args: SendMailArgs) {
   // 1️⃣ Explicit override always wins
   if (args.from) return String(args.from).trim();

@@ -383,7 +383,8 @@ async function applyWorkflowDecision(ar: AnyObj, actor: DecisionActor, action: R
       // With the travel desk on, the travel admins get "ready for your travel desk" instead of the FYI.
       toDesk ? enterTravelDesk(doc, name, email) : notifySafely("request_travel_admin_fyi", ctx),
     ]);
-    if (toDesk) return doc;
+    // Re-read: enterTravelDesk added the "waiting for the travel desk" history row.
+    if (toDesk) return (await ApprovalRequest.findById(doc._id).exec()) || doc;
     const allocated = await enterOpsQueue(doc, name);
     if (allocated.assignedTo || allocated.flagged) return (await ApprovalRequest.findById(doc._id).exec()) || doc;
   } else if (action === "declined") {

@@ -1048,12 +1048,20 @@ router.get("/requests/inbox", requireAuth, requireWorkspace, requireTravelMode("
     // alone does not narrow the union)
     if (scope.ok === false) {
       const denied = scope as Extract<TravelInboxScope, { ok: false }>;
-      // A watcher whose membership has SBT on still sees what they are copied on (FYI only).
+      // A watcher whose membership has SBT on still sees what they are copied on
+      // (FYI only), and a travel admin with SBT on still sees the requests
+      // waiting at their travel desk (§28.3 item 5) — that tab wins.
       if (String(req.query?.view || "") === "all" && denied.body?.code === "SBT_USER_CANNOT_ACCESS_APPROVALS") {
         const range = dateRangeOr400(req, res);
         if (range === false) return;
-        const fyi = await watcherFyiRows(req, normEmail(req.user?.email), range);
-        if (fyi.length) return res.json({ rows: fyi });
+        const me = normEmail(req.user?.email);
+        const rows: AnyObj[] = await watcherFyiRows(req, me, range);
+        for (const row of await travelDeskRows(req, me, range)) {
+          const at = rows.findIndex((r: AnyObj) => String(r._id) === String(row._id));
+          if (at >= 0) rows[at] = row;
+          else rows.push(row);
+        }
+        if (rows.length) return res.json({ rows });
       }
       return res.status(denied.status).json(denied.body);
     }

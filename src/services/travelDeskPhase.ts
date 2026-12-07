@@ -29,7 +29,7 @@
 import ApprovalRequest from "../models/ApprovalRequest.js";
 import { DecisionError, enterOpsQueue } from "./approvalDecisions.js";
 import { isUserInactive } from "./approvalDeciders.js";
-import { actorName as lookupActorName } from "./actorNames.js";
+import { actorName as lookupActorName, SYSTEM_ACTOR, userNames } from "./actorNames.js";
 import { notifySafely } from "./approvalEmails/dispatch.js";
 import { markRequestDone } from "./approvalProgress.js";
 import { hasWorkflow } from "./approvalWorkflow/engine.js";
@@ -93,6 +93,7 @@ export function deskWaitingSet(now = new Date()): AnyObj {
  * issued). Never throws.
  */
 export async function enterTravelDesk(ar: AnyObj, approvedByName?: string, approvedByEmail?: string) {
+  await recordDeskArrival(ar);
   // One-time "Send to Plumtrips" / "Booked by us" links per travel admin (§24.7 item 4).
   // No links (e.g. the store is down): the email falls back to the inbox button.
   const deskLinks = await import("./actionTokens.js")
@@ -105,6 +106,39 @@ export async function enterTravelDesk(ar: AnyObj, approvedByName?: string, appro
     toDesk: true,
     sender: approvedByEmail ? { name: approvedByName || "", email: approvedByEmail } : undefined,
   });
+}
+
+/** History action of the row written when a request arrives at the client's travel desk. */
+export const DESK_ARRIVAL_ACTION = "travel_desk_waiting";
+
+/**
+ * §28 G2: the trail shows when a request arrived at the travel desk and who it
+ * waits for (the desk's names at that moment). Once per stay at the desk;
+ * never throws (the request is already at the desk either way).
+ */
+export async function recordDeskArrival(ar: AnyObj): Promise<void> {
+  try {
+    const emails = deskAdminsOf(ar);
+    const names = await userNames(emails);
+    const who = emails.map((e) => names.get(e) || e).join(", ");
+    const at = ar?.meta?.travelDesk?.since ? new Date(ar.meta.travelDesk.since) : new Date();
+    await ApprovalRequest.updateOne(
+      { _id: ar._id, adminState: CLIENT_DESK, history: { $not: { $elemMatch: { action: DESK_ARRIVAL_ACTION, at } } } },
+      {
+        $push: {
+          history: {
+            action: DESK_ARRIVAL_ACTION,
+            at,
+            by: "system",
+            comment: who ? `Waiting for the travel desk: ${who}` : "Waiting for the travel desk",
+            ...SYSTEM_ACTOR,
+          },
+        },
+      },
+    ).exec();
+  } catch (err: any) {
+    console.error("[travel-desk] arrival history row failed", { requestId: String(ar?._id || ""), error: err?.message });
+  }
 }
 
 /* ───────────────────────── the travel admin's two actions ───────────────────────── */

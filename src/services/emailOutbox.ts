@@ -15,12 +15,13 @@
 // succeeds; `onFailed` is pushed when the row finally fails.
 import EmailOutbox from "../models/EmailOutbox.js";
 import ApprovalRequest from "../models/ApprovalRequest.js";
-import { sendMail, type MailKind, type MailAttachment, type SmtpOverride } from "../utils/mailer.js";
+import { sendMail, fromHeaderFor, type MailKind, type MailAttachment, type SmtpOverride } from "../utils/mailer.js";
 import { cstepNotificationsEnabled, resolveCstepTransport } from "./cstepMailTransport.js";
 import logger from "../utils/logger.js";
 import { DESK_EMAIL } from "./actorNames.js";
 import { buildSendFailureAlertHtml } from "./approvalEmails/templates.js";
 import { customerSenderFor } from "./approvalWorkflow/sender.js";
+import { recordRequestEmail } from "./requestEmailLog.js";
 
 type AnyObj = Record<string, any>;
 
@@ -104,7 +105,21 @@ async function cstepRoute(row: AnyObj): Promise<{ ok: true; smtp: SmtpOverride; 
   return { ok: true, smtp: t.smtp, from: t.from, replyTo: t.replyTo };
 }
 
-async function trySend(row: AnyObj): Promise<{ ok: boolean; error: string; terminal?: boolean }> {
+/** The From header for the log; never fails a send (a mailer without the helper, e.g. a test stub, gives the override or ""). */
+function fromHeaderSafe(kind: any, from?: string): string {
+  try {
+    return fromHeaderFor(kind, from);
+  } catch {
+    return from || "";
+  }
+}
+
+/** What a try went out with: the From header and reply-to (for services/requestEmailLog.ts). */
+type Sent = { ok: boolean; error: string; terminal?: boolean; fromHeader?: string; replyTo?: string };
+
+async function trySend(row: AnyObj): Promise<Sent> {
+  let fromHeader = "";
+  let replyTo = "";
   try {
     const to: string[] = row.to || [];
     let route: { smtp?: SmtpOverride; from?: string; replyTo?: string } = {};
@@ -119,6 +134,8 @@ async function trySend(row: AnyObj): Promise<{ ok: boolean; error: string; termi
       if (s?.from) route.from = s.from;
       if (s?.replyTo) senderReplyTo = s.replyTo;
     }
+    fromHeader = fromHeaderSafe(row.kind, route.from || row.from || undefined);
+    replyTo = (route.smtp ? route.replyTo : senderReplyTo || row.replyTo) || "";
     // An unreadable S3 file fails this try (and is retried), never sends without it.
     const attachments = await mailAttachments(row.attachments);
     const r: any = await sendMail({
@@ -126,7 +143,7 @@ async function trySend(row: AnyObj): Promise<{ ok: boolean; error: string; termi
       from: route.from || row.from || undefined,
       to: to.length === 1 ? to[0] : to,
       cc: row.cc?.length ? row.cc : undefined,
-      replyTo: (route.smtp ? route.replyTo : senderReplyTo || row.replyTo) || undefined,
+      replyTo: replyTo || undefined,
       subject: row.subject,
       html: row.html,
       text: row.text || undefined,
@@ -134,10 +151,10 @@ async function trySend(row: AnyObj): Promise<{ ok: boolean; error: string; termi
       smtp: route.smtp,
     });
     // utils/mailer.ts reports SMTP errors as { ok: false } rather than throwing.
-    if (r && r.ok === false) return { ok: false, error: String(r.error || "send failed") };
-    return { ok: true, error: "" };
+    if (r && r.ok === false) return { ok: false, error: String(r.error || "send failed"), fromHeader, replyTo };
+    return { ok: true, error: "", fromHeader, replyTo };
   } catch (err: any) {
-    return { ok: false, error: String(err?.message || err || "send failed") };
+    return { ok: false, error: String(err?.message || err || "send failed"), fromHeader, replyTo };
   }
 }
 
@@ -145,22 +162,26 @@ async function attempt(row: AnyObj, now = new Date()): Promise<OutboxResult> {
   const id = String(row._id);
   const attempts = Number(row.attempts || 0) + 1;
   const max = Number(row.maxAttempts || MAX_ATTEMPTS);
-  const { ok, error, terminal } = await trySend(row);
+  const { ok, error, terminal, fromHeader = "", replyTo = "" } = await trySend(row);
 
   if (ok) {
+    const sentAt = new Date();
     await EmailOutbox.updateOne(
       { _id: row._id },
-      { $set: { status: "SENT", attempts, sentAt: new Date(), lockedUntil: null, lastError: "" } },
+      { $set: { status: "SENT", attempts, sentAt, lockedUntil: null, lastError: "" } },
     ).exec();
+    await recordRequestEmail(row, { status: "SENT", attempts, fromHeader, replyTo, sentAt });
     await pushHistory(row.requestId, row.onSent);
     return { ok: true, id, status: "SENT" };
   }
 
   if (attempts >= max || terminal) {
+    const failedAt = new Date();
     await EmailOutbox.updateOne(
       { _id: row._id },
-      { $set: { status: "FAILED", attempts, failedAt: new Date(), lockedUntil: null, lastError: error } },
+      { $set: { status: "FAILED", attempts, failedAt, lockedUntil: null, lastError: error } },
     ).exec();
+    await recordRequestEmail(row, { status: "FAILED", attempts, fromHeader, replyTo, failedAt, lastError: error });
     logger.error("[EmailOutbox] permanently failed", { id, event: row.event, to: row.to, attempts, error });
     await pushHistory(row.requestId, row.onFailed, { comment: `${row.onFailed?.comment || "Email failed"} (${error})` });
     if (shouldAlertDesk(row)) await alertDesk({ ...row, attempts, lastError: error });
@@ -172,6 +193,7 @@ async function attempt(row: AnyObj, now = new Date()): Promise<OutboxResult> {
     { _id: row._id },
     { $set: { status: "PENDING", attempts, nextAttemptAt: new Date(now.getTime() + wait), lockedUntil: null, lastError: error } },
   ).exec();
+  await recordRequestEmail(row, { status: "PENDING", attempts, fromHeader, replyTo, lastError: error });
   logger.warn("[EmailOutbox] send failed, will retry", { id, event: row.event, attempts, error });
   return { ok: false, id, status: "PENDING", error };
 }
@@ -210,13 +232,16 @@ export async function enqueueEmail(msg: OutboxMessage, opts: { maxAttempts?: num
   // Try 1 happens before the row is written, so the row is written once with
   // its outcome (SENT, or PENDING for the worker) rather than twice.
   const first = await trySend(fields);
+  const sentWith = { fromHeader: first.fromHeader || "", replyTo: first.replyTo || "" };
   if (first.ok) {
     const row: any = await EmailOutbox.create({ ...fields, status: "SENT", attempts: 1, sentAt: new Date() });
+    await recordRequestEmail(row, { status: "SENT", attempts: 1, ...sentWith, sentAt: row.sentAt });
     await pushHistory(msg.requestId, msg.onSent);
     return { ok: true, id: String(row._id), status: "SENT" };
   }
   if (maxAttempts <= 1 || first.terminal) {
     const row: any = await EmailOutbox.create({ ...fields, status: "FAILED", attempts: 1, failedAt: new Date(), lastError: first.error });
+    await recordRequestEmail(row, { status: "FAILED", attempts: 1, ...sentWith, failedAt: row.failedAt, lastError: first.error });
     logger.error("[EmailOutbox] permanently failed", { id: String(row._id), event: msg.event, to: msg.to, attempts: 1, error: first.error });
     await pushHistory(msg.requestId, msg.onFailed, { comment: `${msg.onFailed?.comment || "Email failed"} (${first.error})` });
     if (shouldAlertDesk(fields)) await alertDesk({ ...fields, _id: row._id, attempts: 1, lastError: first.error });
@@ -229,6 +254,7 @@ export async function enqueueEmail(msg: OutboxMessage, opts: { maxAttempts?: num
     lastError: first.error,
     nextAttemptAt: new Date(now.getTime() + RETRY_DELAYS_MS[0]),
   });
+  await recordRequestEmail(row, { status: "PENDING", attempts: 1, ...sentWith, lastError: first.error });
   logger.warn("[EmailOutbox] send failed, will retry", { id: String(row._id), event: msg.event, attempts: 1, error: first.error });
   return { ok: false, id: String(row._id), status: "PENDING", error: first.error };
 }
