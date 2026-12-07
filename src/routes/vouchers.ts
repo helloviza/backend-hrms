@@ -14,6 +14,7 @@ import {
   requireAnyPermission,
 } from "../middleware/requirePermission.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
+import { hasAccess } from "../models/UserPermission.js";
 
 import VoucherExtraction from "../models/VoucherExtraction.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
@@ -48,7 +49,8 @@ import {
 } from "../services/voucherLambdaRenderer.js";
 import { generateTicketHTML } from "@plumtrips/shared/voucher-templates/ticketGenerator";
 import { generateHotelVoucherHTML } from "@plumtrips/shared/voucher-templates/hotelVoucherGenerator";
-import { validateDisplayPrice, type DisplayPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
+import { validateDisplayPrice, validateGstPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
+import { computeVoucherGst } from "@plumtrips/shared/voucher-templates/voucherGst";
 import logger from "../utils/logger.js";
 
 const router = Router();
@@ -862,10 +864,10 @@ router.post("/:id/render", canWriteVouchers, async (req: any, res) => {
  * What GET /:id returns for one record, also returned by the display-price
  * routes so the page can swap the record in place.
  */
-function voucherDetailBody(row: any) {
+function voucherDetailBody(row: any, opts: { withCost?: boolean } = { withCost: true }) {
   return {
     ...row,
-    displayPrice: row.displayPrice ?? null,
+    displayPrice: opts.withCost === false ? withoutCost(row.displayPrice) : row.displayPrice ?? null,
     displayDates: voucherDisplayDates(row),
     statedNonRefundable: statedNonRefundable(row),
   };
@@ -912,17 +914,52 @@ async function changeDisplayPrice(req: any, res: any, next: Record<string, unkno
 }
 
 /**
- * PUT /api/vouchers/:id/display-price — body { amount, currency, inclusiveOfTaxes }.
- * Hotel records only. Typed in by ops; never prefilled from the source.
+ * The stored price for a PUT body, or the field errors. Two bodies:
+ *   - GST price (INR): { kind: "GST", actualPrice, quotedPrice, gstMode,
+ *     gstRate, showGstAmount? } — the figures are worked out HERE with the
+ *     shared computeVoucherGst; any total, gst or computed the client sends is
+ *     ignored (validateGstPrice keeps only the inputs);
+ *   - single amount (non-INR): { amount, currency, inclusiveOfTaxes }. An INR
+ *     single amount is refused — INR prices are GST prices now. Older INR
+ *     single-amount records keep printing as they are.
+ */
+function displayPriceFromBody(body: any): { value: Record<string, unknown> } | { errors: Record<string, string> } {
+  if (body?.kind === "GST") {
+    const check = validateGstPrice(body);
+    if ("errors" in check) return { errors: check.errors };
+    const v = check.value;
+    return {
+      value: {
+        kind: "GST",
+        currency: "INR",
+        ...v,
+        computed: computeVoucherGst({ actual: v.actualPrice, quoted: v.quotedPrice, mode: v.gstMode, rate: v.gstRate }),
+      },
+    };
+  }
+  const check = validateDisplayPrice(body);
+  if ("errors" in check) return { errors: check.errors };
+  if (check.value.currency === "INR") {
+    return {
+      errors: { currency: "INR prices are GST prices: send kind \"GST\" with the actual and quoted price." },
+    };
+  }
+  return { value: { ...check.value } };
+}
+
+/**
+ * PUT /api/vouchers/:id/display-price — a GST price (INR) or a single amount
+ * (other currencies); see displayPriceFromBody. Hotel records only. Typed in
+ * by ops; never prefilled from the source.
  */
 router.put("/:id/display-price", canWriteVouchers, async (req: any, res) => {
-  const check = validateDisplayPrice(req.body);
+  const check = displayPriceFromBody(req.body);
   if ("errors" in check) {
     return res.status(400).json({ message: "Check the price", errors: check.errors });
   }
   const actor = getRequesterId(req);
   return changeDisplayPrice(req, res, {
-    ...(check as { value: DisplayPrice }).value,
+    ...check.value,
     setBy: mongoose.isValidObjectId(actor) ? new mongoose.Types.ObjectId(actor) : undefined,
     setAt: new Date(),
   });
@@ -1013,8 +1050,10 @@ router.get("/queue", canReadVouchers, async (req: any, res) => {
         // Retention removed the PDF; the card says so instead of "No PDF".
         renderRemovedAt: !r.renderedS3?.key && r.renderDeletedAt ? r.renderDeletedAt : null,
         renderWarningCount: Array.isArray(r.meta?.renderWarnings) ? r.meta.renderWarnings.length : 0,
-        // Whether a client price prints on the PDF — never the amount itself.
-        hasDisplayPrice: !!r.displayPrice?.currency,
+        // Whether a client price prints on the PDF — never the amount itself
+        // (and never a GST price's actual price: the list projection has
+        // only currency and kind).
+        hasDisplayPrice: !!(r.displayPrice?.currency || r.displayPrice?.kind),
         needsReview: reviewReasons.length > 0,
         reviewReasons,
         summary: listSummary(r),
@@ -1065,6 +1104,26 @@ router.get("/counts", canReadVouchers, async (req: any, res) => {
 });
 
 /**
+ * Our cost and what we make on it — displayPrice.actualPrice and
+ * computed.margin / computed.serviceFee — are for adminVouchers WRITE holders
+ * (and a real SUPERADMIN) only. A READ-only caller gets the price as it
+ * prints: inputs that are on the voucher plus computed.roomCharges/gst/total.
+ */
+function withoutCost(displayPrice: any) {
+  if (!displayPrice) return null;
+  const { actualPrice: _a, computed, ...rest } = displayPrice;
+  if (!computed) return rest;
+  const { margin: _m, serviceFee: _s, ...printed } = computed;
+  return { ...rest, computed: printed };
+}
+
+/** Same rule as canWriteVouchers: canReadVouchers has stamped the caller's access level. */
+function canSeeVoucherCost(req: any): boolean {
+  if (isSuperAdmin(req)) return true;
+  return typeof req.permissionAccess === "string" && hasAccess(req.permissionAccess, "WRITE");
+}
+
+/**
  * GET /api/vouchers/:id
  */
 router.get("/:id", canReadVouchers, async (req: any, res) => {
@@ -1077,7 +1136,7 @@ router.get("/:id", canReadVouchers, async (req: any, res) => {
   // The dates — and the hotel's cancellation lines — as the PDF resolves
   // them, plus the refundability the PDF uses (three-state; older records
   // stored a collapsed boolean), for the page's Summary. Read-only.
-  return res.json(voucherDetailBody(row));
+  return res.json(voucherDetailBody(row, { withCost: canSeeVoucherCost(req) }));
 });
 
 /**

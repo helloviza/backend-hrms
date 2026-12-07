@@ -131,13 +131,35 @@ const VoucherExtractionSchema = new Schema(
      * it is never read from or prefilled by the source document (a supplier
      * voucher's price is usually our cost), and a correction or re-extraction
      * of extractedJson never touches it. Absent/null = no price printed.
+     *
+     * Two shapes (the route validates which; the schema only stores):
+     *   - single amount { amount, currency, inclusiveOfTaxes } — any currency
+     *     for older records, non-INR only for new ones;
+     *   - GST price (INR) { kind: "GST", currency: "INR", actualPrice,
+     *     quotedPrice, gstMode, gstRate, showGstAmount, computed } — computed
+     *     by @plumtrips/shared computeVoucherGst on the server, never taken
+     *     from the client. actualPrice is our cost: it never prints, and only
+     *     GET /:id (and the display-price routes' reply) return it.
      */
     displayPrice: {
       type: new Schema(
         {
-          amount: { type: Number, required: true },
+          kind: { type: String, enum: ["GST"] },
+          amount: { type: Number },
           currency: { type: String, enum: ["INR", "USD", "AED", "EUR", "GBP", "SGD", "THB"], required: true },
-          inclusiveOfTaxes: { type: Boolean, required: true },
+          inclusiveOfTaxes: { type: Boolean },
+          actualPrice: { type: Number },
+          quotedPrice: { type: Number },
+          gstMode: { type: String, enum: ["MARKUP", "FULL"] },
+          gstRate: { type: Number, enum: [0, 5, 12, 18] },
+          showGstAmount: { type: Boolean },
+          computed: {
+            roomCharges: { type: Number },
+            serviceFee: { type: Number },
+            gst: { type: Number },
+            total: { type: Number },
+            margin: { type: Number },
+          },
           setBy: { type: Schema.Types.ObjectId, ref: "User" },
           setAt: { type: Date },
         },

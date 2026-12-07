@@ -4,6 +4,7 @@ import { describe, it, expect } from "vitest";
 import { inflateSync } from "node:zlib";
 import { generateTravelPDF, v1ImportantNotes } from "./pdfService.js";
 import { adaptHotel } from "./voucherAdapter.js";
+import { gstDisplayPrice, type GstPriceInput } from "@plumtrips/shared/voucher-templates/displayPrice";
 
 /**
  * The text of a pdfkit PDF, one string per text-showing operator. pdfkit
@@ -92,5 +93,47 @@ describe("v1 pdfkit: display price", () => {
   it("no price → no TOTAL AMOUNT line", async () => {
     expect(pdfText(await generateTravelPDF(hotel([])))).not.toContain("TOTAL AMOUNT");
     expect(pdfText(await generateTravelPDF(hotel([]), { displayPrice: null }))).not.toContain("TOTAL AMOUNT");
+  });
+});
+
+describe("v1 pdfkit: GST price (Summary of Charges, in place of TOTAL AMOUNT)", () => {
+  const ACTUAL = 8123.45;
+  const FULL: GstPriceInput = { actualPrice: ACTUAL, quotedPrice: 10000, gstMode: "FULL", gstRate: 18, showGstAmount: false };
+  const MARKUP_HIDDEN: GstPriceInput = { ...FULL, gstMode: "MARKUP" };
+  const MARKUP_SHOWN: GstPriceInput = { ...FULL, gstMode: "MARKUP", showGstAmount: true };
+  const pdf = async (p: GstPriceInput) => pdfText(await generateTravelPDF(hotel([NORMAL_NOTE]), { displayPrice: gstDisplayPrice(p) }));
+
+  it("FULL: Room Charges / GST @18% / Total, INR not ₹", async () => {
+    const t = await pdf(FULL);
+    for (const s of ["SUMMARY OF CHARGES", "Room Charges", "INR 10,000.00", "GST @18%", "INR 1,800.00", "Total", "INR 11,800.00"]) {
+      expect(t).toContain(s);
+    }
+    expect(t).not.toContain("TOTAL AMOUNT");
+    expect(t).not.toContain("₹");
+  });
+
+  it("MARKUP, GST hidden: Total Room Charges INR 10,000.00 (inclusive of all taxes)", async () => {
+    const t = await pdf(MARKUP_HIDDEN);
+    for (const s of ["SUMMARY OF CHARGES", "Total Room Charges", "INR 10,000.00", "(inclusive of all taxes)"]) expect(t).toContain(s);
+    expect(t).not.toContain("GST @");
+    expect(t).not.toContain("286.25");
+  });
+
+  it("MARKUP, GST shown: Total Room Charges + Inclusive of GST @18%: INR 286.25", async () => {
+    const t = await pdf(MARKUP_SHOWN);
+    for (const s of ["Total Room Charges", "INR 10,000.00", "Inclusive of GST @18%:", "INR 286.25"]) expect(t).toContain(s);
+  });
+
+  it("never prints the actual price, the service fee, the margin, or IGST/CGST/SGST", async () => {
+    for (const p of [FULL, MARKUP_HIDDEN, MARKUP_SHOWN]) {
+      const t = await pdf(p);
+      for (const s of ["8,123.45", "8123.45", "8,123", "1,590.30", "1590.3", "1,876.55", "1876.55"]) expect(t).not.toContain(s);
+      expect(t).not.toMatch(/IGST|CGST|SGST/);
+    }
+  });
+
+  it("the stay schedule still follows the block (layout grows, nothing overlaps the header)", async () => {
+    const t = await pdf(FULL);
+    expect(t.indexOf("SUMMARY OF CHARGES")).toBeLessThan(t.indexOf("CHECK-IN"));
   });
 });

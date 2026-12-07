@@ -46,7 +46,7 @@ import logger from "../utils/logger.js";
 import { statedNonRefundable } from "./voucherNormalize.js";
 import { isPriceNote } from "./voucherPriceNotes.js";
 import { leadingCount } from "@plumtrips/shared/voucher-templates/counts";
-import { isDisplayPriceCurrency, type DisplayPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
+import { voucherPriceFromStored, type VoucherPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
 import {
   buildDateContext,
   fmtDay,
@@ -144,15 +144,13 @@ export function adapterInput(record: any): PlumtripsVoucher {
 /**
  * The record's ops-entered client price, as the templates take it — or null.
  * Hotel records only; anything malformed counts as no price rather than
- * printing something odd.
+ * printing something odd. A GST price is recomputed from its inputs (never a
+ * stored total) and comes back WITHOUT its actual price: nothing downstream
+ * of this — v2 HTML, the Lambda, v1 pdfkit — ever holds our cost.
  */
-export function displayPriceOf(record: any): DisplayPrice | null {
+export function displayPriceOf(record: any): VoucherPrice | null {
   if (record?.docType && record.docType !== "hotel") return null;
-  const p = record?.displayPrice;
-  if (!p || typeof p !== "object") return null;
-  const amount = Number(p.amount);
-  if (!Number.isFinite(amount) || amount <= 0 || !isDisplayPriceCurrency(p.currency)) return null;
-  return { amount, currency: p.currency, inclusiveOfTaxes: p.inclusiveOfTaxes !== false };
+  return voucherPriceFromStored(record?.displayPrice);
 }
 
 function dateContextFor(v: PlumtripsVoucher, ctx?: AdaptContext): DateContext {

@@ -6,7 +6,8 @@
 //   - bad amounts / currencies refused, nothing stored
 //   - a record that can't render (422) or a failed render keeps the old price
 //   - PATCH extractedJson and POST /render keep the price
-//   - GET /:id carries it; the queue carries only hasDisplayPrice
+//   - GET /:id carries it (the cost only for WRITE / SUPERADMIN); the queue
+//     carries only hasDisplayPrice
 //   - with the Lambda flag on, the v2 HTML has the Total Amount row
 //
 // Real: vouchers router, VoucherExtraction model, adapter, shared hotel
@@ -17,6 +18,7 @@ import express from "express";
 import request from "supertest";
 import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { formatVoucherPriceText, voucherPriceFromStored } from "@plumtrips/shared/voucher-templates/displayPrice";
 
 process.env.NODE_ENV = "test";
 process.env.JWT_SECRET ||= "jwt-secret-for-tests";
@@ -43,11 +45,13 @@ vi.mock("../middleware/requireFeature.js", () => ({
   requireFeature: () => (_req: any, _res: any, next: any) => next(),
   requireAnyFeature: () => (_req: any, _res: any, next: any) => next(),
 }));
-// The grant level comes from x-test-grant (default WRITE): READ fails a WRITE guard.
+// The grant level comes from x-test-grant (default WRITE): READ fails a WRITE
+// guard. Like the real guard, an admitted caller gets req.permissionAccess.
 vi.mock("../middleware/requirePermission.js", () => {
   const gate = (level: string) => (req: any, res: any, next: any) => {
     const have = String(req.headers["x-test-grant"] || "WRITE");
-    if (level === "WRITE" && have !== "WRITE") return res.status(403).json({ message: "Forbidden" });
+    if (level === "WRITE" && have !== "WRITE" && have !== "FULL") return res.status(403).json({ message: "Forbidden" });
+    req.permissionAccess = have;
     next();
   };
   return {
@@ -55,8 +59,15 @@ vi.mock("../middleware/requirePermission.js", () => {
     requireAnyPermission: (_keys: string[], level: string) => gate(level),
   };
 });
+// Every upload's metadata (file name, prefix — everything but the bytes) is
+// kept, to prove a price never reaches a file name or key.
+const uploads = vi.hoisted(() => [] as string[]);
 vi.mock("../utils/s3Upload.js", () => ({
-  uploadBufferToS3: async () => ({ bucket: "b", key: `rendered-${Math.random()}.pdf`, url: "u" }),
+  uploadBufferToS3: async (opts: any) => {
+    const { buffer: _b, ...meta } = opts ?? {};
+    uploads.push(JSON.stringify(meta));
+    return { bucket: "b", key: `rendered-${Math.random()}.pdf`, url: "u" };
+  },
   deleteObject: async () => {},
 }));
 vi.mock("../utils/s3Presign.js", () => ({ presignGetObject: async () => "signed://x" }));
@@ -120,7 +131,17 @@ function hotelDoc(over: Record<string, any> = {}) {
 }
 const insert = async (doc: Record<string, any>) => (await col().insertOne(doc)).insertedId;
 const stored = async (id: any) => (await col().findOne({ _id: id })) as any;
+// An INR single amount: how records priced before the GST price look. Still
+// valid and still printed, but PUT no longer accepts one (INR = GST price).
 const PRICE = { amount: 12500, currency: "INR", inclusiveOfTaxes: true };
+// The single amount PUT still takes: another currency.
+const SINGLE = { amount: 12500, currency: "USD", inclusiveOfTaxes: true };
+// GST prices. The actual price (our cost) is chosen to be unmistakable: it, the
+// service fee and the margin must never appear outside GET /:id.
+const ACTUAL = 8123.45;
+const GST_FULL = { kind: "GST", actualPrice: ACTUAL, quotedPrice: 10000, gstMode: "FULL", gstRate: 18 };
+const GST_MARKUP = { ...GST_FULL, gstMode: "MARKUP", showGstAmount: true };
+const SECRETS = ["8123.45", "8,123.45", "1876.55", "1,876.55", "1590.3", "1,590.30"];
 const put = (id: any, body: any, grant = "WRITE") => asA(request(app).put(`/api/vouchers/${id}/display-price`), grant).send(body);
 const del = (id: any, grant = "WRITE") => asA(request(app).delete(`/api/vouchers/${id}/display-price`), grant);
 
@@ -138,31 +159,32 @@ beforeEach(async () => {
   state.lambda = false;
   state.failV1 = false;
   state.lambdaHtml.length = 0;
+  uploads.length = 0;
 });
 
 describe("set / edit / remove", () => {
   it("PUT stores the price, re-renders with it and returns the updated record", async () => {
     const id = await insert(hotelDoc());
-    const r = await put(id, PRICE);
+    const r = await put(id, SINGLE);
     expect(r.status).toBe(200);
-    expect(r.body.displayPrice).toMatchObject(PRICE);
+    expect(r.body.displayPrice).toMatchObject(SINGLE);
     expect(r.body.displayPrice.setAt).toBeTruthy();
     expect(String(r.body.displayPrice.setBy)).toBe(String(USER));
     expect(r.body.renderedRevision).toBe(2);
     expect(r.body.displayDates).toBeDefined(); // same shape as GET /:id
 
     const row = await stored(id);
-    expect(row.displayPrice).toMatchObject(PRICE);
+    expect(row.displayPrice).toMatchObject(SINGLE);
     expect(row.extractedJson.displayPrice).toBeUndefined(); // never inside extractedJson
     expect(row.renderedS3.key).not.toBe("old.pdf");
     expect(row.supersededRenders.map((x: any) => x.key)).toEqual(["old.pdf"]);
     expect(v1Mock).toHaveBeenCalledTimes(1);
-    expect(v1Mock.mock.calls[0][1]).toEqual({ displayPrice: PRICE });
+    expect(v1Mock.mock.calls[0][1]).toEqual({ displayPrice: SINGLE });
   });
 
   it("PUT again edits it", async () => {
     const id = await insert(hotelDoc());
-    await put(id, PRICE);
+    await put(id, SINGLE);
     const r = await put(id, { amount: "1250.5", currency: "USD", inclusiveOfTaxes: false });
     expect(r.status).toBe(200);
     expect(r.body.displayPrice).toMatchObject({ amount: 1250.5, currency: "USD", inclusiveOfTaxes: false });
@@ -182,7 +204,7 @@ describe("set / edit / remove", () => {
 describe("who and what", () => {
   it("a flight voucher is refused (400), nothing stored, nothing rendered", async () => {
     const id = await insert(hotelDoc({ docType: "flight", extractedJson: { type: "flight" } }));
-    const r = await put(id, PRICE);
+    const r = await put(id, SINGLE);
     expect(r.status).toBe(400);
     expect(r.body.message).toMatch(/hotel/i);
     expect((await stored(id)).displayPrice).toBeUndefined();
@@ -192,31 +214,34 @@ describe("who and what", () => {
 
   it("READ-only: 403 on PUT and DELETE", async () => {
     const id = await insert(hotelDoc({ displayPrice: { ...PRICE } }));
-    expect((await put(id, { ...PRICE, amount: 99 }, "READ")).status).toBe(403);
+    expect((await put(id, { ...SINGLE, amount: 99 }, "READ")).status).toBe(403);
+    expect((await put(id, GST_FULL, "READ")).status).toBe(403);
     expect((await del(id, "READ")).status).toBe(403);
     expect((await stored(id)).displayPrice.amount).toBe(12500);
   });
 
   it("another workspace's record: 404", async () => {
     const id = await insert(hotelDoc());
-    expect((await asB(request(app).put(`/api/vouchers/${id}/display-price`)).send(PRICE)).status).toBe(404);
+    expect((await asB(request(app).put(`/api/vouchers/${id}/display-price`)).send(SINGLE)).status).toBe(404);
+    expect((await asB(request(app).put(`/api/vouchers/${id}/display-price`)).send(GST_FULL)).status).toBe(404);
     expect((await asB(request(app).delete(`/api/vouchers/${id}/display-price`))).status).toBe(404);
     expect((await stored(id)).displayPrice).toBeUndefined();
   });
 
   it.each([
-    [{ ...PRICE, amount: 0 }, "amount"],
-    [{ ...PRICE, amount: -5 }, "amount"],
-    [{ ...PRICE, amount: 12.345 }, "amount"],
-    [{ ...PRICE, amount: "12.345" }, "amount"],
-    [{ ...PRICE, amount: 10_000_000 }, "amount"],
-    [{ ...PRICE, amount: "abc" }, "amount"],
-    [{ ...PRICE, amount: "" }, "amount"],
-    [{ currency: "INR", inclusiveOfTaxes: true }, "amount"],
-    [{ ...PRICE, currency: "JPY" }, "currency"],
-    [{ ...PRICE, currency: "inr" }, "currency"],
-    [{ ...PRICE, currency: undefined }, "currency"],
-    [{ ...PRICE, inclusiveOfTaxes: "yes" }, "inclusiveOfTaxes"],
+    [{ ...SINGLE, amount: 0 }, "amount"],
+    [{ ...SINGLE, amount: -5 }, "amount"],
+    [{ ...SINGLE, amount: 12.345 }, "amount"],
+    [{ ...SINGLE, amount: "12.345" }, "amount"],
+    [{ ...SINGLE, amount: 10_000_000 }, "amount"],
+    [{ ...SINGLE, amount: "abc" }, "amount"],
+    [{ ...SINGLE, amount: "" }, "amount"],
+    [{ currency: "USD", inclusiveOfTaxes: true }, "amount"],
+    [PRICE, "currency"], // an INR single amount: INR prices are GST prices now
+    [{ ...SINGLE, currency: "JPY" }, "currency"],
+    [{ ...SINGLE, currency: "inr" }, "currency"],
+    [{ ...SINGLE, currency: undefined }, "currency"],
+    [{ ...SINGLE, inclusiveOfTaxes: "yes" }, "inclusiveOfTaxes"],
   ])("refuses %j (400 on %s)", async (body, field) => {
     const id = await insert(hotelDoc());
     const r = await put(id, body);
@@ -228,7 +253,8 @@ describe("who and what", () => {
 
   it("accepts the largest amount below the cap", async () => {
     const id = await insert(hotelDoc());
-    expect((await put(id, { ...PRICE, amount: 9_999_999.99 })).status).toBe(200);
+    expect((await put(id, { ...SINGLE, amount: 9_999_999.99 })).status).toBe(200);
+    expect((await put(id, { ...GST_FULL, actualPrice: 9_999_999.99, quotedPrice: 9_999_999.99 })).status).toBe(200);
   });
 });
 
@@ -236,7 +262,7 @@ describe("price and PDF never disagree", () => {
   it("a record that can't render: 422 with the validation, old price kept", async () => {
     const ej = hotelDoc().extractedJson;
     const id = await insert(hotelDoc({ displayPrice: { ...PRICE }, extractedJson: { ...ej, booking_info: { booking_id: "BK-77" } } }));
-    const r = await put(id, { ...PRICE, amount: 500 });
+    const r = await put(id, { ...SINGLE, amount: 500 });
     expect(r.status).toBe(422);
     expect(r.body.message).toBe("Price not saved: Cannot render: missing required fields (booking_info.custom_logo)");
     expect(r.body.validation.blockingMissing).toContain("booking_info.custom_logo");
@@ -246,7 +272,7 @@ describe("price and PDF never disagree", () => {
   it("a failed render: 500 with the real reason, old price and old PDF kept", async () => {
     const id = await insert(hotelDoc({ displayPrice: { ...PRICE } }));
     state.failV1 = true;
-    const r = await put(id, { ...PRICE, amount: 500 });
+    const r = await put(id, { ...SINGLE, amount: 500 });
     expect(r.status).toBe(500);
     expect(r.body.message).toBe("Price not saved: pdfkit exploded");
     expect(r.body.reason).toBe("pdfkit exploded");
@@ -317,14 +343,234 @@ describe("v2 (Lambda flag on)", () => {
   it("the shared template gets the price: a Total Amount row in the summary card", async () => {
     state.lambda = true;
     const id = await insert(hotelDoc());
-    await put(id, PRICE).expect(200);
+    await put(id, SINGLE).expect(200);
     expect(v1Mock).not.toHaveBeenCalled();
     expect((await stored(id)).renderedTemplateVersion).toBe("v2-sbt");
     const html = state.lambdaHtml[0];
     expect(html).toContain("Total Amount");
-    expect(html).toContain("₹12,500 (inclusive of all taxes)");
+    expect(html).toContain("USD 12,500.00 (inclusive of all taxes)");
 
     await del(id).expect(200);
     expect(state.lambdaHtml[1]).not.toContain("Total Amount");
+  });
+});
+
+describe("GST price (INR)", () => {
+  it("FULL: stored with the server's figures; the renderer gets no actual price", async () => {
+    const id = await insert(hotelDoc());
+    const r = await put(id, GST_FULL);
+    expect(r.status).toBe(200);
+    const row = await stored(id);
+    expect(row.displayPrice).toMatchObject({
+      kind: "GST", currency: "INR", actualPrice: ACTUAL, quotedPrice: 10000, gstMode: "FULL", gstRate: 18, showGstAmount: false,
+      computed: { roomCharges: 10000, gst: 1800, total: 11800, margin: 1876.55 },
+    });
+    expect(row.displayPrice.setAt).toBeTruthy();
+    // the reply is GET /:id's body: ops see their own cost
+    expect(r.body.displayPrice.actualPrice).toBe(ACTUAL);
+
+    const printed = v1Mock.mock.calls[0][1].displayPrice;
+    expect(printed).toEqual({
+      kind: "GST", currency: "INR", quotedPrice: 10000, gstMode: "FULL", gstRate: 18, showGstAmount: false,
+      roomCharges: 10000, gst: 1800, total: 11800,
+    });
+    for (const x of SECRETS) expect(JSON.stringify(v1Mock.mock.calls[0])).not.toContain(x);
+  });
+
+  it("MARKUP with the GST shown: GST inside the quoted price", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_MARKUP).expect(200);
+    expect((await stored(id)).displayPrice).toMatchObject({
+      gstMode: "MARKUP", showGstAmount: true,
+      computed: { roomCharges: 10000, serviceFee: 1590.3, gst: 286.25, total: 10000, margin: 1590.3 },
+    });
+    expect(v1Mock.mock.calls[0][1].displayPrice).toMatchObject({ gst: 286.25, total: 10000, showGstAmount: true });
+  });
+
+  it("the 8000 / 10000 markup example stores 305.08 GST, total 10000", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, { ...GST_MARKUP, actualPrice: 8000 }).expect(200);
+    expect((await stored(id)).displayPrice.computed).toMatchObject({ gst: 305.08, serviceFee: 1694.92, total: 10000 });
+  });
+
+  it("ignores totals the client sends: the server works them out", async () => {
+    const id = await insert(hotelDoc());
+    const tampered = {
+      ...GST_FULL, gst: 1, total: 1, roomCharges: 1, serviceFee: 1, margin: 1,
+      computed: { roomCharges: 1, gst: 1, total: 1, margin: 1 }, setBy: String(oid()), extra: "x",
+    };
+    await put(id, tampered).expect(200);
+    const row = await stored(id);
+    expect(row.displayPrice.computed).toEqual({ roomCharges: 10000, gst: 1800, total: 11800, margin: 1876.55 });
+    expect(String(row.displayPrice.setBy)).toBe(String(USER));
+    expect(row.displayPrice.extra).toBeUndefined();
+    expect(row.displayPrice.gst).toBeUndefined();
+    expect(v1Mock.mock.calls[0][1].displayPrice.total).toBe(11800);
+  });
+
+  it("FULL never keeps showGstAmount", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, { ...GST_FULL, showGstAmount: true }).expect(200);
+    expect((await stored(id)).displayPrice.showGstAmount).toBe(false);
+  });
+
+  it.each([
+    [{ ...GST_FULL, actualPrice: 0 }, "actualPrice"],
+    [{ ...GST_FULL, actualPrice: "1.234" }, "actualPrice"],
+    [{ ...GST_FULL, actualPrice: undefined }, "actualPrice"],
+    [{ ...GST_FULL, quotedPrice: -1 }, "quotedPrice"],
+    [{ ...GST_FULL, quotedPrice: 10_000_000 }, "quotedPrice"],
+    [{ ...GST_FULL, gstMode: "ON_FULL" }, "gstMode"],
+    [{ ...GST_FULL, gstRate: 28 }, "gstRate"],
+    [{ ...GST_FULL, gstRate: undefined }, "gstRate"],
+    [{ ...GST_MARKUP, showGstAmount: "no" }, "showGstAmount"],
+    [{ ...GST_FULL, currency: "USD" }, "currency"],
+  ])("refuses %j (400 on %s), nothing stored, nothing rendered", async (body, field) => {
+    const id = await insert(hotelDoc({ displayPrice: { ...PRICE } }));
+    const r = await put(id, body);
+    expect(r.status).toBe(400);
+    expect(r.body.errors[field]).toBeTruthy();
+    expect((await stored(id)).displayPrice).toMatchObject(PRICE);
+    expect(v1Mock).not.toHaveBeenCalled();
+  });
+
+  it("GST → single amount replaces the whole price: no actual price left behind", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_FULL).expect(200);
+    await put(id, SINGLE).expect(200);
+    const dp = (await stored(id)).displayPrice;
+    expect(dp).toMatchObject(SINGLE);
+    for (const k of ["kind", "actualPrice", "quotedPrice", "computed"]) expect(dp[k]).toBeUndefined();
+  });
+
+  it("a legacy INR record keeps printing as before; replacing it with a GST price works", async () => {
+    const id = await insert(hotelDoc({ displayPrice: { ...PRICE } }));
+    await asA(request(app).post(`/api/vouchers/${id}/render`)).expect(200);
+    expect(v1Mock.mock.calls[0][1]).toEqual({ displayPrice: PRICE });
+    await put(id, GST_FULL).expect(200);
+    expect((await stored(id)).displayPrice.amount).toBeUndefined();
+  });
+
+  it("POST /render and PATCH keep the GST price, still without the actual price", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_MARKUP).expect(200);
+    await asA(request(app).patch(`/api/vouchers/${id}`)).send({ extractedJson: hotelDoc().extractedJson }).expect(200);
+    await asA(request(app).post(`/api/vouchers/${id}/render`)).expect(200);
+    const last = v1Mock.mock.calls.at(-1)![1].displayPrice;
+    expect(last).toMatchObject({ kind: "GST", gst: 286.25 });
+    expect("actualPrice" in last).toBe(false);
+  });
+});
+
+describe("GST price: where the actual price may appear", () => {
+  const asUser = (r: request.Test, user: Record<string, unknown>, grant: string) =>
+    r.set("x-test-user", JSON.stringify({ _id: String(USER), ...user })).set("x-test-ws", String(WS_A)).set("x-test-grant", grant);
+
+  it("GET /:id: the cost and margin go to adminVouchers WRITE / FULL holders", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_MARKUP).expect(200);
+    for (const grant of ["WRITE", "FULL"]) {
+      const r = await asA(request(app).get(`/api/vouchers/${id}`), grant).expect(200);
+      expect(r.body.displayPrice).toMatchObject({
+        kind: "GST",
+        actualPrice: ACTUAL,
+        computed: { roomCharges: 10000, serviceFee: 1590.3, gst: 286.25, total: 10000, margin: 1590.3 },
+      });
+    }
+  });
+
+  it("GET /:id: and to a real SUPERADMIN, whatever the grant", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_MARKUP).expect(200);
+    const r = await asUser(request(app).get(`/api/vouchers/${id}`), { roles: ["SUPERADMIN"] }, "READ").expect(200);
+    expect(r.body.displayPrice).toMatchObject({ actualPrice: ACTUAL, computed: { margin: 1590.3, serviceFee: 1590.3 } });
+  });
+
+  it("GET /:id for READ-only: the price as it prints, without the cost, margin or service fee", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_MARKUP).expect(200);
+    const callers: Array<[Record<string, unknown>, string]> = [
+      [{ roles: ["ADMIN"] }, "READ"],
+      // A SUPERADMIN impersonating a demo user is not a real SUPERADMIN.
+      [{ roles: ["SUPERADMIN"], _demoImpersonation: true }, "READ"],
+    ];
+    for (const [user, grant] of callers) {
+      const r = await asUser(request(app).get(`/api/vouchers/${id}`), user, grant).expect(200);
+      const dp = r.body.displayPrice;
+      expect(dp).toEqual({
+        kind: "GST", currency: "INR", quotedPrice: 10000, gstMode: "MARKUP", gstRate: 18, showGstAmount: true,
+        computed: { roomCharges: 10000, gst: 286.25, total: 10000 },
+        setBy: expect.any(String), setAt: expect.any(String),
+      });
+      for (const x of SECRETS) expect(JSON.stringify(r.body)).not.toContain(x);
+      // …and it still prints the same lines the voucher does.
+      expect(formatVoucherPriceText(voucherPriceFromStored(dp)!)).toBe(
+        formatVoucherPriceText(voucherPriceFromStored((await stored(id)).displayPrice)!),
+      );
+    }
+  });
+
+  it("GET /:id for READ-only: a FULL price keeps its printed lines too", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_FULL).expect(200);
+    const r = await asA(request(app).get(`/api/vouchers/${id}`), "READ").expect(200);
+    expect(r.body.displayPrice.computed).toEqual({ roomCharges: 10000, gst: 1800, total: 11800 });
+    expect("actualPrice" in r.body.displayPrice).toBe(false);
+    expect(formatVoucherPriceText(voucherPriceFromStored(r.body.displayPrice)!)).toBe(
+      "Room Charges ₹10,000.00 · GST @18% ₹1,800.00 · Total ₹11,800.00",
+    );
+  });
+
+  it("GET /:id for READ-only: a single-amount price is unchanged", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, SINGLE).expect(200);
+    const w = await asA(request(app).get(`/api/vouchers/${id}`), "WRITE").expect(200);
+    const r = await asA(request(app).get(`/api/vouchers/${id}`), "READ").expect(200);
+    expect(r.body.displayPrice).toEqual(w.body.displayPrice);
+  });
+
+  it("the queue and the counts: never — only hasDisplayPrice", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_MARKUP).expect(200);
+    for (const grant of ["WRITE", "READ"]) {
+      const q = await asA(request(app).get("/api/vouchers/queue"), grant).expect(200);
+      const item = q.body.items.find((i: any) => String(i._id) === String(id));
+      expect(item.hasDisplayPrice).toBe(true);
+      expect("displayPrice" in item).toBe(false);
+      const c = await asA(request(app).get("/api/vouchers/counts"), grant).expect(200);
+      for (const x of [...SECRETS, "286.25", "10000"]) {
+        expect(JSON.stringify(q.body)).not.toContain(x);
+        expect(JSON.stringify(c.body)).not.toContain(x);
+      }
+    }
+  });
+
+  it("the render reply and the uploaded file's name/metadata: never", async () => {
+    const id = await insert(hotelDoc());
+    await put(id, GST_FULL).expect(200);
+    const r = await asA(request(app).post(`/api/vouchers/${id}/render`)).expect(200);
+    expect(uploads.length).toBeGreaterThan(0);
+    for (const x of [...SECRETS, "11800", "11,800"]) {
+      expect(JSON.stringify(r.body)).not.toContain(x);
+      for (const u of uploads) expect(u).not.toContain(x);
+    }
+  });
+
+  it("v2 (Lambda): the Summary of Charges prints, the actual price does not", async () => {
+    state.lambda = true;
+    const id = await insert(hotelDoc());
+    await put(id, GST_FULL).expect(200);
+    await put(id, { ...GST_MARKUP, showGstAmount: false }).expect(200);
+    await put(id, GST_MARKUP).expect(200);
+    const [full, hidden, shown] = state.lambdaHtml;
+    for (const x of ["Summary of Charges", "Room Charges", "₹10,000.00", "GST @18%", "₹1,800.00", "₹11,800.00"]) expect(full).toContain(x);
+    expect(hidden).toContain("(inclusive of all taxes)");
+    expect(hidden).not.toContain("GST @");
+    expect(shown).toContain("Inclusive of GST @18%:");
+    expect(shown).toContain("₹286.25");
+    for (const h of [full, hidden, shown]) {
+      expect(h).not.toContain("Total Amount");
+      for (const x of SECRETS) expect(h).not.toContain(x);
+    }
   });
 });

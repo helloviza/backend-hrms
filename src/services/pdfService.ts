@@ -5,14 +5,22 @@ import fs from 'fs';
 import path from 'path';
 import { PlumtripsVoucher } from '../types/voucher.js';
 import { isPriceNote } from './voucherPriceNotes.js';
-import { formatDisplayPrice, type DisplayPrice } from '@plumtrips/shared/voucher-templates/displayPrice';
+import {
+  PRICE_BLOCK_TITLE,
+  formatDisplayPrice,
+  gstPriceLines,
+  isGstDisplayPrice,
+  type VoucherPrice,
+} from '@plumtrips/shared/voucher-templates/displayPrice';
 
 export type TravelPdfOptions = {
   /**
-   * Hotel only: the ops-entered client price (VoucherExtraction.displayPrice).
-   * Printed as "INR 12,500 (inclusive of all taxes)" — Helvetica has no ₹.
+   * Hotel only: the ops-entered client price (VoucherExtraction.displayPrice),
+   * print-safe (a GST price carries no actual price). A single amount prints
+   * as "INR 12,500 (inclusive of all taxes)" — Helvetica has no ₹; a GST price
+   * as a "SUMMARY OF CHARGES" block (gstPriceLines, as v2 and the preview).
    */
-  displayPrice?: DisplayPrice | null;
+  displayPrice?: VoucherPrice | null;
 };
 
 /** The "Important Information" notes v1 prints: price/payment notes dropped. */
@@ -238,7 +246,30 @@ export const generateTravelPDF = async (data: PlumtripsVoucher, opts: TravelPdfO
       // Total Amount — only when ops set a display price; otherwise the
       // layout is exactly as before.
       let hotelBlockEnd = hotelY + 80;
-      if (opts.displayPrice) {
+      if (opts.displayPrice && isGstDisplayPrice(opts.displayPrice)) {
+        // GST price: the same lines v2 prints, in the right column (x 350,
+        // width 205): label left, amount right-aligned, an optional note under
+        // the amount; the line the client pays bold, ruled when lines precede it.
+        const lines = gstPriceLines(opts.displayPrice, { plainCurrency: true });
+        let y = Math.max(doc.y, hotelY + 59) + 8;
+        doc.fontSize(9).font('Helvetica-Bold').fillColor(textMuted).text(PRICE_BLOCK_TITLE.toUpperCase(), 350, y);
+        y += 13;
+        lines.forEach((l, i) => {
+          if (l.strong && i > 0) {
+            doc.moveTo(350, y - 2).lineTo(555, y - 2).lineWidth(0.5).strokeColor('#CBD5E1').stroke();
+            y += 2;
+          }
+          const font = l.strong ? 'Helvetica-Bold' : 'Helvetica';
+          doc.fontSize(10).font(font).fillColor(textDark).text(l.label, 350, y, { width: 115 });
+          doc.fontSize(10).font(font).fillColor(textDark).text(l.amount, 465, y, { width: 90, align: 'right' });
+          y += 13;
+          if (l.suffix) {
+            doc.fontSize(8).font('Helvetica').fillColor(textMuted).text(l.suffix, 350, y, { width: 205, align: 'right' });
+            y += 11;
+          }
+        });
+        hotelBlockEnd = Math.max(hotelBlockEnd, y + 10);
+      } else if (opts.displayPrice && !isGstDisplayPrice(opts.displayPrice)) {
         const roomEnd = Math.max(doc.y, hotelY + 59);
         doc.fontSize(9).font('Helvetica-Bold').fillColor(textMuted).text('TOTAL AMOUNT', 350, roomEnd + 8);
         doc.fontSize(10).font('Helvetica-Bold').fillColor(textDark)

@@ -11,7 +11,7 @@
 import QRCode from "qrcode";
 import { chipIcon, iconArrowRight, iconCheck, iconPin, iconPrinter, iconWarning } from "./icons.js";
 import { buildCancellationChips, TONE_PALETTE, parseTBODate, formatDateShort, isCancelDateValid as _isCancelDateValid, } from "./cancellationPolicy.js";
-import { formatDisplayPrice } from "./displayPrice.js";
+import { PRICE_BLOCK_TITLE, formatDisplayPrice, gstPriceLines, isGstDisplayPrice, } from "./displayPrice.js";
 async function generateQRDataUrl(text) {
     try {
         return await QRCode.toDataURL(text, {
@@ -288,8 +288,25 @@ export async function generateHotelVoucherHTML(params) {
           <div style="font-size:9px;font-weight:700;color:#6B7280;text-transform:uppercase;letter-spacing:1.5px;margin-bottom:4px;">${label}</div>
           <div style="font-weight:700;color:#002a58;font-size:12px;line-height:1.5;">${value}</div>
         </div>`;
+    // The GST price: label left, amount right; the line the client pays is bold,
+    // with a rule above it when other lines come before it (FULL's Total). The
+    // block never splits across pages: a split total is worse than a 3rd page.
+    const chargesBlock = (lines) => `<div style="grid-column:1/-1;margin-top:2px;padding-top:12px;border-top:1px solid #e2e4e7;break-inside:avoid;page-break-inside:avoid;" data-block="charges">
+          <div style="font-size:9px;font-weight:700;color:#6B7280;text-transform:uppercase;letter-spacing:1.5px;margin-bottom:4px;">${esc(PRICE_BLOCK_TITLE)}</div>
+          <table style="width:100%;border-collapse:collapse;font-size:12px;line-height:1.3;color:#002a58;">${lines
+        .map((l, i) => {
+        const rule = l.strong && i > 0 ? "border-top:1px solid #d5d8dc;padding-top:2px;" : "";
+        const weight = l.strong ? "800" : "600";
+        return `<tr><td style="padding:0 12px 0 0;font-weight:${weight};${rule}">${esc(l.label)}</td><td style="padding:0;text-align:right;white-space:nowrap;font-weight:${weight};font-variant-numeric:tabular-nums;${rule}">${esc(l.amount)}${l.suffix ? ` <span style="font-weight:600;color:#6B7280;">${esc(l.suffix)}</span>` : ""}</td></tr>`;
+    })
+        .join("")}</table>
+        </div>`;
     const stayRowHtml = stayParts.length > 0 ? fullRow("Stay", stayParts.map((x) => esc(x)).join(" &middot; ")) : "";
-    const displayPriceHtml = displayPrice ? fullRow("Total Amount", esc(formatDisplayPrice(displayPrice))) : "";
+    const displayPriceHtml = !displayPrice
+        ? ""
+        : isGstDisplayPrice(displayPrice)
+            ? chargesBlock(gstPriceLines(displayPrice))
+            : fullRow("Total Amount", esc(formatDisplayPrice(displayPrice)));
     const specialRequestsHtml = (specialRequests || "").trim() ? fullRow("Special requests", esc((specialRequests || "").trim())) : "";
     const phoneHtml = (hotelPhone || "").trim()
         ? `<div style="font-size:12px;color:#6B7280;line-height:1.5;margin:-18px 0 24px 0;">Tel: ${esc((hotelPhone || "").trim())}</div>`

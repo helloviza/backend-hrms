@@ -1,5 +1,5 @@
 // apps/backend/src/types/voucher.ts
-import type { DisplayPriceCurrency } from "@plumtrips/shared/voucher-templates/displayPrice";
+import type { VoucherPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
 export type VoucherType = "hotel" | "flight";
 export type LayoutType = "SINGLE" | "DUAL" | "GROUP";
 
@@ -123,6 +123,7 @@ export interface PlumtripsVoucher {
 
   // Hotel only — VoucherExtraction.displayPrice (the ops-entered client
   // price), merged in at render time by adapterInput like isDemo. Never
-  // persisted into extractedJson.
-  displayPrice?: { amount: number; currency: DisplayPriceCurrency; inclusiveOfTaxes: boolean } | null;
+  // persisted into extractedJson. The print-safe form: a GST price here has
+  // no actual price (voucherPriceFromStored drops it).
+  displayPrice?: VoucherPrice | null;
 }

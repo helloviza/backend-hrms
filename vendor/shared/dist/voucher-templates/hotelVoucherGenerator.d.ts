@@ -1,6 +1,6 @@
 import type { OfferItem } from "./ticketGenerator.js";
 import { parseTBODate, isCancelDateValid as _isCancelDateValid, type CancellationTone } from "./cancellationPolicy.js";
-import { type DisplayPrice } from "./displayPrice.js";
+import { type VoucherPrice } from "./displayPrice.js";
 export declare const parseCancelDate: typeof parseTBODate;
 export declare const isCancelDateValid: typeof _isCancelDateValid;
 export declare function formatCancelDate(dateStr: string | null | undefined): string;
@@ -93,10 +93,12 @@ export interface HotelVoucherParams {
     /**
      * A client-facing price ops typed in on /admin/vouchers — never the source
      * voucher's own price (usually our cost), and unrelated to totalFare, which
-     * the template deliberately does not print. Set → a "Total Amount" row in
-     * the summary card; absent → no row, and the voucher is byte-identical.
+     * the template deliberately does not print. A single amount → a "Total
+     * Amount" row in the summary card; a GST price → a "Summary of Charges"
+     * block in the same place (it carries no actual price, so none can print);
+     * absent → nothing, and the voucher is byte-identical.
      */
-    displayPrice?: DisplayPrice | null;
+    displayPrice?: VoucherPrice | null;
 }
 /**
  * One line of the voucher's "Cancellation Policy" section, exactly as the PDF
