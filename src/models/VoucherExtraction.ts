@@ -125,6 +125,27 @@ const VoucherExtractionSchema = new Schema(
     /** Set when a record stuck in PROCESSING was failed with "Timed out" (F-05). */
     timedOutAt: { type: Date, default: undefined },
 
+    /**
+     * Hotel only: the client-facing price ops typed in ("Display price"),
+     * printed on the rendered voucher. Deliberately NOT inside extractedJson:
+     * it is never read from or prefilled by the source document (a supplier
+     * voucher's price is usually our cost), and a correction or re-extraction
+     * of extractedJson never touches it. Absent/null = no price printed.
+     */
+    displayPrice: {
+      type: new Schema(
+        {
+          amount: { type: Number, required: true },
+          currency: { type: String, enum: ["INR", "USD", "AED", "EUR", "GBP", "SGD", "THB"], required: true },
+          inclusiveOfTaxes: { type: Boolean, required: true },
+          setBy: { type: Schema.Types.ObjectId, ref: "User" },
+          setAt: { type: Date },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+
     // Demo Platform — captured at extraction time from req.user.isDemoUser so the
     // voucher render path can watermark output without a downstream DB lookup.
     isDemo: { type: Boolean, default: false, index: true },

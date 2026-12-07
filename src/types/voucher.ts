@@ -1,4 +1,5 @@
 // apps/backend/src/types/voucher.ts
+import type { DisplayPriceCurrency } from "@plumtrips/shared/voucher-templates/displayPrice";
 export type VoucherType = "hotel" | "flight";
 export type LayoutType = "SINGLE" | "DUAL" | "GROUP";
 
@@ -119,4 +120,9 @@ export interface PlumtripsVoucher {
   // adapter can forward the watermark signal into the template props. NOT
   // persisted into extractedJson; injected by the render route per Sprint 2 audit P5.
   isDemo?: boolean;
+
+  // Hotel only — VoucherExtraction.displayPrice (the ops-entered client
+  // price), merged in at render time by adapterInput like isDemo. Never
+  // persisted into extractedJson.
+  displayPrice?: { amount: number; currency: DisplayPriceCurrency; inclusiveOfTaxes: boolean } | null;
 }

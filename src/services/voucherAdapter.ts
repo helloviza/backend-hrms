@@ -44,7 +44,9 @@ import {
 } from "@plumtrips/shared/voucher-templates/cancellationPolicy";
 import logger from "../utils/logger.js";
 import { statedNonRefundable } from "./voucherNormalize.js";
+import { isPriceNote } from "./voucherPriceNotes.js";
 import { leadingCount } from "@plumtrips/shared/voucher-templates/counts";
+import { isDisplayPriceCurrency, type DisplayPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
 import {
   buildDateContext,
   fmtDay,
@@ -127,12 +129,30 @@ export interface AdaptContext {
  *   - isDemo from the record (VoucherExtraction.isDemo, set at extraction),
  *     so the template renders the SAMPLE watermark; never persisted;
  *   - refundability as the document stated it (true / false / null) — older
- *     records stored a collapsed boolean (statedNonRefundable).
+ *     records stored a collapsed boolean (statedNonRefundable);
+ *   - displayPrice from the record (hotel only), never from extractedJson.
  */
 export function adapterInput(record: any): PlumtripsVoucher {
   const v: any = { ...(record?.extractedJson ?? {}), isDemo: !!record?.isDemo };
+  // The ops-entered client price lives on the record, never in extractedJson;
+  // a displayPrice inside extractedJson (an edited JSON) is ignored.
+  v.displayPrice = displayPriceOf(record);
   v.policies = { ...(v.policies ?? {}), is_non_refundable: statedNonRefundable(record) };
   return v;
+}
+
+/**
+ * The record's ops-entered client price, as the templates take it — or null.
+ * Hotel records only; anything malformed counts as no price rather than
+ * printing something odd.
+ */
+export function displayPriceOf(record: any): DisplayPrice | null {
+  if (record?.docType && record.docType !== "hotel") return null;
+  const p = record?.displayPrice;
+  if (!p || typeof p !== "object") return null;
+  const amount = Number(p.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || !isDisplayPriceCurrency(p.currency)) return null;
+  return { amount, currency: p.currency, inclusiveOfTaxes: p.inclusiveOfTaxes !== false };
 }
 
 function dateContextFor(v: PlumtripsVoucher, ctx?: AdaptContext): DateContext {
@@ -453,26 +473,9 @@ export function isStayPerk(note: string): boolean {
   return s.length > 0 && s.length <= 90 && PERK_LINE_RE.test(s) && !PERK_EXCLUDE_RE.test(s);
 }
 
-/**
- * A note that states what the booking cost or what was paid for it ("Complete
- * payment to avoid auto cancellation. Amount ₹ 58,530 by 25 Dec", "Booking.com
- * paid 716.67 of this booking … 10,035.57 as the total price"). The extracted
- * voucher goes to the traveller, who must never see the supplier's price, so
- * these are dropped. Needs both a price/payment word AND an amount, and loses
- * to anything about fees the guest pays at the hotel — city/tourist tax,
- * resort fee, deposit, "payable at the property" — which is the guest's to
- * know. Anything else that mentions money stays.
- */
-const PRICE_WORD_RE =
-  /\b(?:amount|total|grand\s+total|booking\s+(?:amount|value|price)|paid|payment|net\s+rate|price)\b/i;
-const AMOUNT_RE =
-  /[₹$€£]\s*\d|\b(?:inr|rs\.?|usd|eur|euro|aed|chf|gbp|sar|aud|sgd|thb|myr)\s*\d|\d\s*(?:inr|usd|eur|euros?|aed|chf|gbp|sar|aud|sgd|thb|myr)\b|\b\d{1,3}(?:,\d{2,3})+(?:\.\d+)?\b|\b\d+\.\d{2}\b/i;
-const AT_HOTEL_FEE_RE =
-  /\b(?:city|tourist|tourism)\s+(?:tax|fee)|\bresort\s+fee|\bdeposit|\bpayable\b|\b(?:paid|pay|collected|charged)\s+(?:directly\s+)?(?:at|to|by)\s+(?:the\s+)?(?:hotel|property)|\bat\s+(?:the\s+)?(?:hotel|property)\b|\bon\s+arrival\b|\bat\s+check[- ]?(?:in|out)\b|\bsupplements?\b/i;
-export function isPriceNote(note: string): boolean {
-  const s = note || "";
-  return PRICE_WORD_RE.test(s) && AMOUNT_RE.test(s) && !AT_HOTEL_FEE_RE.test(s);
-}
+// isPriceNote lives in voucherPriceNotes.ts so the v1 pdfkit renderer uses
+// the very same test; re-exported here for existing importers.
+export { isPriceNote } from "./voucherPriceNotes.js";
 
 /** Notes → { perks for "What's included", the rest for "Important information" }. */
 function splitPerks(notes: string[], inclusions: string[]): { inclusions: string[]; notes: string[] } {
@@ -749,6 +752,9 @@ export function adaptHotel(v: PlumtripsVoucher, ctx?: AdaptContext): HotelVouche
     // Demo Platform — render the SAMPLE watermark + footer disclaimer when the
     // source VoucherExtraction was captured under impersonation. See Sprint 2 audit P5.
     isDemo: !!v?.isDemo,
+    // Ops-entered client price (VoucherExtraction.displayPrice via adapterInput);
+    // null → the template prints no Total Amount row.
+    displayPrice: v?.displayPrice ?? null,
     // Extracted from a third party's voucher: the template words cancellation,
     // fixed policy text and ID labels so nothing is claimed the source didn't say.
     source: "extracted",

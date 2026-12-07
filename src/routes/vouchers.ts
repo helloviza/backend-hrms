@@ -40,7 +40,7 @@ import {
 } from "../services/voucherQueue.js";
 import { generateTravelPDF } from "../services/pdfService.js";
 import { voucherDisplayDates } from "../services/voucherDisplayDates.js";
-import { adapterInput, adaptFlight, adaptHotel } from "../services/voucherAdapter.js";
+import { adapterInput, adaptFlight, adaptHotel, displayPriceOf } from "../services/voucherAdapter.js";
 import { TRIP_DATE_UNKNOWN_WARNING, voucherTripEnd } from "../services/voucherRetention.js";
 import {
   VOUCHER_RENDER_VIA_LAMBDA,
@@ -48,6 +48,7 @@ import {
 } from "../services/voucherLambdaRenderer.js";
 import { generateTicketHTML } from "@plumtrips/shared/voucher-templates/ticketGenerator";
 import { generateHotelVoucherHTML } from "@plumtrips/shared/voucher-templates/hotelVoucherGenerator";
+import { validateDisplayPrice, type DisplayPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
 import logger from "../utils/logger.js";
 
 const router = Router();
@@ -408,11 +409,11 @@ async function generateAndStoreRenderedPdf(args: {
         docType: record?.docType,
         message: err?.message,
       });
-      pdfBuffer = await generateTravelPDF(normalized);
+      pdfBuffer = await generateTravelPDF(normalized, { displayPrice: displayPriceOf(record) });
       renderedTemplateVersion = "v1-pdfkit";
     }
   } else {
-    pdfBuffer = await generateTravelPDF(normalized);
+    pdfBuffer = await generateTravelPDF(normalized, { displayPrice: displayPriceOf(record) });
     renderedTemplateVersion = "v1-pdfkit";
   }
 
@@ -793,23 +794,25 @@ router.post("/extract", requireResolvedWorkspace, canUploadVouchers, upload.sing
  * Force regenerate PDF from extractedJson. Shared queue — the grant plus the
  * workspace match is the whole check; authorship confers nothing.
  */
-router.post("/:id/render", canWriteVouchers, async (req: any, res) => {
-  const { id } = req.params;
-  if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: "Invalid id" });
-
-  const row: any = await findVoucherInScope(req, id);
-  if (!row) return res.status(404).json({ message: "Not found" });
-
+/**
+ * Re-render one record (the body of POST /:id/render, shared with the
+ * display-price routes). 422 when the record can't be rendered — nothing is
+ * saved; on success the record (with whatever the caller changed on it) is
+ * saved by generateAndStoreRenderedPdf. On a render failure, beforeErrorSave
+ * runs first so the caller can undo its own change before the error is saved.
+ */
+async function renderRecord(
+  req: any,
+  row: any,
+  opts: { beforeErrorSave?: () => void } = {},
+): Promise<{ status: number; body: any }> {
   if (!row.extractedJson) {
-    return res.status(422).json({ message: "Cannot render: extractedJson missing" });
+    return { status: 422, body: { message: "Cannot render: extractedJson missing" } };
   }
 
   const validation = validateForRender(row.extractedJson, assertVoucherType(row.docType));
   if (!validation.ok) {
-    return res.status(422).json({
-      message: "Cannot render: missing required fields",
-      validation,
-    });
+    return { status: 422, body: { message: "Cannot render: missing required fields", validation } };
   }
 
   const customerId = String(row.customerId || getCustomerId(req));
@@ -823,22 +826,110 @@ router.post("/:id/render", canWriteVouchers, async (req: any, res) => {
       renderedTemplateVersion: row?.renderedTemplateVersion || "v1",
     });
 
-    return res.json({
-      id: row._id,
-      renderedS3,
-      renderedAt: row.renderedAt || null,
-      renderedTemplateVersion: row.renderedTemplateVersion || "v1",
-      renderedRevision: row.renderedRevision || 0,
-    });
+    return {
+      status: 200,
+      body: {
+        id: row._id,
+        renderedS3,
+        renderedAt: row.renderedAt || null,
+        renderedTemplateVersion: row.renderedTemplateVersion || "v1",
+        renderedRevision: row.renderedRevision || 0,
+      },
+    };
   } catch (e: any) {
+    opts.beforeErrorSave?.();
     await saveErrorDetailsIfSupported(row, {
       stage: "RENDER_PDF_FAILED_MANUAL",
       message: e?.message || "Render failed",
     });
     await row.save();
-    return res.status(500).json({ message: e?.message || "Render failed" });
+    return { status: 500, body: { message: e?.message || "Render failed" } };
   }
+}
+
+router.post("/:id/render", canWriteVouchers, async (req: any, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: "Invalid id" });
+
+  const row: any = await findVoucherInScope(req, id);
+  if (!row) return res.status(404).json({ message: "Not found" });
+
+  const r = await renderRecord(req, row);
+  return res.status(r.status).json(r.body);
 });
+
+/**
+ * What GET /:id returns for one record, also returned by the display-price
+ * routes so the page can swap the record in place.
+ */
+function voucherDetailBody(row: any) {
+  return {
+    ...row,
+    displayPrice: row.displayPrice ?? null,
+    displayDates: voucherDisplayDates(row),
+    statedNonRefundable: statedNonRefundable(row),
+  };
+}
+
+/**
+ * Set or clear a hotel record's display price, then re-render. The price is
+ * kept only when the re-render succeeds, so the stored price and the PDF
+ * never disagree: a 422 (record can't render) or a failed render leaves the
+ * old price, and the old PDF, in place.
+ */
+async function changeDisplayPrice(req: any, res: any, next: Record<string, unknown> | null) {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: "Invalid id" });
+
+  const row: any = await findVoucherInScope(req, id);
+  if (!row) return res.status(404).json({ message: "Not found" });
+  if (row.docType !== "hotel") {
+    return res.status(400).json({ message: "A display price can only be set on a hotel voucher." });
+  }
+
+  const previous = row.displayPrice ? row.displayPrice.toObject?.() ?? { ...row.displayPrice } : null;
+  row.displayPrice = next ?? undefined;
+
+  const r = await renderRecord(req, row, {
+    beforeErrorSave: () => {
+      row.displayPrice = previous ?? undefined;
+    },
+  });
+  if (r.status !== 200) {
+    // The page shows the message as-is (its API client drops other fields), so
+    // the missing fields go into the sentence itself.
+    const missing: string[] = r.body?.validation?.blockingMissing ?? [];
+    const reason = `${r.body?.message || "Render failed"}${missing.length ? ` (${missing.join(", ")})` : ""}`;
+    return res.status(r.status).json({
+      ...r.body,
+      message: `${next ? "Price not saved" : "Price not removed"}: ${reason}`,
+      reason,
+    });
+  }
+
+  const fresh: any = await findVoucherInScope(req, id).lean();
+  return res.json(voucherDetailBody(fresh));
+}
+
+/**
+ * PUT /api/vouchers/:id/display-price — body { amount, currency, inclusiveOfTaxes }.
+ * Hotel records only. Typed in by ops; never prefilled from the source.
+ */
+router.put("/:id/display-price", canWriteVouchers, async (req: any, res) => {
+  const check = validateDisplayPrice(req.body);
+  if ("errors" in check) {
+    return res.status(400).json({ message: "Check the price", errors: check.errors });
+  }
+  const actor = getRequesterId(req);
+  return changeDisplayPrice(req, res, {
+    ...(check as { value: DisplayPrice }).value,
+    setBy: mongoose.isValidObjectId(actor) ? new mongoose.Types.ObjectId(actor) : undefined,
+    setAt: new Date(),
+  });
+});
+
+/** DELETE /api/vouchers/:id/display-price — clear it and re-render. */
+router.delete("/:id/display-price", canWriteVouchers, async (req: any, res) => changeDisplayPrice(req, res, null));
 
 /**
  * Who uploaded each row and for which company, as names (never ids): one user
@@ -922,6 +1013,8 @@ router.get("/queue", canReadVouchers, async (req: any, res) => {
         // Retention removed the PDF; the card says so instead of "No PDF".
         renderRemovedAt: !r.renderedS3?.key && r.renderDeletedAt ? r.renderDeletedAt : null,
         renderWarningCount: Array.isArray(r.meta?.renderWarnings) ? r.meta.renderWarnings.length : 0,
+        // Whether a client price prints on the PDF — never the amount itself.
+        hasDisplayPrice: !!r.displayPrice?.currency,
         needsReview: reviewReasons.length > 0,
         reviewReasons,
         summary: listSummary(r),
@@ -984,7 +1077,7 @@ router.get("/:id", canReadVouchers, async (req: any, res) => {
   // The dates — and the hotel's cancellation lines — as the PDF resolves
   // them, plus the refundability the PDF uses (three-state; older records
   // stored a collapsed boolean), for the page's Summary. Read-only.
-  return res.json({ ...row, displayDates: voucherDisplayDates(row), statedNonRefundable: statedNonRefundable(row) });
+  return res.json(voucherDetailBody(row));
 });
 
 /**

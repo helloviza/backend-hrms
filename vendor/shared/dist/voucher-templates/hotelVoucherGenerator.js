@@ -11,6 +11,7 @@
 import QRCode from "qrcode";
 import { chipIcon, iconArrowRight, iconCheck, iconPin, iconPrinter, iconWarning } from "./icons.js";
 import { buildCancellationChips, TONE_PALETTE, parseTBODate, formatDateShort, isCancelDateValid as _isCancelDateValid, } from "./cancellationPolicy.js";
+import { formatDisplayPrice } from "./displayPrice.js";
 async function generateQRDataUrl(text) {
     try {
         return await QRCode.toDataURL(text, {
@@ -216,7 +217,7 @@ export async function generateHotelVoucherHTML(params) {
         throw new Error("Cannot generate voucher: booking has not been reconciled with hotel. " +
             "Please wait for confirmation to complete.");
     }
-    const { hotelName, hotelAddress, checkIn, checkOut, roomName, bookingId, confirmationNo, bookingRefNo, invoiceNumber, tboReferenceNo, roomDescription, rateConditions, amenities, guestFirstName, leadGuestName, allGuestNames, inclusions, cancelPolicies, displayVoucherStatus, totalFare, logoBodyBase64, offers, hotelPolicies, additionalConditions, supportEmail = "hello@plumtrips.com", showPrintButton = true, isDemo = false, source = "sbt", hotelPhone, stayFacts, specialRequests, cancellationDeadline, } = params;
+    const { hotelName, hotelAddress, checkIn, checkOut, roomName, bookingId, confirmationNo, bookingRefNo, invoiceNumber, tboReferenceNo, roomDescription, rateConditions, amenities, guestFirstName, leadGuestName, allGuestNames, inclusions, cancelPolicies, displayVoucherStatus, totalFare, logoBodyBase64, offers, hotelPolicies, additionalConditions, supportEmail = "hello@plumtrips.com", showPrintButton = true, isDemo = false, source = "sbt", hotelPhone, stayFacts, specialRequests, cancellationDeadline, displayPrice, } = params;
     const isExtracted = source === "extracted";
     // Times come only from data: the extracted voucher's own stay times, or the
     // TBO rate conditions SBT parses (parseHotelPolicies). No data → date only.
@@ -288,6 +289,7 @@ export async function generateHotelVoucherHTML(params) {
           <div style="font-weight:700;color:#002a58;font-size:12px;line-height:1.5;">${value}</div>
         </div>`;
     const stayRowHtml = stayParts.length > 0 ? fullRow("Stay", stayParts.map((x) => esc(x)).join(" &middot; ")) : "";
+    const displayPriceHtml = displayPrice ? fullRow("Total Amount", esc(formatDisplayPrice(displayPrice))) : "";
     const specialRequestsHtml = (specialRequests || "").trim() ? fullRow("Special requests", esc((specialRequests || "").trim())) : "";
     const phoneHtml = (hotelPhone || "").trim()
         ? `<div style="font-size:12px;color:#6B7280;line-height:1.5;margin:-18px 0 24px 0;">Tel: ${esc((hotelPhone || "").trim())}</div>`
@@ -502,7 +504,7 @@ ${printButtonHtml}
           <div style="font-size:9px;font-weight:700;color:#6B7280;text-transform:uppercase;letter-spacing:1.5px;margin-bottom:3px;">Primary Guest</div>
           <div style="font-weight:700;color:#002a58;font-size:12px;">${esc(leadGuestName)}</div>
         </div>
-        ${additionalGuestsHtml}${stayRowHtml}${specialRequestsHtml}
+        ${additionalGuestsHtml}${stayRowHtml}${displayPriceHtml}${specialRequestsHtml}
       </div>
     </div>
     <div style="flex:1;background:#002a58;padding:28px;color:#ffffff;display:flex;flex-direction:column;gap:10px;min-width:170px;box-shadow:inset 0 0 30px rgba(0,64,128,0.5),0 20px 40px rgba(0,42,88,0.3);">

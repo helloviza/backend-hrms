@@ -4,6 +4,23 @@ import https from 'https';
 import fs from 'fs';
 import path from 'path';
 import { PlumtripsVoucher } from '../types/voucher.js';
+import { isPriceNote } from './voucherPriceNotes.js';
+import { formatDisplayPrice, type DisplayPrice } from '@plumtrips/shared/voucher-templates/displayPrice';
+
+export type TravelPdfOptions = {
+  /**
+   * Hotel only: the ops-entered client price (VoucherExtraction.displayPrice).
+   * Printed as "INR 12,500 (inclusive of all taxes)" — Helvetica has no ₹.
+   */
+  displayPrice?: DisplayPrice | null;
+};
+
+/** The "Important Information" notes v1 prints: price/payment notes dropped. */
+export function v1ImportantNotes(data: PlumtripsVoucher): string[] {
+  const notes = data?.policies?.important_notes;
+  if (!Array.isArray(notes)) return [];
+  return notes.filter((n) => typeof n === 'string' && !isPriceNote(n));
+}
 
 // --- Helpers ---
 function safe(val: string | number | null | undefined, fallback = 'N/A'): string {
@@ -37,7 +54,7 @@ async function fetchImageBuffer(url: string): Promise<Buffer | null> {
  * Generates a Premium, Branded PDF for Flight or Hotel Vouchers.
  * Uses native text flow to ensure dynamic, accurate pagination (1 to N pages).
  */
-export const generateTravelPDF = async (data: PlumtripsVoucher): Promise<Buffer> => {
+export const generateTravelPDF = async (data: PlumtripsVoucher, opts: TravelPdfOptions = {}): Promise<Buffer> => {
   return new Promise(async (resolve, reject) => {
     // bufferPages: true allows us to add the footer to all pages at the very end
     const doc = new PDFDocument({ margin: 40, size: 'A4', bufferPages: true });
@@ -217,8 +234,18 @@ export const generateTravelPDF = async (data: PlumtripsVoucher): Promise<Buffer>
       
       doc.fontSize(9).font('Helvetica-Bold').fillColor(textMuted).text('ROOM TYPE', 350, hotelY + 35);
       doc.fontSize(10).fillColor(textDark).text(safe(data.room_details.room_type), 350, hotelY + 47);
-      
-      doc.y = hotelY + 80;
+
+      // Total Amount — only when ops set a display price; otherwise the
+      // layout is exactly as before.
+      let hotelBlockEnd = hotelY + 80;
+      if (opts.displayPrice) {
+        const roomEnd = Math.max(doc.y, hotelY + 59);
+        doc.fontSize(9).font('Helvetica-Bold').fillColor(textMuted).text('TOTAL AMOUNT', 350, roomEnd + 8);
+        doc.fontSize(10).font('Helvetica-Bold').fillColor(textDark)
+          .text(formatDisplayPrice(opts.displayPrice, { plainCurrency: true }), 350, roomEnd + 20, { width: 205 });
+        hotelBlockEnd = Math.max(hotelBlockEnd, doc.y + 12);
+      }
+      doc.y = hotelBlockEnd;
 
       // Stay Grid
       drawSectionHeader('Stay Schedule');
@@ -247,7 +274,11 @@ export const generateTravelPDF = async (data: PlumtripsVoucher): Promise<Buffer>
     // ==========================================
     // 5. POLICIES & IMPORTANT NOTES
     // ==========================================
-    const hasNotes = Array.isArray(data.policies?.important_notes) && data.policies.important_notes.length > 0;
+    // A note stating the booking's price or payment is dropped, exactly as the
+    // v2 adapter does: the voucher goes to the traveller, who must never see
+    // the supplier's price (isPriceNote, shared with voucherAdapter).
+    const notes = v1ImportantNotes(data);
+    const hasNotes = notes.length > 0;
     if (hasNotes || data.policies?.is_non_refundable) {
       drawSectionHeader('Important Information');
       
@@ -257,7 +288,7 @@ export const generateTravelPDF = async (data: PlumtripsVoucher): Promise<Buffer>
       
       if (hasNotes) {
         doc.fontSize(9).font('Helvetica').fillColor(textMuted);
-        data.policies.important_notes.forEach(note => {
+        notes.forEach(note => {
           // Native text flow automatically wraps text and pushes to new pages seamlessly!
           doc.text(`• ${note}`, { lineGap: 4 }); 
           doc.moveDown(0.5);

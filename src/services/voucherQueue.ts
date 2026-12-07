@@ -122,6 +122,8 @@ export const LIST_PROJECTION = {
   "renderedS3.key": 1,
   renderDeletedAt: 1,
   "meta.renderWarnings": 1,
+  // Only whether a client price is set (the list card chip); the amount stays out.
+  "displayPrice.currency": 1,
   "extractedJson.hotel_details.name": 1,
   "extractedJson.hotel_details.city": 1,
   "extractedJson.stay_details.check_in_date": 1,
