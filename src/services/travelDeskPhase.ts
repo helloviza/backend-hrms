@@ -31,6 +31,7 @@ import { DecisionError, enterOpsQueue } from "./approvalDecisions.js";
 import { isUserInactive } from "./approvalDeciders.js";
 import { actorName as lookupActorName, SYSTEM_ACTOR, userNames } from "./actorNames.js";
 import { notifySafely } from "./approvalEmails/dispatch.js";
+import { refreshDeskFromLive } from "./travelDeskList.js";
 import { markRequestDone } from "./approvalProgress.js";
 import { hasWorkflow } from "./approvalWorkflow/engine.js";
 import type { ActionActor, ActionInput, ActionResult } from "./requestActions.js";
@@ -93,6 +94,8 @@ export function deskWaitingSet(now = new Date()): AnyObj {
  * issued). Never throws.
  */
 export async function enterTravelDesk(ar: AnyObj, approvedByName?: string, approvedByEmail?: string) {
+  // §28 B: a company with a live desk list — the people on it now, not at submit.
+  await refreshDeskFromLive(ar).catch(() => null);
   await recordDeskArrival(ar);
   // One-time "Send to Plumtrips" / "Booked by us" links per travel admin (§24.7 item 4).
   // No links (e.g. the store is down): the email falls back to the inbox button.

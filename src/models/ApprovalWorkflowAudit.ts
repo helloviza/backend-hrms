@@ -17,7 +17,11 @@ export type ApprovalWorkflowAuditAction =
   | "VERSION_PUBLISHED"
   | "VERSION_ARCHIVED"
   /** scripts/statusneo-approval-setup.ts: departments, heads, traveller links, reporting managers. */
-  | "ORG_DATA_SET";
+  | "ORG_DATA_SET"
+  /** §28 B: the live travel desk list (models/WorkspaceTravelDesk.ts) — made from the workflow, a person added, a person removed. */
+  | "DESK_LIST_CREATED"
+  | "DESK_PERSON_ADDED"
+  | "DESK_PERSON_REMOVED";
 
 export interface IApprovalWorkflowAudit extends Document {
   workspaceId: mongoose.Types.ObjectId;

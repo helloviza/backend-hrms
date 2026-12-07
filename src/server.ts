@@ -966,6 +966,10 @@ app.use("/api/admin/travel-policy", requireAuth, staffTravelPolicyRouter);
 import { clientProjectsRouter, staffProjectsRouter } from "./routes/workspaceProjects.js";
 app.use("/api/workspace/projects", requireAuth, requireWorkspace, clientProjectsRouter);
 app.use("/api/admin/workspace-projects", requireAuth, staffProjectsRouter);
+// §28 B: travel desk people — Workspace Leader (own company) and Plumtrips staff (any company).
+import { clientTravelDeskRouter, staffTravelDeskRouter } from "./routes/travelDeskList.js";
+app.use("/api/workspace/travel-desk", requireAuth, requireWorkspace, clientTravelDeskRouter);
+app.use("/api/admin/travel-desk", requireAuth, staffTravelDeskRouter);
 
 // SUPERADMIN provisioning
 import { requireSuperAdmin } from "./middleware/requireSuperAdmin.js";

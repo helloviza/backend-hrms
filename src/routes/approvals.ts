@@ -27,6 +27,7 @@ import {
   staffQueueFilter,
   CLIENT_DESK,
 } from "../services/travelDeskPhase.js";
+import { liveDeskList, emailsOf as deskEmailsOf } from "../services/travelDeskList.js";
 import { deskUploadMiddleware, deskSplitUploadMiddleware, storeDeskFiles, splitBody } from "../services/travelDeskUploads.js";
 import { checkSplit } from "../services/travelDeskEdits.js";
 import { withItemKeys } from "../services/requestItems.js";
@@ -1570,7 +1571,10 @@ router.get("/client-desk/me", requireAuth, requireWorkspace, async (req: AnyObj,
     setNoStore(res);
     const email = normEmail(req.user?.email);
     const wf: any = await activeWorkflowFor(req.workspaceObjectId);
-    const listed = !!wf?.travelDesk?.enabled && (wf.travelDesk.adminEmails || []).map(normEmail).includes(email);
+    // §28 B: a live desk list replaces the workflow's list.
+    const live = await liveDeskList(req.workspaceObjectId);
+    const deskPeople = live ? deskEmailsOf(live) : (wf?.travelDesk?.adminEmails || []).map(normEmail);
+    const listed = !!wf?.travelDesk?.enabled && deskPeople.includes(email);
     const waiting = email
       ? await ApprovalRequest.countDocuments({ workspaceId: req.workspaceObjectId, status: "approved", adminState: CLIENT_DESK, "workflow.travelDesk.adminEmails": email })
       : 0;

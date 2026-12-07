@@ -29,6 +29,7 @@ import User from "../../models/User.js";
 import WorkspaceProject from "../../models/WorkspaceProject.js";
 import { isUserInactive } from "../approvalDeciders.js";
 import type { WorkflowConfig, WorkflowStep } from "./config.js";
+import { liveDeskList, withLiveDesk } from "../travelDeskList.js";
 
 type AnyObj = Record<string, any>;
 const str = (v: any) => String(v ?? "").trim();
@@ -124,6 +125,8 @@ export interface WorkflowSnapshot {
   travelAdminEmails: string[];
   /** §24.3 b: snapshot of travelDesk — who may book / send the approved request. Absent on older snapshots = off. */
   travelDesk?: { enabled: boolean; adminEmails: string[]; options?: { edits: boolean; split: boolean } };
+  /** §28 B: the live desk list revision these two lists were copied from (absent = the workflow version's lists). */
+  deskListRev?: number;
   purpose: { code: string; text: string } | null;
   steps: SnapshotStep[];
   overrides: Array<{ stepKey: string; action: "approved" | "declined"; byEmail: string; byName: string; reason: string; at: Date }>;
@@ -388,7 +391,7 @@ export async function buildWorkflowSnapshot(opts: {
     steps[first].status = "PENDING";
     steps[first].routedAt = now;
   }
-  const workflow: WorkflowSnapshot = {
+  let workflow: WorkflowSnapshot = {
     versionId: String(opts.version._id || ""),
     versionNumber: Number(opts.version.versionNumber || 0),
     round: 1,
@@ -415,6 +418,8 @@ export async function buildWorkflowSnapshot(opts: {
     steps,
     overrides: [],
   };
+  // §28 B: a company with a live travel desk list snapshots it instead of the version's lists.
+  workflow = withLiveDesk(workflow, opts.version, await liveDeskList(ctx.workspaceId)) as WorkflowSnapshot;
   if (first >= 0) return { workflow, approver: steps[first].assignees[0], autoApprove: false };
   // Nobody to approve. A Workspace Leader requester is auto-approved, as today; anyone else is refused.
   if (opts.actorIsLeader) return { workflow, approver: null, autoApprove: true };

@@ -349,8 +349,9 @@ describe("manual travellers — any role, on this request only", () => {
     const counts = async () => {
       const out: Record<string, number> = {};
       for (const c of await mongoose.connection.db!.listCollections().toArray()) {
-        // emailoutboxes: the sent-email log (services/emailOutbox.ts), not a people store.
-        if (c.name !== "approvalrequests" && c.name !== "emailoutboxes") out[c.name] = await col(c.name).countDocuments();
+        // emailoutboxes / requestemaillogs: the sent-email record (services/emailOutbox.ts,
+        // services/requestEmailLog.ts), not a people store.
+        if (!["approvalrequests", "emailoutboxes", "requestemaillogs"].includes(c.name)) out[c.name] = await col(c.name).countDocuments();
       }
       return out;
     };
