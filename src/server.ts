@@ -970,6 +970,10 @@ app.use("/api/admin/workspace-projects", requireAuth, staffProjectsRouter);
 import { clientTravelDeskRouter, staffTravelDeskRouter } from "./routes/travelDeskList.js";
 app.use("/api/workspace/travel-desk", requireAuth, requireWorkspace, clientTravelDeskRouter);
 app.use("/api/admin/travel-desk", requireAuth, staffTravelDeskRouter);
+// §28 C: travel request report (Workspace Leader: own company; staff: any company).
+import { clientRequestReportRouter, staffRequestReportRouter } from "./routes/requestTrailReport.js";
+app.use("/api/workspace/request-report", requireAuth, requireWorkspace, clientRequestReportRouter);
+app.use("/api/admin/request-report", requireAuth, staffRequestReportRouter);
 
 // SUPERADMIN provisioning
 import { requireSuperAdmin } from "./middleware/requireSuperAdmin.js";
