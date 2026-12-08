@@ -13,7 +13,11 @@ export interface VoucherGstInput {
     rate: VoucherGstRate;
 }
 export interface VoucherGstResult {
-    /** The room charge the client sees: the quoted price (GST-inclusive in MARKUP, pre-GST in FULL). */
+    /**
+     * The room charge the client sees: the quoted price (GST-inclusive in MARKUP, pre-GST in FULL).
+     * For a flight ticket this is the fare (the whole booking); the name stays
+     * roomCharges so stored records (displayPrice.computed.roomCharges) need no migration.
+     */
     roomCharges: number;
     /** MARKUP only: the markup left after GST (the booking's basePrice). Ops-only, never printed. */
     serviceFee?: number;

@@ -121,8 +121,8 @@ export interface PlumtripsVoucher {
   // persisted into extractedJson; injected by the render route per Sprint 2 audit P5.
   isDemo?: boolean;
 
-  // Hotel only — VoucherExtraction.displayPrice (the ops-entered client
-  // price), merged in at render time by adapterInput like isDemo. Never
+  // Hotel and flight — VoucherExtraction.displayPrice (the ops-entered client
+  // price; on a flight, the fare of the whole booking), merged in at render time by adapterInput like isDemo. Never
   // persisted into extractedJson. The print-safe form: a GST price here has
   // no actual price (voucherPriceFromStored drops it).
   displayPrice?: VoucherPrice | null;

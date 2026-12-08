@@ -347,7 +347,9 @@ async function renderViaSbtLambda(record: any, warnings: string[]): Promise<Buff
   if (record?.docType === "flight") {
     const { booking, returnBooking } = adaptFlight(v, ctx);
     // showPrintButton=false; logoUrl=undefined → template's parameterized default.
-    const html = await generateTicketHTML(booking, [], returnBooking, undefined, false);
+    // The client price (v.displayPrice, print-safe) is the 6th, optional
+    // argument: printed once, on page 1, for the whole booking.
+    const html = await generateTicketHTML(booking, [], returnBooking, undefined, false, v.displayPrice ?? null);
     return invokeRendererLambda(html);
   }
   const params = adaptHotel(v, ctx);
@@ -874,7 +876,7 @@ function voucherDetailBody(row: any, opts: { withCost?: boolean } = { withCost: 
 }
 
 /**
- * Set or clear a hotel record's display price, then re-render. The price is
+ * Set or clear a hotel or flight record's display price, then re-render. The price is
  * kept only when the re-render succeeds, so the stored price and the PDF
  * never disagree: a 422 (record can't render) or a failed render leaves the
  * old price, and the old PDF, in place.
@@ -885,8 +887,8 @@ async function changeDisplayPrice(req: any, res: any, next: Record<string, unkno
 
   const row: any = await findVoucherInScope(req, id);
   if (!row) return res.status(404).json({ message: "Not found" });
-  if (row.docType !== "hotel") {
-    return res.status(400).json({ message: "A display price can only be set on a hotel voucher." });
+  if (row.docType !== "hotel" && row.docType !== "flight") {
+    return res.status(400).json({ message: "A display price can only be set on a hotel voucher or a flight ticket." });
   }
 
   const previous = row.displayPrice ? row.displayPrice.toObject?.() ?? { ...row.displayPrice } : null;
@@ -949,7 +951,8 @@ function displayPriceFromBody(body: any): { value: Record<string, unknown> } | {
 
 /**
  * PUT /api/vouchers/:id/display-price — a GST price (INR) or a single amount
- * (other currencies); see displayPriceFromBody. Hotel records only. Typed in
+ * (other currencies); see displayPriceFromBody. Hotel and flight records (on a
+ * flight, the fare of the whole booking). Typed in
  * by ops; never prefilled from the source.
  */
 router.put("/:id/display-price", canWriteVouchers, async (req: any, res) => {

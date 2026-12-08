@@ -27,12 +27,18 @@ afterAll(async () => {
   await mongod?.stop();
 });
 
-/** Save a HOTEL booking and return the pricing the hook wrote. */
-async function savedPricing(actual: number, quoted: number, mode: VoucherGstMode, rate: VoucherGstRate) {
+/** Save a booking (HOTEL unless said) and return the pricing the hook wrote. */
+async function savedPricing(
+  actual: number,
+  quoted: number,
+  mode: VoucherGstMode,
+  rate: VoucherGstRate,
+  type: "HOTEL" | "FLIGHT" | "DUMMY_FLIGHT" = "HOTEL",
+) {
   const doc = await ManualBooking.create({
     workspaceId: customerId,
     bookedBy: userId,
-    type: "HOTEL",
+    type,
     supplierName: "Parity Supplier",
     givenBy: "Ops",
     travelDate: new Date("2026-12-20T00:00:00.000Z"),
@@ -86,6 +92,21 @@ describe("computeVoucherGst = the ManualBooking save hook", () => {
       expect(v.roomCharges).toBe(p.quotedPrice);
     }
   });
+
+  // Flight tickets use the same calculation: Manual Bookings offers flights
+  // (FLIGHT and DUMMY_FLIGHT) both GST modes and every rate, with no
+  // type-specific branch in the hook — this proves the voucher matches it.
+  it.each(CASES.flatMap((c) => (["FLIGHT", "DUMMY_FLIGHT"] as const).map((t) => [t, ...c] as const)))(
+    "%s: actual %s, quoted %s, %s @%s%% (%s)",
+    async (type, actual, quoted, mode, rate) => {
+      const p = await savedPricing(actual, quoted, mode, rate, type);
+      const v = computeVoucherGst({ actual, quoted, mode, rate });
+      expect(v.gst).toBe(p.gstAmount);
+      expect(v.total).toBe(p.grandTotal);
+      expect(v.margin).toBe(p.basePrice);
+      expect(v.roomCharges).toBe(mode === "MARKUP" ? p.grandTotal : p.quotedPrice); // the fare
+    },
+  );
 
   it("the expected figures, spelled out", () => {
     expect(computeVoucherGst({ actual: 8000, quoted: 10000, mode: "MARKUP", rate: 18 })).toEqual({

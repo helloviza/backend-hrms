@@ -126,8 +126,10 @@ const VoucherExtractionSchema = new Schema(
     timedOutAt: { type: Date, default: undefined },
 
     /**
-     * Hotel only: the client-facing price ops typed in ("Display price"),
-     * printed on the rendered voucher. Deliberately NOT inside extractedJson:
+     * Hotel and flight: the client-facing price ops typed in ("Display price"),
+     * printed on the rendered voucher (on a flight ticket: the fare of the
+     * whole booking — every passenger, every leg; computed.roomCharges is
+     * then the fare). Deliberately NOT inside extractedJson:
      * it is never read from or prefilled by the source document (a supplier
      * voucher's price is usually our cost), and a correction or re-extraction
      * of extractedJson never touches it. Absent/null = no price printed.

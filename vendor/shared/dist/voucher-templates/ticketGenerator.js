@@ -10,6 +10,7 @@
    ────────────────────────────────────────────────────────────────────────── */
 import QRCode from "qrcode";
 import { iconArrowRight, iconPassport, iconPlane, iconPrinter } from "./icons.js";
+import { PRICE_BLOCK_TITLE, formatDisplayPrice, gstPriceLines, isGstDisplayPrice, } from "./displayPrice.js";
 const DEFAULT_LOGO_URL = "https://plumtrips-assets.s3.amazonaws.com/email/plumtrips-email-logo.png";
 async function generateQRDataUrl(text) {
     try {
@@ -359,7 +360,41 @@ export async function generateReturnPageHTML(rb, logoUrl = DEFAULT_LOGO_URL, _op
   </div>
 </div>`;
 }
-export async function generateTicketHTML(b, offers = [], returnBooking, logoUrl = DEFAULT_LOGO_URL, showPrintButton = true) {
+/**
+ * The ops-entered client price as a card (voucher tickets only): a GST price
+ * prints the "Summary of Charges" lines with the flight labels ("Total Fare"),
+ * a single amount (non-INR) prints "Total Amount". It is the price of the
+ * whole booking — every passenger, every leg — so it prints once, on page 1.
+ * The card never splits across pages. No price → "" (the ticket is unchanged).
+ */
+function ticketPriceCard(price) {
+    if (!price)
+        return "";
+    const heading = (t) => `<div style="font-size:10px;font-weight:800;color:#002a58;text-transform:uppercase;letter-spacing:3px;border-left:3px solid #C5A059;padding-left:12px;margin-bottom:14px;">${esc(t)}</div>`;
+    const open = `<div style="${CARD_NO_SPLIT}background:#ffffff;border-radius:12px;padding:24px;margin-bottom:20px;box-shadow:0 4px 20px rgba(0,42,88,0.04);" data-block="charges">`;
+    if (!isGstDisplayPrice(price)) {
+        return `${open}
+    ${heading("Total Amount")}
+    <div style="font-weight:800;color:#002a58;font-size:14px;">${esc(formatDisplayPrice(price))}</div>
+  </div>`;
+    }
+    const rows = gstPriceLines(price, { subject: "flight" })
+        .map((l, i) => {
+        const rule = l.strong && i > 0 ? "border-top:1px solid #d5d8dc;padding-top:4px;" : "";
+        const weight = l.strong ? "800" : "600";
+        return `<tr><td style="padding:2px 12px 2px 0;font-weight:${weight};${rule}">${esc(l.label)}</td><td style="padding:2px 0;text-align:right;white-space:nowrap;font-weight:${weight};font-variant-numeric:tabular-nums;${rule}">${esc(l.amount)}${l.suffix ? ` <span style="font-weight:600;color:#6B7280;">${esc(l.suffix)}</span>` : ""}</td></tr>`;
+    })
+        .join("");
+    return `${open}
+    ${heading(PRICE_BLOCK_TITLE)}
+    <table style="width:100%;border-collapse:collapse;font-size:13px;line-height:1.4;color:#002a58;">${rows}</table>
+  </div>`;
+}
+/**
+ * `displayPrice` (6th, optional) is the voucher flow's client price; the SBT
+ * pages never pass it, so their ticket is byte-identical to before.
+ */
+export async function generateTicketHTML(b, offers = [], returnBooking, logoUrl = DEFAULT_LOGO_URL, showPrintButton = true, displayPrice = null) {
     const isDemo = !!b.isDemo;
     const demoWatermarkHtml = isDemo
         ? `<div style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) rotate(-30deg);font-size:120px;font-weight:bold;color:rgba(208,101,73,0.15);z-index:9999;pointer-events:none;white-space:nowrap;">SAMPLE — NOT A REAL RESERVATION</div>`
@@ -570,7 +605,9 @@ ${printButtonHtml}
     </table>
     <div style="padding:16px 20px;background:#f8f9fa;border-top:1px solid #E5E7EB;">${barcodesHtml}</div>
   </div>
-
+${displayPrice ? `
+  ${ticketPriceCard(displayPrice)}
+` : ""}
   <div style="${CARD_NO_SPLIT}background:#ffffff;border-radius:12px;padding:24px;margin-bottom:20px;box-shadow:0 4px 20px rgba(0,42,88,0.04);">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
       <div style="font-size:10px;font-weight:800;color:#002a58;text-transform:uppercase;letter-spacing:3px;border-left:3px solid #C5A059;padding-left:12px;">Important Travel Information</div>

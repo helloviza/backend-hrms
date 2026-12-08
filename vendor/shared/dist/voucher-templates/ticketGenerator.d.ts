@@ -1,3 +1,4 @@
+import { type VoucherPrice } from "./displayPrice.js";
 export declare const CABIN_MAP: Record<number, string>;
 export interface OfferItem {
     enabled: boolean;
@@ -87,4 +88,8 @@ export declare function generateReturnPageHTML(rb: TicketBooking, logoUrl?: stri
     pageIndex?: number;
     totalPages?: number;
 }): Promise<string>;
-export declare function generateTicketHTML(b: TicketBooking, offers?: OfferItem[], returnBooking?: TicketBooking | TicketBooking[], logoUrl?: string, showPrintButton?: boolean): Promise<string>;
+/**
+ * `displayPrice` (6th, optional) is the voucher flow's client price; the SBT
+ * pages never pass it, so their ticket is byte-identical to before.
+ */
+export declare function generateTicketHTML(b: TicketBooking, offers?: OfferItem[], returnBooking?: TicketBooking | TicketBooking[], logoUrl?: string, showPrintButton?: boolean, displayPrice?: VoucherPrice | null): Promise<string>;

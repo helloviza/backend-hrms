@@ -10,18 +10,48 @@ import {
   formatDisplayPrice,
   gstPriceLines,
   isGstDisplayPrice,
+  type PriceLine,
   type VoucherPrice,
 } from '@plumtrips/shared/voucher-templates/displayPrice';
 
 export type TravelPdfOptions = {
   /**
-   * Hotel only: the ops-entered client price (VoucherExtraction.displayPrice),
+   * Hotel and flight: the ops-entered client price (VoucherExtraction.displayPrice),
    * print-safe (a GST price carries no actual price). A single amount prints
    * as "INR 12,500 (inclusive of all taxes)" — Helvetica has no ₹; a GST price
    * as a "SUMMARY OF CHARGES" block (gstPriceLines, as v2 and the preview).
+   * On a flight it is the fare of the whole booking, printed once after the
+   * passenger manifest with the flight labels ("Total Fare").
    */
   displayPrice?: VoucherPrice | null;
 };
+
+/**
+ * The v1 flight price section's measurements (pt). The block is drawn with
+ * exactly these, and v1FlightPriceBlockHeight adds them up, so the "fits on
+ * this page, else start a new one" check uses the block's real height.
+ */
+export const V1_FLIGHT_PRICE = {
+  /** drawSectionHeader: the banner plus the gap under it. */
+  header: 35,
+  line: 15,
+  suffix: 12,
+  /** Extra space above a ruled (strong, not first) line. */
+  rule: 4,
+  /** Clearance kept above the footer rule (drawn 55pt from the page's bottom edge). */
+  footerClearance: 16,
+} as const;
+
+/** The flight price block's height below its section gap: banner + lines. */
+export function v1FlightPriceBlockHeight(lines: Array<Pick<PriceLine, 'suffix' | 'strong'>>): number {
+  let h = V1_FLIGHT_PRICE.header;
+  lines.forEach((l, i) => {
+    if (l.strong && i > 0) h += V1_FLIGHT_PRICE.rule;
+    h += V1_FLIGHT_PRICE.line;
+    if (l.suffix) h += V1_FLIGHT_PRICE.suffix;
+  });
+  return h;
+}
 
 /** The "Important Information" notes v1 prints: price/payment notes dropped. */
 export function v1ImportantNotes(data: PlumtripsVoucher): string[] {
@@ -128,10 +158,12 @@ export const generateTravelPDF = async (data: PlumtripsVoucher, opts: TravelPdfO
 
     // --- Helper: Dynamic Section Banner ---
     // This creates a premium section title without breaking pagination natively.
-    const drawSectionHeader = (title: string) => {
+    // minSpace: the room the section needs below the gap (default 60, as
+    // before); the flight price passes its whole height so it never splits.
+    const drawSectionHeader = (title: string, minSpace = 60) => {
       doc.moveDown(1.5);
       // Prevent orphaned headers at the bottom of the page
-      if (doc.y > doc.page.height - doc.page.margins.bottom - 60) doc.addPage();
+      if (doc.y > doc.page.height - doc.page.margins.bottom - minSpace) doc.addPage();
       
       const currentY = doc.y;
       doc.rect(40, currentY, doc.page.width - 80, 24).fill(bgLight);
@@ -223,6 +255,39 @@ export const generateTravelPDF = async (data: PlumtripsVoucher, opts: TravelPdfO
           
           doc.moveDown(0.5);
         });
+      }
+
+      // Client price (ops-entered): the fare of the whole booking — every
+      // passenger, every leg — once, after the manifest. The section is drawn
+      // only where all of it fits (its real height, v1FlightPriceBlockHeight),
+      // else it starts the next page: a split total is worse than a new page.
+      if (opts.displayPrice) {
+        const price = opts.displayPrice;
+        const gst = isGstDisplayPrice(price);
+        const lines: PriceLine[] = gst
+          ? gstPriceLines(price, { plainCurrency: true, subject: 'flight' })
+          : [{ label: formatDisplayPrice(price, { plainCurrency: true }), amount: '', strong: true }];
+        drawSectionHeader(
+          gst ? PRICE_BLOCK_TITLE : 'Total Amount',
+          v1FlightPriceBlockHeight(lines) + V1_FLIGHT_PRICE.footerClearance,
+        );
+        let y = doc.y;
+        lines.forEach((l, i) => {
+          if (l.strong && i > 0) {
+            doc.moveTo(40, y).lineTo(555, y).lineWidth(0.5).strokeColor('#CBD5E1').stroke();
+            y += V1_FLIGHT_PRICE.rule;
+          }
+          const font = l.strong ? 'Helvetica-Bold' : 'Helvetica';
+          doc.fontSize(10).font(font).fillColor(textDark).text(l.label, 40, y, { width: l.amount ? 300 : 515, lineBreak: false });
+          if (l.amount) doc.fontSize(10).font(font).fillColor(textDark).text(l.amount, 355, y, { width: 200, align: 'right', lineBreak: false });
+          y += V1_FLIGHT_PRICE.line;
+          if (l.suffix) {
+            doc.fontSize(8).font('Helvetica').fillColor(textMuted).text(l.suffix, 355, y, { width: 200, align: 'right', lineBreak: false });
+            y += V1_FLIGHT_PRICE.suffix;
+          }
+        });
+        doc.x = 40;
+        doc.y = y;
       }
     }
 

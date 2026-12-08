@@ -217,28 +217,37 @@ export function formatInr2(amount, opts = {}) {
 }
 /** The heading over the GST block, in both engines and the preview. */
 export const PRICE_BLOCK_TITLE = "Summary of Charges";
+/** The charge label for a subject, in each place it prints. */
+function chargeLabels(subject) {
+    return subject === "flight"
+        ? { charges: "Total Fare", total: "Total Fare" }
+        : { charges: "Room Charges", total: "Total Room Charges" };
+}
 /**
- * The lines a GST price prints — the single source for the v2 template, the
+ * The lines a GST price prints — the single source for the v2 templates, the
  * v1 pdfkit voucher and the modal's "Prints as" preview:
  *   FULL                 Room Charges / GST @18% / Total
  *   MARKUP, GST hidden   Total Room Charges ₹10,000.00 (inclusive of all taxes)
  *   MARKUP, GST shown    Total Room Charges / Inclusive of GST @18%: ₹305.08
+ * A flight (subject "flight") prints "Total Fare" in place of "Room Charges"
+ * and "Total Room Charges". Hotel is the default, so hotel output is unchanged.
  * Always "GST" — the split into IGST or CGST+SGST belongs to the invoice.
  */
 export function gstPriceLines(p, opts = {}) {
     const fmt = (n) => formatInr2(n, opts);
+    const label = chargeLabels(opts.subject ?? "hotel");
     if (p.gstMode === "FULL") {
         return [
-            { label: "Room Charges", amount: fmt(p.roomCharges) },
+            { label: label.charges, amount: fmt(p.roomCharges) },
             { label: `GST @${p.gstRate}%`, amount: fmt(p.gst) },
             { label: "Total", amount: fmt(p.total), strong: true },
         ];
     }
     if (!p.showGstAmount) {
-        return [{ label: "Total Room Charges", amount: fmt(p.total), suffix: "(inclusive of all taxes)", strong: true }];
+        return [{ label: label.total, amount: fmt(p.total), suffix: "(inclusive of all taxes)", strong: true }];
     }
     return [
-        { label: "Total Room Charges", amount: fmt(p.total), strong: true },
+        { label: label.total, amount: fmt(p.total), strong: true },
         { label: `Inclusive of GST @${p.gstRate}%:`, amount: fmt(p.gst) },
     ];
 }
@@ -251,8 +260,8 @@ export function priceLineText(l) {
  * dialog). GST: the printed lines joined with " · ". Single amount: the
  * short form, as before ("₹12,500 (incl. taxes)").
  */
-export function formatVoucherPriceText(p) {
+export function formatVoucherPriceText(p, subject = "hotel") {
     if (isGstDisplayPrice(p))
-        return gstPriceLines(p).map(priceLineText).join(" · ");
+        return gstPriceLines(p, { subject }).map(priceLineText).join(" · ");
     return formatDisplayPriceShort(p);
 }

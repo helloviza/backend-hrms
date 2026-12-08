@@ -145,8 +145,10 @@ describe("adapter", () => {
     expect(p.displayPrice).toBeNull();
   });
 
-  it("not for a flight record, and not when malformed", () => {
-    expect(displayPriceOf({ docType: "flight", displayPrice: P })).toBeNull();
+  it("for hotel and flight records (a flight ticket prints the fare too), not for another type, and not when malformed", () => {
+    expect(displayPriceOf({ docType: "flight", displayPrice: P })).toEqual(displayPriceOf({ docType: "hotel", displayPrice: P }));
+    expect(displayPriceOf({ docType: "flight", displayPrice: P })).not.toBeNull();
+    expect(displayPriceOf({ docType: "train", displayPrice: P })).toBeNull();
     expect(displayPriceOf({ docType: "hotel", displayPrice: { ...P, currency: "JPY" } })).toBeNull();
     expect(displayPriceOf({ docType: "hotel", displayPrice: { ...P, amount: 0 } })).toBeNull();
     expect(displayPriceOf({ docType: "hotel", displayPrice: null })).toBeNull();

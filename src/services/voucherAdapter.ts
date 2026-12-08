@@ -130,7 +130,7 @@ export interface AdaptContext {
  *     so the template renders the SAMPLE watermark; never persisted;
  *   - refundability as the document stated it (true / false / null) — older
  *     records stored a collapsed boolean (statedNonRefundable);
- *   - displayPrice from the record (hotel only), never from extractedJson.
+ *   - displayPrice from the record (hotel and flight), never from extractedJson.
  */
 export function adapterInput(record: any): PlumtripsVoucher {
   const v: any = { ...(record?.extractedJson ?? {}), isDemo: !!record?.isDemo };
@@ -143,13 +143,13 @@ export function adapterInput(record: any): PlumtripsVoucher {
 
 /**
  * The record's ops-entered client price, as the templates take it — or null.
- * Hotel records only; anything malformed counts as no price rather than
+ * Hotel and flight records; anything malformed counts as no price rather than
  * printing something odd. A GST price is recomputed from its inputs (never a
  * stored total) and comes back WITHOUT its actual price: nothing downstream
  * of this — v2 HTML, the Lambda, v1 pdfkit — ever holds our cost.
  */
 export function displayPriceOf(record: any): VoucherPrice | null {
-  if (record?.docType && record.docType !== "hotel") return null;
+  if (record?.docType && record.docType !== "hotel" && record.docType !== "flight") return null;
   return voucherPriceFromStored(record?.displayPrice);
 }
 

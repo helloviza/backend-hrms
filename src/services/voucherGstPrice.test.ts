@@ -214,7 +214,10 @@ describe("adapter / stored → printed", () => {
     ]) {
       expect(displayPriceOf({ docType: "hotel", displayPrice: bad })).toBeNull();
     }
-    expect(displayPriceOf({ docType: "flight", displayPrice: stored })).toBeNull();
+    for (const bad of [{ ...stored, actualPrice: 0 }, { ...stored, gstRate: 28 }]) {
+      expect(displayPriceOf({ docType: "flight", displayPrice: bad })).toBeNull();
+    }
+    expect(displayPriceOf({ docType: "train", displayPrice: stored })).toBeNull();
   });
   it("without its actual price (a READ-only GET /:id): the stored printed figures", () => {
     const { actualPrice: _a, ...rest } = stored as any;

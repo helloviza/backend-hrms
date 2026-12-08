@@ -47,6 +47,7 @@ export interface GstDisplayPrice {
     gstRate: VoucherGstRate;
     /** MARKUP only: print the GST inside the total. Always false for FULL. */
     showGstAmount: boolean;
+    /** The charge before (FULL) or including (MARKUP) GST. On a flight ticket this is the fare. */
     roomCharges: number;
     gst: number;
     total: number;
@@ -106,15 +107,24 @@ export interface PriceLine {
     strong?: boolean;
 }
 /**
- * The lines a GST price prints — the single source for the v2 template, the
+ * What the price is for: a hotel voucher prices the room, a flight ticket
+ * prices the fare (the whole booking — every passenger, every leg). Only the
+ * labels differ; the figures and the stored fields are the same.
+ */
+export type PriceSubject = "hotel" | "flight";
+/**
+ * The lines a GST price prints — the single source for the v2 templates, the
  * v1 pdfkit voucher and the modal's "Prints as" preview:
  *   FULL                 Room Charges / GST @18% / Total
  *   MARKUP, GST hidden   Total Room Charges ₹10,000.00 (inclusive of all taxes)
  *   MARKUP, GST shown    Total Room Charges / Inclusive of GST @18%: ₹305.08
+ * A flight (subject "flight") prints "Total Fare" in place of "Room Charges"
+ * and "Total Room Charges". Hotel is the default, so hotel output is unchanged.
  * Always "GST" — the split into IGST or CGST+SGST belongs to the invoice.
  */
 export declare function gstPriceLines(p: GstDisplayPrice, opts?: {
     plainCurrency?: boolean;
+    subject?: PriceSubject;
 }): PriceLine[];
 /** One line as text: "Room Charges ₹10,000.00", "Total Room Charges ₹10,000.00 (inclusive of all taxes)". */
 export declare function priceLineText(l: PriceLine): string;
@@ -123,4 +133,4 @@ export declare function priceLineText(l: PriceLine): string;
  * dialog). GST: the printed lines joined with " · ". Single amount: the
  * short form, as before ("₹12,500 (incl. taxes)").
  */
-export declare function formatVoucherPriceText(p: VoucherPrice): string;
+export declare function formatVoucherPriceText(p: VoucherPrice, subject?: PriceSubject): string;
