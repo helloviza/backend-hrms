@@ -132,16 +132,21 @@ describe("hero photo + copyable text (PDFium splits words with letter-spacing ov
     expect(PHOTO_HOTEL_ROOM.src.startsWith("data:image/jpeg;base64,")).toBe(true);
     expect(Buffer.from(PHOTO_HOTEL_ROOM.src.split(",")[1], "base64").length).toBeLessThanOrEqual(150 * 1024);
     expect(g).toContain("linear-gradient(to right,#ffffff 0%");
-    expect(g).toContain("border-radius:14px;overflow:hidden;");
-    expect(h).toContain(">Representative image<");
+    expect(g).toContain("object-fit:cover;object-position:50% 66%;"); // the bed, right of the fade
+    // Small and subtle: 10px, muted navy, no badge behind it.
+    expect(h).toContain('<div style="position:absolute;right:12px;bottom:6px;font-size:10px;line-height:1.3;color:rgba(11,37,69,0.55);" data-block="photo-caption">Representative image</div>');
   });
 
-  it("the greeting text stops before the photo (photo at 50%): never over its faded edge; long names wrap", async () => {
+  it("hero as in the mock-ups: full-width banner under the header, no frame; photo on the right 60 %, left + bottom fades; text in the left half", async () => {
     const h = await render(hotel());
     const g = block(h, "greeting");
-    expect(g).toContain("right:0;top:0;bottom:0;width:50%;");
-    expect(h).toContain('<div style="position:relative;width:calc(50% - 18px);min-height:124px;display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;">');
-    expect(g).not.toContain("max-width:56%");
+    expect(g).toMatch(/^data-block="greeting">/);
+    expect(h).toMatch(/<div style="position:relative;height:168px;margin:-12px -30px 0 -30px;overflow:hidden;background:#ffffff;[^"]*" data-block="greeting">/);
+    expect(g).toContain("position:absolute;right:0;top:0;bottom:0;width:60%;overflow:hidden;");
+    expect(g).not.toMatch(/border-radius|border:1px/);
+    expect(g).toContain("background:linear-gradient(to right,#ffffff 0%");
+    expect(g).toContain("height:40px;background:linear-gradient(to bottom,rgba(255,255,255,0) 0%,#ffffff 100%)");
+    expect(h).toContain('<div style="position:relative;height:100%;width:50%;padding:0 0 0 30px;display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;">');
   });
 
   it("letter-spacing only in CSS, 0.4–1px (never negative, never wider); no per-letter spans", async () => {
@@ -313,7 +318,8 @@ describe("offer strip", () => {
   it("pickVoucherOffer: first enabled with text, in list order", () => {
     expect(pickVoucherOffer(undefined)).toBeNull();
     expect(pickVoucherOffer([{ enabled: false, title: "a" }])).toBeNull();
-    expect(pickVoucherOffer([{ enabled: true, title: " ", description: "" }, { enabled: true, title: "B", description: "b" }, { enabled: true, title: "C" }])).toEqual({ title: "B", description: "b" });
+    expect(pickVoucherOffer([{ enabled: true, title: " ", description: "" }, { enabled: true, title: "B", description: "b" }, { enabled: true, title: "C" }])).toEqual({ title: "B", description: "b", imageUrl: null });
+    expect(pickVoucherOffer([{ enabled: true, title: "T", imageUrl: " https://x.example/a.png " }])).toEqual({ title: "T", description: "", imageUrl: "https://x.example/a.png" });
     expect(pickVoucherOffer([{ enabled: "true", title: "string flag is not enabled" }])).toBeNull();
   });
 });

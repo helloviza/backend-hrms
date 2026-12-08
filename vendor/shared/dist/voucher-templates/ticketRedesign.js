@@ -24,6 +24,7 @@
      - duration as the adapter worked it out (airport time zones), else none
    ────────────────────────────────────────────────────────────────────────── */
 import QRCode from "qrcode";
+import { mentionsSupplier } from "./supplierLines.js";
 import { LABEL_FLIGHT_CONTINUED, PHOTO_FLIGHT, PLUMTRIPS_LOGO_WHITE } from "./brandAssets.js";
 import { voucherDay, voucherWeekday } from "./hotelVoucherGenerator.js";
 import { NAVY, ORANGE, brandImg, chargesCard, confirmedPill, demoDisclaimer, esc, flowDocument, headerBand, headerTitle, heroGreeting, icon, offerStrip, } from "./hotelVoucherRedesign.js";
@@ -80,6 +81,11 @@ export function webCheckInUrl(airlineName, flightNumber, pnr) {
     return hit ? `${hit.url}${encodeURIComponent(p)}` : null;
 }
 /* ── helpers ── */
+/** A free-text value (baggage, seat, meal) as printed; null when unstated or naming a supplier. */
+function freeText(v) {
+    const s = stated(v);
+    return s && !mentionsSupplier(s) ? s : null;
+}
 /** The value as printed, or null when the source stated nothing ("", "—"). */
 function stated(v) {
     const s = String(v ?? "").trim();
@@ -116,10 +122,10 @@ function cabinLabel(b) {
 }
 /** One figure for the whole leg, or "Varies — see manifest" when passengers differ. */
 function legAllowance(values, legLevel) {
-    const distinct = [...new Set(values.map(stated).filter((v) => !!v))];
+    const distinct = [...new Set(values.map(freeText).filter((v) => !!v))];
     if (distinct.length > 1)
         return "Varies — see manifest";
-    return distinct[0] ?? stated(legLevel);
+    return distinct[0] ?? freeText(legLevel);
 }
 async function qrDataUrl(text) {
     try {
@@ -180,6 +186,17 @@ async function pnrBox(b) {
         return "";
     const url = webCheckInUrl(b.airlineName, b.flightNumber, pnr);
     const qr = url ? await qrDataUrl(url) : "";
+    if (!qr) {
+        // No QR (unmapped airline): a compact PNR box that does not stretch to the
+        // flight card's height, and a neutral pointer — never a search link.
+        return `<div style="width:150px;flex-shrink:0;display:flex;flex-direction:column;justify-content:center;gap:7px;${NO_SPLIT}" data-block="pnr">
+      <div style="background:${NAVY};border-radius:12px;padding:10px 12px;color:#fff;text-align:center;">
+        <div style="font-size:11px;font-weight:800;letter-spacing:1px;color:rgba(255,255,255,0.75);">PNR</div>
+        <div style="font-size:22px;font-weight:800;letter-spacing:1px;line-height:1.15;word-break:break-all;">${esc(pnr)}</div>
+      </div>
+      <div style="font-size:11px;line-height:1.35;color:${MUTED};text-align:center;" data-block="checkin-hint">Check in online on the airline’s website or app.</div>
+    </div>`;
+    }
     return `<div style="width:150px;flex-shrink:0;background:${NAVY};border-radius:12px;padding:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:#fff;${NO_SPLIT}" data-block="pnr">
       <div style="font-size:11px;font-weight:800;letter-spacing:1px;color:rgba(255,255,255,0.75);">PNR</div>
       <div style="font-size:22px;font-weight:800;letter-spacing:1px;line-height:1.1;word-break:break-all;text-align:center;">${esc(pnr)}</div>
@@ -195,8 +212,10 @@ function factsCard(b) {
     const leadName = lead ? fullName(lead) : "";
     const others = Math.max(0, pax.length - 1);
     const facts = [];
-    if (stated(b.bookingId))
-        facts.push({ icon: "ticket", label: "Booking ID", value: stated(b.bookingId) });
+    // A booking ID that only repeats the PNR (shown in its own box) is left out.
+    const bookingId = stated(b.bookingId);
+    if (bookingId && bookingId.toUpperCase() !== (stated(b.pnr) ?? "").toUpperCase())
+        facts.push({ icon: "ticket", label: "Booking ID", value: bookingId });
     if (leadName)
         facts.push({ icon: "user", label: others ? "Passengers" : "Passenger", value: others ? `${leadName} +${others} more` : leadName });
     // One passenger: their ticket. Several: each is listed in the manifest.
@@ -238,10 +257,10 @@ function manifest(b, title) {
         { head: "Passenger name", get: (p) => fullName(p) || null, align: "left" },
         { head: "Type", get: paxTypeLabel, align: "left" },
         { head: "Ticket no.", get: (p) => stated(p.ticketNumber) },
-        { head: "Seat", get: (p) => stated(p.seat) },
-        { head: "Check-in", get: (p) => stated(p.checkInBaggage) ?? stated(b.checkInBaggage) },
-        { head: "Cabin", get: (p) => stated(p.cabinBaggage) ?? stated(b.cabinBaggage) },
-        { head: "Meal", get: (p) => stated(p.meal) },
+        { head: "Seat", get: (p) => freeText(p.seat) },
+        { head: "Check-in", get: (p) => freeText(p.checkInBaggage) ?? freeText(b.checkInBaggage) },
+        { head: "Cabin", get: (p) => freeText(p.cabinBaggage) ?? freeText(b.cabinBaggage) },
+        { head: "Meal", get: (p) => freeText(p.meal) },
     ];
     const shown = cols.filter((c) => pax.some((p) => c.get(p)));
     if (!shown.length)
@@ -261,9 +280,11 @@ function manifest(b, title) {
     </div>`;
 }
 function route(b) {
-    return [stated(b.origin?.code), stated(b.destination?.code)].filter(Boolean).join(" → ");
+    return [stated(b.origin?.code), stated(b.destination?.code)].filter(Boolean).join(" – "); // "→" is in no embedded font
 }
 /* ── the ticket ── */
+/** Flight hero height: shorter than the hotel's so one leg + one passenger fits on one A4 page. */
+export const FLIGHT_HERO_H = 140;
 export async function generateTicketRedesignHTML(first, later, opts = {}) {
     const now = opts.now ?? new Date();
     const legs = [first, ...(Array.isArray(later) ? later : later ? [later] : [])].filter((l) => !!l);
@@ -283,7 +304,14 @@ export async function generateTicketRedesignHTML(first, later, opts = {}) {
         headline: `<h1 style="font-size:22px;font-weight:800;color:${INK};line-height:1.2;">The World is Waiting, ${esc(name)}. <span style="color:${ORANGE};font-style:italic;white-space:nowrap;">Let’s Fly.</span></h1>`,
         sub: fromName && toName ? `<div style="font-size:12px;color:${MUTED};margin-top:5px;">Your voyage from ${esc(fromName)} to ${esc(toName)} is confirmed for departure.</div>` : "",
         photo: PHOTO_FLIGHT,
-        focus: "42% 50%",
+        // The plane spans x 8–60 %, y 41–72 % of the 1200×800 photo: a cover crop
+        // would leave it under the fade. Placed at 600 px wide (plane ≈ 310×123 px)
+        // with its nose near the right edge of the 476 px photo area; the fade
+        // ends (28 %) before the wingtip, and the image's own left edge is masked.
+        // 140px (hotel 168): a one-leg, one-passenger ticket fits on one page.
+        // The plane (x 8–60 %, y 41–72 % of the photo) stays whole above the bottom fade.
+        height: FLIGHT_HERO_H,
+        fit: { mode: "place", width: 540, left: 115, top: -142, edgeFade: 7, fadeEnd: 28 },
     });
     const legChip = (i) => (multi ? `Leg ${i + 1} of ${legs.length}` : null);
     const card1 = flightCard(first, legChip(0));

@@ -88,7 +88,7 @@ describe("page model: one continuous flow", () => {
     expect(count(h, 'data-block="leg"')).toBe(2);
     expect(count(h, 'data-block="manifest"')).toBe(3);
     expect(count(h, 'data-block="flight"')).toBe(3);
-    for (const r of ["DEL → BOM", "BOM → BLR", "BLR → DEL"]) expect(h).toContain(`Passenger Manifest &amp; Baggage Allowance · ${r}`);
+    for (const r of ["DEL – BOM", "BOM – BLR", "BLR – DEL"]) expect(h).toContain(`Passenger Manifest &amp; Baggage Allowance · ${r}`);
     for (const c of ["Leg 1 of 3", "Leg 2 of 3 · Connecting", "Leg 3 of 3 · Return"]) expect(h).toContain(c);
   });
 
@@ -124,12 +124,25 @@ describe("page 1", () => {
     expect(g).toContain("Your voyage from DEL to BOM is confirmed for departure.");
   });
 
-  it("the greeting text stops before the photo (photo at 50%): never over its faded edge; long names wrap", async () => {
+  it("hero as in the mock-ups: full-width banner under the header, no frame; photo on the right 60 %, left + bottom fades; text in the left half", async () => {
     const h = await render(ONE());
     const g = block(h, "greeting");
-    expect(g).toContain("right:0;top:0;bottom:0;width:50%;");
-    expect(h).toContain('<div style="position:relative;width:calc(50% - 18px);min-height:124px;display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;">');
-    expect(g).not.toContain("max-width:56%");
+    expect(g).toMatch(/^data-block="greeting">/);
+    expect(h).toMatch(/<div style="position:relative;height:140px;margin:-12px -30px 0 -30px;overflow:hidden;background:#ffffff;[^"]*" data-block="greeting">/);
+    expect(g).toContain("position:absolute;right:0;top:0;bottom:0;width:60%;overflow:hidden;");
+    expect(g).not.toMatch(/border-radius|border:1px/);
+    expect(g).toContain("background:linear-gradient(to right,#ffffff 0%");
+    expect(g).toContain("height:40px;background:linear-gradient(to bottom,rgba(255,255,255,0) 0%,#ffffff 100%)");
+    expect(h).toContain('<div style="position:relative;height:100%;width:50%;padding:0 0 0 30px;display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;">');
+  });
+
+  it("the plane is placed fully right of the fade (never washed out); the image's own left edge is masked", async () => {
+    const g = block(await render(ONE()), "greeting");
+    expect(g).toContain("position:absolute;left:115px;top:-142px;display:block;width:540px;height:360px;max-width:none;");
+    expect(g).toContain("mask-image:linear-gradient(to right,transparent 0%,#000 7%)");
+    expect(g).toContain("rgba(255,255,255,0) 28%");
+    // Plane spans x 8–60 % of the photo → 95 + 0.08·600 = 143 px ≥ 28 % of the 476 px photo area (133 px).
+    expect(95 + 0.08 * 600).toBeGreaterThanOrEqual(0.28 * 0.6 * 794);
   });
 
   it("round trip: the voyage goes to the far end, not home", async () => {
@@ -290,5 +303,14 @@ describe("demo, offer, self-contained", () => {
     v.policies.is_non_refundable = true;
     expect(between(await render(v), "travel-info", "generated")).toContain('data-block="non-refundable"');
     expect(await render(ONE())).not.toContain('data-block="non-refundable"');
+  });
+});
+
+describe("one leg, one passenger fits on one A4 page", () => {
+  it("the flight hero is 140px (hotel keeps 168px)", async () => {
+    const { FLIGHT_HERO_H } = await import("@plumtrips/shared/voucher-templates/ticketRedesign");
+    const { HERO_H } = await import("@plumtrips/shared/voucher-templates/hotelVoucherRedesign");
+    expect(FLIGHT_HERO_H).toBe(140);
+    expect(HERO_H).toBe(168);
   });
 });

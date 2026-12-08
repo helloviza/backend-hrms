@@ -749,6 +749,31 @@ describe("offer strip (redesigned hotel voucher)", () => {
     for (const x of ["Hotel only offer", "Off flight offer"]) expect(h).not.toContain(x);
   });
 
+  it("offer imageUrl: fetched at render time, printed as a data URI (never the URL); a failed fetch → gift icon", async () => {
+    state.lambda = true;
+    const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a9e60000000049454e44ae426082", "hex");
+    const fetchMock = vi.fn(async () => new Response(png, { status: 200, headers: { "content-type": "image/png" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await offers([], [{ enabled: true, title: "Lounge access offer", description: "Ask the desk.", imageUrl: "https://cdn.example.com/lounge.png" }]);
+      const id = await insert(flightDoc());
+      await put(id, SINGLE).expect(200);
+      const h = state.lambdaHtml.at(-1)!;
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(h).toContain(`src="data:image/png;base64,${png.toString("base64")}"`);
+      expect(h).toContain('data-block="offer-image"');
+      expect(h).not.toContain("cdn.example.com");
+      fetchMock.mockImplementation(async () => new Response("nope", { status: 500 }));
+      await put(id, GST_FULL).expect(200);
+      const h2 = state.lambdaHtml.at(-1)!;
+      expect(h2).toContain("Lounge access offer");
+      expect(h2).not.toContain('data-block="offer-image"');
+      expect(h2).not.toContain("cdn.example.com");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("flight: no enabled flight offer → no strip; no hard-coded Helloviza fallback", async () => {
     state.lambda = true;
     await offers([{ enabled: true, title: "Hotel only offer", description: "x" }], []);

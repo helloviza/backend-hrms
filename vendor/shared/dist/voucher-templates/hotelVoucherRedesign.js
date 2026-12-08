@@ -19,11 +19,14 @@
      - every image and font is inline: brand PNGs and hero photos
        (brandAssets.ts), inline SVG icons, the QR as a data URI; no @import, no URL
    ────────────────────────────────────────────────────────────────────────── */
+import { mentionsSupplier, withoutSupplierLines } from "./supplierLines.js";
+import { VOUCHER_FONT_CSS, VOUCHER_FONT_FAMILY, VOUCHER_FONT_WEIGHTS } from "./voucherFonts.js";
 import QRCode from "qrcode";
 import { HELLOVIZA_X_PLUMTRIPS, LABEL_HOTEL_CONTINUED, PHOTO_HOTEL_ROOM, PLUMTRIPS_LOGO, PLUMTRIPS_LOGO_WHITE } from "./brandAssets.js";
 import { cancellationPolicyLines, voucherDay, voucherWeekday } from "./hotelVoucherGenerator.js";
 import { HOTEL_FALLBACK_TERMS, splitHotelNotes } from "./hotelNotes.js";
 import { PRICE_BLOCK_TITLE, formatDisplayPrice, gstPriceLines, isGstDisplayPrice } from "./displayPrice.js";
+import { offerImageDataUri } from "./voucherOffer.js";
 /* ── brand ── */
 export const NAVY = "#00477F";
 export const ORANGE = "#D06549";
@@ -94,12 +97,17 @@ const HEAD_SP = RUN_H + 14; // thead spacer: header + gap
 const HEADER_H = 62; // page-1 header band
 const FOOT_H = 76; // footer height (px)
 const FOOT_SP = FOOT_H + 10; // tfoot spacer: footer + gap
+/**
+ * Every printed character comes from the fonts embedded here (voucherFonts.ts:
+ * Manrope latin + latin-ext, which holds ₹), under a family name the renderers
+ * never inject — so the Lambda's near-empty system fonts are never used.
+ */
 export function pageCss() {
-    return `
+    return `${VOUCHER_FONT_CSS}
   @page{size:A4;margin:0}
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{background:#ffffff}
-  body{font-family:'Manrope',Arial,sans-serif;color:${INK};font-size:12px;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  body{font-family:'${VOUCHER_FONT_FAMILY}',sans-serif;color:${INK};font-size:12px;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
   .run-head{position:fixed;top:0;left:0;right:0;height:${RUN_H}px;z-index:1;}
   .run-foot{position:fixed;bottom:0;left:0;right:0;height:${FOOT_H}px;z-index:1;background:#fff;}
   table.flow{width:100%;border-collapse:collapse;border-spacing:0;}
@@ -144,21 +152,33 @@ export function runningHeader(label, labelText) {
     ${brandImg(label, 14, "")}<!-- ${esc(labelText)} -->
   </div>`;
 }
+/** Banner height and how much of its width the photo covers (mock-ups: ~55–60%). */
+export const HERO_H = 168;
+export const HERO_PHOTO_W = 60; // % of the banner
 /**
- * Greeting with the hero photo on the right: rounded, fading into the white
- * on its left edge so the greeting stays readable. The photo is a committed
- * JPEG inlined as a data URI (brandAssets.ts).
+ * The hero, as in the mock-ups: a full-width banner directly under the navy
+ * header — no border, no rounded corners, no frame. The photo covers the
+ * right of the banner and fades into the white on its left (so the greeting
+ * sits on a clean light area) and at its bottom (into the page). The greeting
+ * stays inside the left half: it never runs onto the visible photo. The photo
+ * is a committed JPEG inlined as a data URI (brandAssets.ts).
  */
 export function heroGreeting(p) {
-    return `<div style="position:relative;min-height:124px;${NO_SPLIT}" data-block="greeting">
-      <div style="position:absolute;right:0;top:0;bottom:0;width:50%;border-radius:14px;overflow:hidden;">
-        <img src="${p.photo.src}" alt="" style="display:block;width:100%;height:100%;object-fit:cover;object-position:${p.focus};"/>
-        <div style="position:absolute;left:0;top:0;bottom:0;width:60%;background:linear-gradient(to right,#ffffff 0%,rgba(255,255,255,0.75) 35%,rgba(255,255,255,0) 100%);"></div>
-        ${p.caption ? `<div style="position:absolute;right:8px;bottom:6px;font-size:10px;line-height:1.3;color:#fff;background:rgba(11,37,69,0.5);border-radius:4px;padding:1px 6px;" data-block="photo-caption">${esc(p.caption)}</div>` : ""}
+    const img = p.fit.mode === "cover"
+        ? `<img src="${p.photo.src}" alt="" style="position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;object-position:${p.fit.position};"/>`
+        : `<img src="${p.photo.src}" alt="" style="position:absolute;left:${p.fit.left}px;top:${p.fit.top}px;display:block;width:${p.fit.width}px;height:${Math.round(p.fit.width / p.photo.aspect)}px;max-width:none;-webkit-mask-image:linear-gradient(to right,transparent 0%,#000 ${p.fit.edgeFade}%);mask-image:linear-gradient(to right,transparent 0%,#000 ${p.fit.edgeFade}%);"/>`;
+    const fadeEnd = p.fit.fadeEnd;
+    return `<div style="position:relative;height:${p.height ?? HERO_H}px;margin:-12px -30px 0 -30px;overflow:hidden;background:#ffffff;${NO_SPLIT}" data-block="greeting">
+      <div style="position:absolute;right:0;top:0;bottom:0;width:${HERO_PHOTO_W}%;overflow:hidden;">
+        ${img}
+        <div style="position:absolute;inset:0;background:linear-gradient(to right,#ffffff 0%,rgba(255,255,255,0.85) ${Math.round(fadeEnd * 0.45)}%,rgba(255,255,255,0) ${fadeEnd}%);"></div>
+        <div style="position:absolute;left:0;right:0;bottom:0;height:40px;background:linear-gradient(to bottom,rgba(255,255,255,0) 0%,#ffffff 100%);"></div>
+        ${p.caption ? `<div style="position:absolute;right:12px;bottom:6px;font-size:10px;line-height:1.3;color:rgba(11,37,69,0.55);" data-block="photo-caption">${esc(p.caption)}</div>` : ""}
       </div>
-      <!-- The text stops short of the photo (which starts at 50%), so it never
-           runs into the faded edge; a very long name wraps instead. -->
-      <div style="position:relative;width:calc(50% - 18px);min-height:124px;display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;">
+      <!-- The text stays in the banner's left half, over the white / near-white
+           start of the photo's fade: it never runs onto the visible photo; a
+           very long name wraps instead. -->
+      <div style="position:relative;height:100%;width:50%;padding:0 0 0 30px;display:flex;flex-direction:column;justify-content:center;overflow-wrap:anywhere;">
         ${p.headline}
         ${p.sub}
       </div>
@@ -168,7 +188,12 @@ export function offerStrip(offer) {
     if (!offer)
         return "";
     return `<div style="${NO_SPLIT}background:${ORANGE_TINT};border:1px solid #F2D3C8;border-radius:12px;padding:9px 14px;display:flex;align-items:center;gap:12px;" data-block="offer">
-      <div style="width:32px;height:32px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0;">${icon("gift", 18)}</div>
+      ${(() => {
+        const img = offerImageDataUri(offer.image);
+        return img
+            ? `<img src="${img}" alt="" style="width:56px;height:56px;border-radius:10px;object-fit:cover;display:block;flex-shrink:0;" data-block="offer-image"/>`
+            : `<div style="width:32px;height:32px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0;">${icon("gift", 18)}</div>`;
+    })()}
       <div style="min-width:0;">
         ${offer.title ? `<div style="font-size:13px;font-weight:800;color:${INK};line-height:1.3;">${esc(offer.title)}</div>` : ""}
         ${offer.description ? `<div style="font-size:12px;color:${MUTED};line-height:1.4;margin-top:1px;">${esc(offer.description)}</div>` : ""}
@@ -206,10 +231,22 @@ export function demoDisclaimer(isDemo) {
  * The whole document: page-1 header, one flowing body, the running header
  * and footer. Chromium decides how many A4 pages it takes.
  */
+/**
+ * Start loading every embedded face while the page parses. Chromium loads a
+ * unicode-range face (the latin-ext one, which holds ₹) only once layout
+ * reaches such a character — which can be after the renderer's font gate
+ * (document.fonts.ready), so the PDF printed ₹ in a fallback font: Arial
+ * locally, a box on the Lambda. Loads begun here are pending when the gate
+ * runs, so it waits for them. No network: the faces are data: URIs.
+ */
+export function fontPreload() {
+    const weights = VOUCHER_FONT_WEIGHTS.join(",");
+    return `<script>(function(){var f=document.fonts;if(!f||!f.load)return;[${weights}].forEach(function(w){f.load(w+" 12px '${VOUCHER_FONT_FAMILY}'","A\u20B9");});})();</script>`;
+}
 export function flowDocument(p) {
     return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/><title>${esc(p.title)}</title>
-<style>${pageCss()}</style></head>
+<style>${pageCss()}</style>${fontPreload()}</head>
 <body>${demoWatermark(p.isDemo)}
 ${runningHeader(p.runningLabel, p.runningText)}
 ${footer(p.now)}
@@ -304,7 +341,8 @@ export async function generateHotelVoucherRedesignHTML(params, opts = {}) {
     const { hotelName, hotelAddress, hotelPhone, checkIn, checkOut, roomName, bookingId, confirmationNo, bookingRefNo, rateConditions, guestFirstName, leadGuestName, allGuestNames, inclusions, cancelPolicies, cancellationDeadline, displayVoucherStatus, hotelPolicies, stayFacts, specialRequests, displayPrice, isDemo = false, source = "extracted", } = params;
     const name = (hotelName || "").trim();
     const first = (guestFirstName || "").trim() || "Valued Guest";
-    const notes = splitHotelNotes(rateConditions);
+    // A line naming the booking platform/supplier never prints (supplierLines.ts).
+    const notes = splitHotelNotes(withoutSupplierLines(rateConditions ?? []));
     const terms = notes.terms.length > 0 ? notes.terms : [...HOTEL_FALLBACK_TERMS];
     const usingFallbackTerms = notes.terms.length === 0;
     /* 2 — greeting */
@@ -314,7 +352,8 @@ export async function generateHotelVoucherRedesignHTML(params, opts = {}) {
         headline: `<h1 style="font-size:22px;font-weight:800;color:${INK};line-height:1.2;">Your Sanctuary Awaits, ${esc(first)}. <span style="color:${ORANGE};font-style:italic;white-space:nowrap;">Enjoy Your Stay.</span></h1>`,
         sub: name ? `<div style="font-size:12px;color:${MUTED};margin-top:5px;">Your reservation at ${esc(name)} is confirmed.</div>` : "",
         photo: PHOTO_HOTEL_ROOM,
-        focus: "72% 62%",
+        // Cover; the bed sits in the right half of the photo, clear of the fade.
+        fit: { mode: "cover", position: "50% 66%", fadeEnd: 42 },
         caption: "Representative image",
     });
     /* 3 — hotel card */
@@ -403,7 +442,7 @@ export async function generateHotelVoucherRedesignHTML(params, opts = {}) {
     const guestsLine = party.length > 1
         ? `<div style="${sep(stay.length > 0)}"><div class="label">Guests (${party.length})</div><div style="font-size:12px;font-weight:700;color:${INK};line-height:1.45;margin-top:1px;">${party.map(esc).join(" &nbsp;&bull;&nbsp; ")}</div></div>`
         : "";
-    const requests = (specialRequests || "").trim();
+    const requests = mentionsSupplier(specialRequests) ? "" : (specialRequests || "").trim();
     const requestsLine = requests
         ? `<div style="${sep(stay.length > 0 || !!guestsLine)}"><div class="label">Special requests</div><div style="font-size:12px;color:${INK};line-height:1.4;margin-top:1px;">${esc(requests)}</div></div>`
         : "";
@@ -419,7 +458,7 @@ export async function generateHotelVoucherRedesignHTML(params, opts = {}) {
       <div style="min-width:0;"><div class="label" style="color:${INK};margin-bottom:3px;">${esc(title)}</div>
       <ul class="plain">${items.map((t) => `<li><span class="dot"></span><span>${esc(t)}</span></li>`).join("")}</ul></div>
     </div>`;
-    const included = (inclusions ?? []).map((s) => String(s ?? "").trim()).filter(Boolean);
+    const included = withoutSupplierLines((inclusions ?? []).map((s) => String(s ?? "").trim())).filter(Boolean);
     const times = [
         (hotelPolicies?.checkInTime || "").trim() ? `Check-in time: ${(hotelPolicies?.checkInTime || "").trim()}` : "",
         (hotelPolicies?.checkOutTime || "").trim() ? `Check-out time: ${(hotelPolicies?.checkOutTime || "").trim()}` : "",
@@ -431,7 +470,7 @@ export async function generateHotelVoucherRedesignHTML(params, opts = {}) {
     ].filter(Boolean);
     const infoRow = infoBoxes.length ? `<div class="row">${infoBoxes.join("")}</div>` : "";
     /* 8 — cancellation policy | as stated on your booking */
-    const cancelLines = cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source }) ?? [];
+    const cancelLines = (cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source }) ?? []).filter((l) => !mentionsSupplier(l.text));
     const policyTexts = cancelLines.map((l) => l.text);
     const stated = notes.cancellation.filter((l) => !repeatsCancellationPolicy(l, policyTexts));
     const cancelBox = cancelLines.length

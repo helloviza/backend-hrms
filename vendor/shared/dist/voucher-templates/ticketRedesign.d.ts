@@ -32,4 +32,6 @@ export declare const WEB_CHECKIN: readonly {
 }[];
 /** The web check-in URL for this leg, or null (unmapped airline / no PNR). */
 export declare function webCheckInUrl(airlineName: string | null | undefined, flightNumber: string | null | undefined, pnr: string | null | undefined): string | null;
+/** Flight hero height: shorter than the hotel's so one leg + one passenger fits on one A4 page. */
+export declare const FLIGHT_HERO_H = 140;
 export declare function generateTicketRedesignHTML(first: TicketBooking, later: TicketBooking | TicketBooking[] | null | undefined, opts?: TicketRedesignOptions): Promise<string>;
