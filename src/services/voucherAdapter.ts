@@ -380,6 +380,7 @@ function buildPassengers(
       firstName,
       lastName,
       paxType: mapPaxType(p?.type),
+      paxTypeStated: !!(p?.type ?? "").trim(),
       isLead: i === 0,
       ticketNumber: p?.ticket_no ?? null,
       checkInBaggage:
@@ -408,7 +409,7 @@ function buildBookingFromSegment(
   v: PlumtripsVoucher,
   seg: FlightSegment | undefined,
   shared: { ticketId: string; createdAt: string },
-  times: { departureTime: string; arrivalTime: string; duration: string },
+  times: { departureTime: string; arrivalTime: string; duration: string; departureTimeStated?: boolean; arrivalTimeStated?: boolean },
   legLabel?: string,
 ): TicketBooking {
   const origin = seg?.origin;
@@ -430,6 +431,11 @@ function buildBookingFromSegment(
     // "" prints no duration. The template's own calculation reads both times
     // as one zone, which is wrong for any flight that crosses time zones.
     duration: times.duration,
+    // Read only by the redesigned ticket, which prints no placeholder clock or
+    // default cabin (the v2 template ignores these).
+    departureTimeStated: times.departureTimeStated ?? false,
+    arrivalTimeStated: times.arrivalTimeStated ?? false,
+    cabinStated: !!(seg?.class ?? "").trim(),
     airlineCode: "", // not rendered by the template
     airlineName: nz(seg?.airline),
     flightNumber: nz(seg?.flight_no),
@@ -489,7 +495,13 @@ export function adaptFlight(
     const dep = buildLegDateTime(seg?.origin, `Departure date${n}`, dctx, prev);
     const arr = buildLegDateTime(seg?.destination, `Arrival date${n}`, dctx, dep.day ?? prev);
     prev = arr.day ?? dep.day ?? prev;
-    return { departureTime: dep.iso, arrivalTime: arr.iso, duration: legDuration(seg, dep, arr) };
+    return {
+      departureTime: dep.iso,
+      arrivalTime: arr.iso,
+      duration: legDuration(seg, dep, arr),
+      departureTimeStated: !!dep.iso && !!dep.time,
+      arrivalTimeStated: !!arr.iso && !!arr.time,
+    };
   });
   const noTimes = { departureTime: "", arrivalTime: "", duration: "" };
 

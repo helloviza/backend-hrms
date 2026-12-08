@@ -4,6 +4,14 @@ import { type VoucherPrice } from "./displayPrice.js";
 export declare const parseCancelDate: typeof parseTBODate;
 export declare const isCancelDateValid: typeof _isCancelDateValid;
 export declare function formatCancelDate(dateStr: string | null | undefined): string;
+/**
+ * Voucher check-in/out day: "15 Oct 2026". The year is always printed so a
+ * wrong one can't hide. Exported for the redesigned voucher (hotelVoucherRedesign);
+ * the SBT pages don't use them — SBTHotelConfirmed imports the
+ * exported fmtDateShort below for its own page and keeps its behaviour.
+ */
+export declare function voucherDay(d: string): string;
+export declare function voucherWeekday(d: string): string;
 export declare function fmtDateShort(d: string): string;
 export declare function fmtDayOfWeek(d: string): string;
 export declare function extractFirstName(fullName: string): string;

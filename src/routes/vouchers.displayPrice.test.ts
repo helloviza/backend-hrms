@@ -341,12 +341,12 @@ describe("reads", () => {
 });
 
 describe("v2 (Lambda flag on)", () => {
-  it("the shared template gets the price: a Total Amount row in the summary card", async () => {
+  it("the redesigned hotel template gets the price: a Total Amount card", async () => {
     state.lambda = true;
     const id = await insert(hotelDoc());
     await put(id, SINGLE).expect(200);
     expect(v1Mock).not.toHaveBeenCalled();
-    expect((await stored(id)).renderedTemplateVersion).toBe("v2-sbt");
+    expect((await stored(id)).renderedTemplateVersion).toBe("v3-hotel");
     const html = state.lambdaHtml[0];
     expect(html).toContain("Total Amount");
     expect(html).toContain("USD 12,500.00 (inclusive of all taxes)");
@@ -633,7 +633,7 @@ describe("flight tickets", () => {
     expect((await put(id, GST_FULL, "READ")).status).toBe(403);
   });
 
-  it("v2 (Lambda): every variant prints Total Fare after the manifest; the actual price never", async () => {
+  it("v3 (Lambda): every variant prints Total Fare before the manifest; the actual price never", async () => {
     state.lambda = true;
     const id = await insert(flightDoc());
     await put(id, GST_FULL).expect(200);
@@ -651,19 +651,23 @@ describe("flight tickets", () => {
     for (const h of [full, hidden, shown]) {
       expect(h).not.toContain("Room Charges");
       const at = h.indexOf('data-block="charges"');
-      expect(at).toBeGreaterThan(h.indexOf("Passenger Manifest"));
+      expect(at).toBeGreaterThan(h.indexOf('data-block="essentials"'));
+      expect(at).toBeLessThan(h.indexOf('data-block="manifest"'));
       expect(at).toBeLessThan(h.indexOf("Important Travel Information"));
       for (const x of SECRETS) expect(h).not.toContain(x);
     }
   });
 
-  it("v2 (Lambda): 3 legs, 6 passengers — printed once, on page 1", async () => {
+  it("v3 (Lambda): 3 legs, 6 passengers — printed once, before every leg's manifest; one flow, no forced breaks", async () => {
     state.lambda = true;
     const id = await insert(flightDoc(3, 6));
     await put(id, GST_FULL).expect(200);
     const h = state.lambdaHtml.at(-1)!;
     expect(h.match(/data-block="charges"/g)?.length).toBe(1);
-    expect(h.indexOf('data-block="charges"')).toBeLessThan(h.indexOf("page-break-before:always"));
+    expect(h.match(/data-block="manifest"/g)?.length).toBe(3);
+    expect(h.indexOf('data-block="charges"')).toBeLessThan(h.indexOf('data-block="manifest"'));
+    expect(h).not.toMatch(/page-break-before|break-before:page/);
+    expect(await stored(id)).toMatchObject({ renderedTemplateVersion: "v3-flight" });
   });
 
   it("GET /:id: the cost for WRITE; READ-only gets the printed figures only, labelled as the fare", async () => {
@@ -689,5 +693,69 @@ describe("flight tickets", () => {
       expect("displayPrice" in item).toBe(false);
       for (const x of [...SECRETS, "11800", "11,800", "10000"]) expect(JSON.stringify(q.body)).not.toContain(x);
     }
+  });
+});
+
+/* ── Redesigned hotel voucher: the offer strip comes from /admin/sbt/offers ── */
+
+describe("offer strip (redesigned hotel voucher)", () => {
+  const offers = (hotel: any[], flight: any[] = []) =>
+    mongoose.connection.collection("sbtconfigs").insertOne({ key: "offers", value: { hotel, flight } });
+
+  it("the first ENABLED hotel offer prints, title + description, no image URL", async () => {
+    state.lambda = true;
+    await offers([
+      { enabled: false, title: "Switched off offer", description: "never printed", imageUrl: "https://x.example/a.png" },
+      { enabled: true, title: "Monsoon stay offer", description: "Ask the desk about weekend rates.", imageUrl: "https://x.example/b.png", ctaUrl: "https://x.example" },
+      { enabled: true, title: "Second enabled offer", description: "not printed: only the first" },
+    ]);
+    const id = await insert(hotelDoc());
+    await put(id, SINGLE).expect(200);
+    const h = state.lambdaHtml[0];
+    expect(h).toContain('data-block="offer"');
+    expect(h).toContain("Monsoon stay offer");
+    expect(h).toContain("Ask the desk about weekend rates.");
+    for (const x of ["Switched off offer", "Second enabled offer", "x.example"]) expect(h).not.toContain(x);
+  });
+
+  it("no enabled hotel offer → no strip (a flight offer doesn't count); no hard-coded fallback", async () => {
+    state.lambda = true;
+    await offers([{ enabled: false, title: "Off", description: "off" }], [{ enabled: true, title: "Flight only offer", description: "x" }]);
+    const id = await insert(hotelDoc());
+    await put(id, SINGLE).expect(200);
+    const h = state.lambdaHtml[0];
+    expect(h).not.toContain('data-block="offer"');
+    for (const x of ["Flight only offer", "privilege discount", "Helloviza —"]) expect(h).not.toContain(x);
+  });
+
+  it("no offers record at all → no strip", async () => {
+    state.lambda = true;
+    const id = await insert(hotelDoc());
+    await put(id, SINGLE).expect(200);
+    expect(state.lambdaHtml[0]).not.toContain('data-block="offer"');
+  });
+
+  it("flight: the first enabled FLIGHT offer prints; a hotel offer doesn't count", async () => {
+    state.lambda = true;
+    await offers(
+      [{ enabled: true, title: "Hotel only offer", description: "x" }],
+      [{ enabled: false, title: "Off flight offer", description: "off" }, { enabled: true, title: "Lounge access offer", description: "Ask the desk about lounge passes." }],
+    );
+    const id = await insert(flightDoc());
+    await put(id, SINGLE).expect(200);
+    const h = state.lambdaHtml[0];
+    expect(h).toContain('data-block="offer"');
+    expect(h).toContain("Lounge access offer");
+    for (const x of ["Hotel only offer", "Off flight offer"]) expect(h).not.toContain(x);
+  });
+
+  it("flight: no enabled flight offer → no strip; no hard-coded Helloviza fallback", async () => {
+    state.lambda = true;
+    await offers([{ enabled: true, title: "Hotel only offer", description: "x" }], []);
+    const id = await insert(flightDoc());
+    await put(id, SINGLE).expect(200);
+    const h = state.lambdaHtml[0];
+    expect(h).not.toContain('data-block="offer"');
+    for (const x of ["Hotel only offer", "privilege discount", "Effortless eVisa"]) expect(h).not.toContain(x);
   });
 });

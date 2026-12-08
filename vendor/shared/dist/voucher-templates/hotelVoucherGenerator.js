@@ -55,10 +55,11 @@ function calendarDay(d) {
 }
 /**
  * Voucher check-in/out day: "15 Oct 2026". The year is always printed so a
- * wrong one can't hide. Template-private — SBTHotelConfirmed imports the
+ * wrong one can't hide. Exported for the redesigned voucher (hotelVoucherRedesign);
+ * the SBT pages don't use them — SBTHotelConfirmed imports the
  * exported fmtDateShort below for its own page and keeps its behaviour.
  */
-function voucherDay(d) {
+export function voucherDay(d) {
     if (!d)
         return "";
     const dt = calendarDay(d);
@@ -66,7 +67,7 @@ function voucherDay(d) {
         return d;
     return dt.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 }
-function voucherWeekday(d) {
+export function voucherWeekday(d) {
     if (!d)
         return "";
     const dt = calendarDay(d);

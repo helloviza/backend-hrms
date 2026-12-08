@@ -47,8 +47,9 @@ import {
   VOUCHER_RENDER_VIA_LAMBDA,
   invokeRendererLambda,
 } from "../services/voucherLambdaRenderer.js";
-import { generateTicketHTML } from "@plumtrips/shared/voucher-templates/ticketGenerator";
-import { generateHotelVoucherHTML } from "@plumtrips/shared/voucher-templates/hotelVoucherGenerator";
+import { generateTicketRedesignHTML } from "@plumtrips/shared/voucher-templates/ticketRedesign";
+import { generateHotelVoucherRedesignHTML } from "@plumtrips/shared/voucher-templates/hotelVoucherRedesign";
+import { activeVoucherOffer } from "../services/voucherOffers.js";
 import { validateDisplayPrice, validateGstPrice } from "@plumtrips/shared/voucher-templates/displayPrice";
 import { computeVoucherGst } from "@plumtrips/shared/voucher-templates/voucherGst";
 import logger from "../utils/logger.js";
@@ -346,14 +347,21 @@ async function renderViaSbtLambda(record: any, warnings: string[]): Promise<Buff
   const ctx = { createdAt: record?.createdAt ?? null, warnings };
   if (record?.docType === "flight") {
     const { booking, returnBooking } = adaptFlight(v, ctx);
-    // showPrintButton=false; logoUrl=undefined → template's parameterized default.
-    // The client price (v.displayPrice, print-safe) is the 6th, optional
-    // argument: printed once, on page 1, for the whole booking.
-    const html = await generateTicketHTML(booking, [], returnBooking, undefined, false, v.displayPrice ?? null);
+    // The redesigned e-ticket (docs/design/voucher-flight-mockup.webp) —
+    // /admin/vouchers only; the SBT pages keep generateTicketHTML. The client
+    // price (v.displayPrice, print-safe) prints once for the whole booking; the
+    // offer strip is the first enabled flight offer in /admin/sbt/offers, if any.
+    const html = await generateTicketRedesignHTML(booking, returnBooking, {
+      displayPrice: v.displayPrice ?? null,
+      offer: await activeVoucherOffer("flight"),
+    });
     return invokeRendererLambda(html);
   }
+  // The redesigned hotel voucher (docs/design/voucher-hotel-mockup.webp) —
+  // /admin/vouchers only; the SBT pages keep generateHotelVoucherHTML. The
+  // offer strip is the first enabled hotel offer in /admin/sbt/offers, if any.
   const params = adaptHotel(v, ctx);
-  const html = await generateHotelVoucherHTML(params);
+  const html = await generateHotelVoucherRedesignHTML(params, { offer: await activeVoucherOffer("hotel") });
   return invokeRendererLambda(html);
 }
 
@@ -362,7 +370,8 @@ async function renderViaSbtLambda(record: any, warnings: string[]): Promise<Buff
  * renderedS3/renderedAt/renderedBy/renderedTemplateVersion/renderedRevision
  *
  * Render path (both call sites go through here):
- *   - VOUCHER_RENDER_VIA_LAMBDA on  → SBT template + Lambda, tagged "v2-sbt";
+ *   - VOUCHER_RENDER_VIA_LAMBDA on  → redesigned template + Lambda, tagged
+ *     "v3-flight" / "v3-hotel";
  *     on ANY failure, fall back to pdfkit (tagged "v1-pdfkit") and log. Render
  *     must NEVER hard-fail the caller's flow beyond what pdfkit already did.
  *   - flag off → pdfkit exactly as before, tagged "v1-pdfkit".
@@ -398,7 +407,7 @@ async function generateAndStoreRenderedPdf(args: {
   if (VOUCHER_RENDER_VIA_LAMBDA || isDemo) {
     try {
       pdfBuffer = await renderViaSbtLambda(record, renderWarnings);
-      renderedTemplateVersion = "v2-sbt";
+      renderedTemplateVersion = record?.docType === "flight" ? "v3-flight" : "v3-hotel";
     } catch (err: any) {
       if (isDemo) {
         logger.error("[voucher-render] SBT+Lambda failed for DEMO booking — refusing to fall back to pdfkit", {

@@ -32,6 +32,12 @@ export interface TicketPassenger {
     cabinBaggage?: string | null;
     seat?: string | null;
     meal?: string | null;
+    /**
+     * False when the source states no passenger type (paxType is then the
+     * adapter's "adult" default). Read only by the redesigned ticket, which
+     * prints no type it was not given; absent = stated (SBT).
+     */
+    paxTypeStated?: boolean;
 }
 export interface TicketBooking {
     pnr: string;
@@ -83,6 +89,16 @@ export interface TicketBooking {
     bookedAt?: string;
     createdAt: string;
     isDemo?: boolean;
+    /**
+     * Read only by the redesigned ticket (ticketRedesign.ts), which prints
+     * nothing the source did not state. false = the departure/arrival clock was
+     * not stated (the time in departureTime/arrivalTime is a 00:00 placeholder),
+     * or the cabin was not stated (cabin is the adapter's Economy default).
+     * Absent = stated (the SBT pages never set them).
+     */
+    departureTimeStated?: boolean;
+    arrivalTimeStated?: boolean;
+    cabinStated?: boolean;
 }
 export declare function getWebCheckInUrl(airline: string, pnr: string): string;
 export declare function generateFlightSection(b: TicketBooking, segmentLabel: string): string;
