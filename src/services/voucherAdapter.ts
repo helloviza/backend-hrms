@@ -55,6 +55,8 @@ import {
   resolveVoucherDate,
   type DateContext,
 } from "./voucherDates.js";
+import { travelCountryOf } from "../data/destinationLookup.js";
+import { departureTimeZone, localToUtcMs } from "../data/airportTimezones.js";
 
 /* ───────────────────────── small helpers ───────────────────────── */
 
@@ -167,8 +169,9 @@ function buildLegDateTime(
   label: string,
   dctx: DateContext,
   notBefore: Date | null,
-): { iso: string; day: Date | null } {
+): { iso: string; day: Date | null; time: { h: number; m: number } | null } {
   const day = resolveVoucherDate(leg?.date, dctx, { label, notBefore });
+  const time = parseLooseTime(leg?.time);
   if (!day) {
     if (nz(leg?.date) || nz(leg?.time)) {
       logger.warn("[voucher-adapter] unparseable leg datetime; rendering blank", {
@@ -177,9 +180,89 @@ function buildLegDateTime(
         time: nz(leg?.time),
       });
     }
-    return { iso: "", day: null };
+    return { iso: "", day: null, time };
   }
-  return { iso: wallClockIso(day, parseLooseTime(leg?.time)), day };
+  return { iso: wallClockIso(day, time), day, time };
+}
+
+/* ───────────────────────── flight time ───────────────────────── */
+
+/** The longest scheduled flight is under 19h; anything past this is a misread date. */
+const MAX_LEG_MINUTES = 24 * 60;
+
+/** Same shape the ticket template has always printed: "3h 35m", "0h 45m". */
+function fmtFlightMinutes(mins: number): string {
+  return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+
+/**
+ * Minutes in a flight time as printed on the ticket: "3h 35m", "3h35m",
+ * "03 hrs 35 mins", "3 Hr", "45m", "03:35", "3:35 hrs". Null when it isn't
+ * clearly a duration — the caller then works it out from the times instead.
+ */
+export function parsePrintedDuration(raw?: string | null): number | null {
+  const s = (raw || "").trim().toLowerCase();
+  if (!s) return null;
+  let mins: number | null = null;
+  const clock = s.match(/^(\d{1,2})\s*:\s*(\d{2})(?:\s*(?:h|hr|hrs|hours?))?$/);
+  if (clock) {
+    if (Number(clock[2]) <= 59) mins = Number(clock[1]) * 60 + Number(clock[2]);
+  } else {
+    const h = s.match(/(\d{1,2})\s*(?:h|hr|hrs|hour|hours)(?![a-z])/);
+    const m = s.match(/(\d{1,3})\s*(?:m|min|mins|minute|minutes)(?![a-z])/);
+    // Nothing else may be in the string — "2 stops", "via DXB" are not a flight time.
+    const rest = s
+      .replace(h?.[0] ?? "\u0000", "")
+      .replace(m?.[0] ?? "\u0000", "")
+      .replace(/[\s,.]+/g, "");
+    if ((h || m) && rest === "") {
+      const hm = m ? Number(m[1]) : 0;
+      if (!h || hm <= 59) mins = (h ? Number(h[1]) * 60 : 0) + hm;
+    }
+  }
+  return mins !== null && mins > 0 && mins <= MAX_LEG_MINUTES ? mins : null;
+}
+
+/** IANA zone of an airport (IATA code, else the city), or null when unknown. */
+export function airportZone(point: { code?: string | null; city?: string | null } | undefined): string | null {
+  for (const key of [nz(point?.code).trim(), nz(point?.city).trim()]) {
+    if (!key) continue;
+    const country = travelCountryOf(key);
+    if (country) return departureTimeZone(key, country);
+  }
+  return null;
+}
+
+type LegClock = { day: Date | null; time: { h: number; m: number } | null };
+
+/**
+ * A leg's flight time, in this order:
+ *   1. the duration printed on the source ticket;
+ *   2. arrival minus departure, each read as its own airport's local time
+ *      (data/airportTimezones — DEL 06:10 → DXB 08:15 is 3h 35m, not 2h 5m);
+ *   3. "" — no duration. Never a guess: an unknown airport, a missing date or
+ *      time, or a result that isn't a plausible flight prints nothing.
+ */
+export function legDuration(seg: FlightSegment | undefined, dep: LegClock, arr: LegClock): string {
+  const printed = parsePrintedDuration(seg?.duration);
+  if (printed !== null) return fmtFlightMinutes(printed);
+
+  if (!dep.day || !dep.time || !arr.day || !arr.time) return "";
+  const depTz = airportZone(seg?.origin);
+  const arrTz = airportZone(seg?.destination);
+  if (!depTz || !arrTz) return "";
+  const depUtc = localToUtcMs(dep.day.getTime(), dep.time.h * 60 + dep.time.m, depTz);
+  const arrUtc = localToUtcMs(arr.day.getTime(), arr.time.h * 60 + arr.time.m, arrTz);
+  const mins = Math.round((arrUtc - depUtc) / 60000);
+  if (mins <= 0 || mins > MAX_LEG_MINUTES) {
+    logger.warn("[voucher-adapter] implausible flight time; printing none", {
+      origin: nz(seg?.origin?.code),
+      destination: nz(seg?.destination?.code),
+      minutes: mins,
+    });
+    return "";
+  }
+  return fmtFlightMinutes(mins);
 }
 
 /* ───────────────────────── flight bits ───────────────────────── */
@@ -325,7 +408,7 @@ function buildBookingFromSegment(
   v: PlumtripsVoucher,
   seg: FlightSegment | undefined,
   shared: { ticketId: string; createdAt: string },
-  times: { departureTime: string; arrivalTime: string },
+  times: { departureTime: string; arrivalTime: string; duration: string },
   legLabel?: string,
 ): TicketBooking {
   const origin = seg?.origin;
@@ -343,6 +426,10 @@ function buildBookingFromSegment(
     destination: { code: nz(dest?.code), city: nz(dest?.city) },
     departureTime: times.departureTime,
     arrivalTime: times.arrivalTime,
+    // Worked out here, where the airport time zones are known (legDuration);
+    // "" prints no duration. The template's own calculation reads both times
+    // as one zone, which is wrong for any flight that crosses time zones.
+    duration: times.duration,
     airlineCode: "", // not rendered by the template
     airlineName: nz(seg?.airline),
     flightNumber: nz(seg?.flight_no),
@@ -402,9 +489,9 @@ export function adaptFlight(
     const dep = buildLegDateTime(seg?.origin, `Departure date${n}`, dctx, prev);
     const arr = buildLegDateTime(seg?.destination, `Arrival date${n}`, dctx, dep.day ?? prev);
     prev = arr.day ?? dep.day ?? prev;
-    return { departureTime: dep.iso, arrivalTime: arr.iso };
+    return { departureTime: dep.iso, arrivalTime: arr.iso, duration: legDuration(seg, dep, arr) };
   });
-  const noTimes = { departureTime: "", arrivalTime: "" };
+  const noTimes = { departureTime: "", arrivalTime: "", duration: "" };
 
   if (segs.length <= 1) {
     return { booking: buildBookingFromSegment(v, segs[0], shared, legTimes[0] ?? noTimes) };

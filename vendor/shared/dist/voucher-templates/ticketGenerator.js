@@ -172,7 +172,7 @@ export function generateFlightSection(b, segmentLabel) {
     const arrDate = fmtDate(b.arrivalTime);
     const depTime = fmtTime(b.departureTime);
     const arrTime = fmtTime(b.arrivalTime);
-    const duration = ticketFormatDuration(b.departureTime, b.arrivalTime);
+    const duration = typeof b.duration === "string" ? b.duration : ticketFormatDuration(b.departureTime, b.arrivalTime);
     const originCity = b.origin.city || cityName(b.origin.code);
     const destCity = b.destination.city || cityName(b.destination.code);
     const originAirport = airportFullName(b.origin.code);

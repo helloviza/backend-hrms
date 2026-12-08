@@ -48,6 +48,15 @@ export interface TicketBooking {
     };
     departureTime: string;
     arrivalTime: string;
+    /**
+     * The leg's flight time, already worked out by the caller ("3h 35m"), or ""
+     * for none. When given (even ""), it is printed as is instead of being
+     * computed from departureTime/arrivalTime, which are local wall-clock times
+     * with no zone and so give the wrong answer across time zones. The
+     * extracted-voucher adapter always sets it; SBT callers leave it unset and
+     * keep the computation below.
+     */
+    duration?: string | null;
     airlineCode: string;
     airlineName: string;
     flightNumber: string;
