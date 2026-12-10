@@ -256,7 +256,7 @@ async function quote(ri = "RI-1", userId = BOOKER, ws = String(WS)) {
   return fq;
 }
 const TAMPERED_FARE = { BaseFare: 1, Tax: 1, PublishedFare: 2, OfferedFare: 1, CommissionEarned: 99999, Currency: "INR" };
-const pax = (fare: any = TAMPERED_FARE) => [{ Title: "Mr", FirstName: "Asha", LastName: "Rao", PaxType: 1, IsLeadPax: true, Fare: { ...fare } }];
+const pax = (fare: any = TAMPERED_FARE) => [{ Title: "Mr", FirstName: "Asha", LastName: "Rao", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210", Fare: { ...fare } }];
 const saveInfo = {
   origin: { code: "DEL", city: "Delhi" }, destination: { code: "BOM", city: "Mumbai" },
   departureTime: "2026-11-01T06:00:00", arrivalTime: "2026-11-01T08:00:00",

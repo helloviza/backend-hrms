@@ -364,7 +364,7 @@ describe("flight pricing paths use the caller's company margin, by the route's o
 
 describe("flight checkout: the recorded margin travels to the booking; add-ons at cost", () => {
   const pax = (seat = false) => [{
-    Title: "Mr", FirstName: "Asha", LastName: "Rao", PaxType: 1, IsLeadPax: true,
+    Title: "Mr", FirstName: "Asha", LastName: "Rao", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210",
     Fare: { PublishedFare: 1, OfferedFare: 1, BaseFare: 1, Tax: 0 },
     ...(seat ? { SeatDynamic: [{ SegmentSeat: [{ RowSeats: [{ Seats: [{ Code: "12A", Price: 500, Origin: "DEL", Destination: "BOM" }] }] }] }] } : {}),
   }];

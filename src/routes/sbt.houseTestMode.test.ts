@@ -208,7 +208,7 @@ const saveInfo = {
   airlineCode: "6E", airlineName: "IndiGo", flightNumber: "101", baseFare: 1, taxes: 0, totalFare: 1,
   passengers: [{ firstName: "A", lastName: "B", paxType: "adult", isLead: true }],
 };
-const pax = [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true }];
+const pax = [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210" }];
 const lccCheckout = (userId: mongoose.Types.ObjectId, q: string, mode: "official" | "personal", ws: string = HOUSE, extra: { save?: any; body?: any; roles?: string[] } = {}) =>
   as(request(app).post("/api/sbt/flights/checkout"), userId, ws, extra.roles).send({
     kind: "FLIGHT_LCC", mode, quoteIds: [q],

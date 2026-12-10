@@ -204,7 +204,7 @@ async function quoteFlight(userId = BOOKER, ri = "RI-1") {
 }
 
 const seatPax = (seat: string, price: number) => [{
-  FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true,
+  FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210",
   SeatDynamic: [{ SegmentSeat: [{ RowSeats: [{ Seats: [{ Code: seat, Price: price, Origin: "DEL", Destination: "BOM" }] }] }] }],
 }];
 
@@ -225,7 +225,7 @@ async function payFlight(quoteId: string, passengers: any[] = [], paidPaise?: nu
 
 const ticket = (userId: mongoose.Types.ObjectId, body: Record<string, unknown>) =>
   as(request(app).post("/api/sbt/flights/ticket-lcc"), userId).send({
-    TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true }], ...body,
+    TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210" }], ...body,
   });
 
 describe("create-order — the server sets the amount", () => {

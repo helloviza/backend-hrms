@@ -160,7 +160,7 @@ async function quote(ri = "RI-1", userId = BOOKER, ws?: string) {
   return fq.body.Response.Results.quoteId as string;
 }
 const pax = (seat?: { code: string; price: number }) => [{
-  FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true,
+  FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210",
   ...(seat ? { SeatDynamic: [{ SegmentSeat: [{ RowSeats: [{ Seats: [{ Code: seat.code, Price: seat.price, Origin: "DEL", Destination: "BOM" }] }] }] }] } : {}),
 }];
 const saveInfo = {

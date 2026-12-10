@@ -24,7 +24,7 @@ import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import { sbtLogger } from "../utils/logger.js";
 import { sendMail } from "../utils/mailer.js";
 import { DESK_EMAIL } from "./actorNames.js";
-import { releasePNR } from "./tbo.flight.service.js";
+import { flightPassengersProblem, releasePNR } from "./tbo.flight.service.js";
 import {
   callerScope,
   isRefusal,
@@ -546,6 +546,41 @@ function ticketedResultIndexes(kind: string, request: AnyObj): string[] {
   return out;
 }
 
+/** The first passenger problem in a flight checkout's Book / Ticket request(s),
+ *  checked as the handlers and TBO sanitizers would check them on the way to
+ *  TBO — every leg, and the return leg's own list, BEFORE payment (a bad later
+ *  leg used to ticket the first leg and refund the rest). null when all is well.
+ *  Mirrors the old path: LCC → /ticket-lcc (Book + ticket-time fare rules,
+ *  airline code from the body only — the handler's fallback reads the quote's
+ *  Fare); GDS → /book (Book-time fare rules; airline code from the body, else
+ *  the passenger Fare the browser sent). The return list gets no fare rules. */
+function flightCheckoutPassengerProblem(kind: string, request: AnyObj): string | null {
+  const legs: Array<{ req: AnyObj; isLCC: boolean }> = kind === "FLIGHT_MULTI"
+    ? (Array.isArray(request.legs) ? request.legs : []).map((l: AnyObj) => ({ req: l?.request || {}, isLCC: l?.isLCC !== false }))
+    : [{ req: request, isLCC: kind === "FLIGHT_LCC" }];
+  if (!legs.length) return "Passenger details are required";
+  for (const { req: leg, isLCC } of legs) {
+    const airlineCode = isLCC
+      ? String(leg.airlineCode || "")
+      : String(leg.airlineCode || leg.Passengers?.[0]?.Fare?.AirlineCode || "");
+    const problem = flightPassengersProblem(leg.Passengers, {
+      fareResults: leg.fareQuoteResults || leg.fareResults,
+      ticketRules: isLCC,
+      airlineCode,
+      destinationCode: leg.destinationCode || "",
+    });
+    if (problem) return problem;
+    const splitReturn = kind !== "FLIGHT_MULTI" && leg.isReturn && !leg.isSpecialReturn && leg.returnResultIndex;
+    if (splitReturn && Array.isArray(leg.returnPassengers) && leg.returnPassengers.length) {
+      const ib = flightPassengersProblem(leg.returnPassengers, {
+        airlineCode, destinationCode: leg.returnDestinationCode || leg.destinationCode || "",
+      });
+      if (ib) return `Return flight: ${ib}`;
+    }
+  }
+  return null;
+}
+
 /** Per-quote share of the fare — what a failed leg refunds. Shares are whole
  *  rupees and add up to exactly `base`. */
 function legShares(legs: Array<{ resultIndexes: string[]; sellingFare: number }>, base: number) {
@@ -578,6 +613,12 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       }
       const request = (b.request && typeof b.request === "object") ? b.request : {};
       const save = (b.save && typeof b.save === "object") ? b.save : {};
+      // Passenger details: checked here, before any wallet debit or Razorpay
+      // order — and for TEST bookings too, whose simulated supplier never would.
+      if (product === "FLIGHT") {
+        const problem = flightCheckoutPassengerProblem(kind, request);
+        if (problem) return res.status(400).json({ error: problem, code: "PASSENGER_DETAILS_INVALID" });
+      }
       // Booking an L1's request: only its assigned booker / a Workspace Leader,
       // only while PENDING — refused here, before any money moves.
       const notBookable = await requestBookingRefusal(req, save, product === "FLIGHT" ? "flight" : "hotel");

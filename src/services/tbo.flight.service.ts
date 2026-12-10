@@ -470,11 +470,164 @@ function sanitizeTitle(title: string): string {
   return titleMap[upper] || "Mr";
 }
 
-function sanitizeContactNo(raw: string | undefined, isLeadPax?: boolean): string {
-  const digits = (raw || "").replace(/\D/g, "").slice(-10);
-  if (digits.length >= 10) return digits;
-  if (isLeadPax) throw new Error("Valid 10-digit phone number is required for lead passenger");
-  throw new Error("Valid 10-digit phone number is required for passenger contact");
+/** A passenger detail the booking form got wrong — the booking cannot go to TBO. */
+export class PassengerDetailsError extends Error {
+  code = "PASSENGER_DETAILS_INVALID";
+}
+
+export const LEAD_PHONE_REQUIRED = "Valid 10-digit phone number is required for lead passenger";
+
+/** The last 10 digits of a phone number (+91, spaces, dashes are fine), or "" when it has fewer. */
+export function tenDigitPhone(raw: unknown): string {
+  const digits = String(raw ?? "").replace(/\D/g, "").slice(-10);
+  return digits.length === 10 ? digits : "";
+}
+
+/** The passenger TBO treats as lead: the first IsLeadPax, else the first adult,
+ *  else the first — the same rule as ticketLCC's "exactly one IsLeadPax" fix. */
+export function leadPaxIndex<T>(list: T[], isLead: (p: T) => boolean, isAdult: (p: T) => boolean): number {
+  const lead = list.findIndex(isLead);
+  if (lead !== -1) return lead;
+  const adult = list.findIndex(isAdult);
+  return adult !== -1 ? adult : 0;
+}
+
+/**
+ * ContactNo for every passenger. TBO wants one on each passenger; the booking
+ * form asks only the lead. A passenger's own valid number is kept, one without
+ * a valid number travels on the lead's. Only a missing / invalid LEAD number
+ * fails. Options: `leadFallback` — another source of the lead's number (a
+ * stored booking's contactPhone); `leadOptional` — no lead number is not an
+ * error (an already-ticketed booking being reissued): passengers then keep
+ * their own number, or "".
+ */
+export function paxContactNos<T>(
+  list: T[],
+  view: { phone: (p: T) => unknown; isLead: (p: T) => boolean; isAdult: (p: T) => boolean },
+  opts: { leadFallback?: unknown; leadOptional?: boolean } = {},
+): string[] {
+  if (!list.length) return [];
+  const li = leadPaxIndex(list, view.isLead, view.isAdult);
+  const leadNo = tenDigitPhone(view.phone(list[li])) || tenDigitPhone(opts.leadFallback);
+  if (!leadNo && !opts.leadOptional) throw new PassengerDetailsError(LEAD_PHONE_REQUIRED);
+  return list.map((p, i) => (i === li ? leadNo : tenDigitPhone(view.phone(p)) || leadNo));
+}
+
+/** A TBO Book / Ticket passenger (ContactNo, IsLeadPax, PaxType). */
+const TBO_PAX_VIEW = {
+  phone: (p: any) => p?.ContactNo,
+  isLead: (p: any) => p?.IsLeadPax === true,
+  isAdult: (p: any) => (Number(p?.PaxType) || 1) === 1,
+};
+
+function sanitizeGender(raw: unknown, firstName: string, lastName: string): number {
+  const g = Number(raw);
+  if (g !== 1 && g !== 2) throw new PassengerDetailsError(`Gender is required for passenger: ${firstName} ${lastName.length < 2 ? "XX" : lastName}`);
+  return g;
+}
+
+/* ── TBO pre-booking validation (seat/meal/PAN/passport) ─────────────── */
+export function validateTBOBookingRequirements(
+  fareResults: any,
+  passengers: any[],
+): string | null {
+  // Seat mandatory (e.g. SpiceMax, Super6E)
+  if (fareResults?.isseatmandatory && !passengers.some((p: any) => p.SeatDynamic?.length || p.SeatPreference?.length)) {
+    return "Seat selection is mandatory for this fare type (e.g. SpiceMax/Super6E)";
+  }
+  // Meal mandatory
+  if (fareResults?.ismealmandatory && !passengers.some((p: any) => p.MealDynamic?.length)) {
+    return "Meal selection is mandatory for this fare type";
+  }
+  // PAN / Passport per passenger
+  for (const pax of passengers) {
+    const name = `${pax.FirstName || ""} ${pax.LastName || ""}`.trim();
+    const paxType = Number(pax.PaxType) || 1;
+    if (fareResults?.IsPanRequiredAtBook) {
+      if (paxType === 1 && !pax.PAN) {
+        return `PAN required for passenger: ${name}`;
+      }
+      if ((paxType === 2 || paxType === 3) && !pax.guardianDetails?.PAN) {
+        return `Guardian PAN required for Child/Infant: ${name}`;
+      }
+    }
+    if (fareResults?.IsPassportRequiredAtBook) {
+      if (!pax.PassportNo && !(paxType !== 1 && pax.guardianDetails?.PassportNo)) {
+        return `Passport required for passenger: ${name}`;
+      }
+    }
+  }
+  return null;
+}
+
+/* ── TBO pre-ticket validation (PAN/passport at ticket time) ───────────── */
+export function validateTBOTicketRequirements(
+  fareResults: any,
+  passengers: any[],
+): string | null {
+  for (const pax of passengers) {
+    const name = `${pax.FirstName || ""} ${pax.LastName || ""}`.trim();
+    const paxType = Number(pax.PaxType) || 1;
+    if (fareResults?.IsPanRequiredAtTicket) {
+      if (paxType === 1 && !pax.PAN) {
+        return `PAN required at ticketing for passenger: ${name}`;
+      }
+      if ((paxType === 2 || paxType === 3) && !pax.guardianDetails?.PAN) {
+        return `Guardian PAN required at ticketing for Child/Infant: ${name}`;
+      }
+    }
+    if (fareResults?.IsPassportRequiredAtTicket) {
+      if (!pax.PassportNo && !(paxType !== 1 && pax.guardianDetails?.PassportNo)) {
+        return `Passport required at ticketing for passenger: ${name}`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The passenger checks the checkout path already made before calling TBO, run
+ * on one passenger list WITHOUT calling anything — so the checkout can make
+ * them before any money moves (services/sbtFulfil.ts), also for TEST bookings,
+ * whose simulated supplier never reaches the sanitizers:
+ *   gender, child / infant DOB, the lead's phone, airline rules (bookFlight /
+ *   ticketLCC); the FareQuote's Book-time seat / meal / PAN / passport rules
+ *   (/book, /ticket-lcc) when `fareResults` is given; its ticket-time PAN /
+ *   passport rules (/ticket-lcc only) when `ticketRules` is set.
+ * One NEW check: a blank first / last name (the sanitizer would send "X" / "XX").
+ * Returns the first problem, or null.
+ */
+export function flightPassengersProblem(
+  passengers: unknown,
+  ctx: { fareResults?: any; ticketRules?: boolean; airlineCode?: string; destinationCode?: string } = {},
+): string | null {
+  const list = (Array.isArray(passengers) ? passengers : []) as any[];
+  if (!list.length) return "Passenger details are required";
+  try {
+    const sanitized = list.map((p: any, i: number) => {
+      if (!String(p?.FirstName ?? "").trim()) throw new PassengerDetailsError(`Passenger ${i + 1}: First name is required`);
+      if (!String(p?.LastName ?? "").trim()) throw new PassengerDetailsError(`Passenger ${i + 1}: Last name is required`);
+      const firstName = sanitizeName(p.FirstName);
+      const lastName = sanitizeName(p.LastName);
+      const paxType = Number(p.PaxType) || 1;
+      sanitizeGender(p.Gender, firstName, lastName);
+      sanitizeDOB(p.DateOfBirth, paxType);
+      return {
+        FirstName: firstName,
+        LastName: lastName.length < 2 ? "XX" : lastName,
+        PaxType: paxType,
+        PassportNo: p.PassportNo || "",
+        CountryCode: p.CountryCode || "IN",
+        CountryName: p.CountryName || "India",
+      };
+    });
+    paxContactNos(list, TBO_PAX_VIEW);
+    if (ctx.airlineCode) validateAirlineSpecific(ctx.airlineCode, sanitized, ctx.destinationCode || "");
+  } catch (err: any) {
+    return String(err?.message || err);
+  }
+  return validateTBOBookingRequirements(ctx.fareResults, list)
+    || (ctx.ticketRules ? validateTBOTicketRequirements(ctx.fareResults, list) : null);
 }
 
 function sanitizePassportDate(dateStr: string | undefined): string {
@@ -637,7 +790,9 @@ export async function bookFlight(params: {
   // No Meal, Seat, SeatDynamic, MealDynamic, Baggage, or CellCountryCode.
   // NDC Book: adds CellCountryCode, email on every pax, dots stripped from names,
   // and full passport fields always sent.
-  const sanitizedPassengers = (params.Passengers as any[]).map((p: any) => {
+  // ContactNo: a non-lead passenger without a number travels on the lead's.
+  const contactNos = paxContactNos(params.Passengers as any[], TBO_PAX_VIEW);
+  const sanitizedPassengers = (params.Passengers as any[]).map((p: any, i: number) => {
     const firstName = sanitizeName(p.FirstName);
     const lastName = sanitizeName(p.LastName);
     const paxType = Number(p.PaxType) || 1;
@@ -648,11 +803,7 @@ export async function bookFlight(params: {
       LastName: lastName.length < 2 ? "XX" : lastName,
       PaxType: paxType,
       DateOfBirth: sanitizeDOB(p.DateOfBirth, paxType),
-      Gender: (() => {
-        const g = Number(p.Gender);
-        if (g !== 1 && g !== 2) throw new Error(`Gender is required for passenger: ${firstName} ${lastName.length < 2 ? "XX" : lastName}`);
-        return g;
-      })(),
+      Gender: sanitizeGender(p.Gender, firstName, lastName),
       PassportNo: p.PassportNo || "",
       PassportExpiry: sanitizePassportDate(p.PassportExpiry),
       PassportIssueCountryCode: p.PassportIssueCountryCode || p.passportIssueCountry || "IN",
@@ -662,7 +813,7 @@ export async function bookFlight(params: {
       City: p.City || "Delhi",
       CountryCode: p.CountryCode || "IN",
       CountryName: p.CountryName || "India",
-      ContactNo: sanitizeContactNo(p.ContactNo, p.IsLeadPax),
+      ContactNo: contactNos[i],
       Email: ndcMode ? (p.Email || leadEmail) : leadEmail,
       IsLeadPax: p.IsLeadPax ?? false,
       FFAirlineCode: p.FFAirlineCode || null,
@@ -1000,8 +1151,10 @@ export async function ticketLCC(params: {
     )
   );
 
-  // Sanitize passengers for TBO: ensure correct types, formats, and all required fields
-  const sanitizedPassengers = (params.Passengers as any[]).map((p: any) => {
+  // Sanitize passengers for TBO: ensure correct types, formats, and all required fields.
+  // ContactNo: a non-lead passenger without a number travels on the lead's.
+  const contactNos = paxContactNos(params.Passengers as any[], TBO_PAX_VIEW);
+  const sanitizedPassengers = (params.Passengers as any[]).map((p: any, i: number) => {
     const firstName = sanitizeName(p.FirstName);
     const lastName = sanitizeName(p.LastName);
     const pax: Record<string, unknown> = {
@@ -1010,14 +1163,10 @@ export async function ticketLCC(params: {
       LastName: lastName.length < 2 ? "XX" : lastName,
       PaxType: Number(p.PaxType) || 1,
       DateOfBirth: sanitizeDOB(p.DateOfBirth, Number(p.PaxType) || 1),
-      Gender: (() => {
-        const g = Number(p.Gender);
-        if (g !== 1 && g !== 2) throw new Error(`Gender is required for passenger: ${firstName} ${lastName.length < 2 ? "XX" : lastName}`);
-        return g;
-      })(),
+      Gender: sanitizeGender(p.Gender, firstName, lastName),
       PassportNo: p.PassportNo || "",
       PassportExpiry: sanitizePassportDate(p.PassportExpiry),
-      ContactNo: sanitizeContactNo(p.ContactNo, p.IsLeadPax),
+      ContactNo: contactNos[i],
       Email: ndcMode ? (p.Email || lccLeadEmail) : (p.Email || ""),
       IsLeadPax: p.IsLeadPax ?? false,
       CountryCode: p.CountryCode || "IN",

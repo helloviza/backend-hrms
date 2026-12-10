@@ -52,6 +52,9 @@ import {
   reissueSearch,
   ticketReissue,
   getCalendarFare,
+  validateTBOBookingRequirements,
+  validateTBOTicketRequirements,
+  paxContactNos,
 } from "../services/tbo.flight.service.js";
 import { consolidateCertificationLogs } from "../services/tbo.log.consolidator.js";
 import { getCompanySettings } from "../utils/companySettings.js";
@@ -242,65 +245,6 @@ function resolveCaseLabel(params: {
   if (isLCC && !isReturn && !isInternational)  return "Case2_LCC_Domestic_SSR";
   if (!isLCC && !isReturn && !isInternational) return "Case1_GDS_OneWay";
   return "Case_Unknown";
-}
-
-/* ── TBO pre-booking validation (seat/meal/PAN/passport) ─────────────── */
-function validateTBOBookingRequirements(
-  fareResults: any,
-  passengers: any[],
-): string | null {
-  // Seat mandatory (e.g. SpiceMax, Super6E)
-  if (fareResults?.isseatmandatory && !passengers.some((p: any) => p.SeatDynamic?.length || p.SeatPreference?.length)) {
-    return "Seat selection is mandatory for this fare type (e.g. SpiceMax/Super6E)";
-  }
-  // Meal mandatory
-  if (fareResults?.ismealmandatory && !passengers.some((p: any) => p.MealDynamic?.length)) {
-    return "Meal selection is mandatory for this fare type";
-  }
-  // PAN / Passport per passenger
-  for (const pax of passengers) {
-    const name = `${pax.FirstName || ""} ${pax.LastName || ""}`.trim();
-    const paxType = Number(pax.PaxType) || 1;
-    if (fareResults?.IsPanRequiredAtBook) {
-      if (paxType === 1 && !pax.PAN) {
-        return `PAN required for passenger: ${name}`;
-      }
-      if ((paxType === 2 || paxType === 3) && !pax.guardianDetails?.PAN) {
-        return `Guardian PAN required for Child/Infant: ${name}`;
-      }
-    }
-    if (fareResults?.IsPassportRequiredAtBook) {
-      if (!pax.PassportNo && !(paxType !== 1 && pax.guardianDetails?.PassportNo)) {
-        return `Passport required for passenger: ${name}`;
-      }
-    }
-  }
-  return null;
-}
-
-/* ── TBO pre-ticket validation (PAN/passport at ticket time) ───────────── */
-function validateTBOTicketRequirements(
-  fareResults: any,
-  passengers: any[],
-): string | null {
-  for (const pax of passengers) {
-    const name = `${pax.FirstName || ""} ${pax.LastName || ""}`.trim();
-    const paxType = Number(pax.PaxType) || 1;
-    if (fareResults?.IsPanRequiredAtTicket) {
-      if (paxType === 1 && !pax.PAN) {
-        return `PAN required at ticketing for passenger: ${name}`;
-      }
-      if ((paxType === 2 || paxType === 3) && !pax.guardianDetails?.PAN) {
-        return `Guardian PAN required at ticketing for Child/Infant: ${name}`;
-      }
-    }
-    if (fareResults?.IsPassportRequiredAtTicket) {
-      if (!pax.PassportNo && !(paxType !== 1 && pax.guardianDetails?.PassportNo)) {
-        return `Passport required at ticketing for passenger: ${name}`;
-      }
-    }
-  }
-  return null;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -3065,10 +3009,16 @@ router.post("/bookings/:id/reissue", requireAuth, requireSBT, requireFlightAcces
     // Use full passenger data from original booking (stored at ticket time)
     const fullPassengers: any[] = (doc as any).passengers || [];
     const leadPax = fullPassengers.find((p: any) => p.isLead) || fullPassengers[0];
-    const leadContactNo = leadPax?.contactNo || leadPax?.phone || doc.contactPhone || "";
     const leadEmail = leadPax?.email || doc.contactEmail || "";
+    // ContactNo: own number, else the lead's (services/tbo.flight.service.ts
+    // paxContactNos). Already ticketed: a booking with no stored number is not refused.
+    const contactNos = paxContactNos(fullPassengers, {
+      phone: (p: any) => p?.contactNo || p?.phone,
+      isLead: (p: any) => p?.isLead === true,
+      isAdult: (p: any) => ["adult", "1"].includes(String(p?.paxType || "adult").toLowerCase()),
+    }, { leadFallback: doc.contactPhone, leadOptional: true });
 
-    const tboPassengers = fullPassengers.map((p: any) => {
+    const tboPassengers = fullPassengers.map((p: any, i: number) => {
       const pt = String(p.paxType || "adult").toLowerCase();
       const paxTypeNum = pt === "adult" || pt === "1" ? 1 : pt === "child" || pt === "2" ? 2 : pt === "infant" || pt === "3" ? 3 : 1;
       return {
@@ -3077,7 +3027,7 @@ router.post("/bookings/:id/reissue", requireAuth, requireSBT, requireFlightAcces
         LastName: p.lastName || "",
         PaxType: paxTypeNum,
         IsLeadPax: p.isLead || false,
-        ContactNo: p.contactNo || p.phone || leadContactNo,
+        ContactNo: contactNos[i],
         Email: p.email || leadEmail,
         DateOfBirth: p.dob || p.dateOfBirth || "",
         PassportNo: p.passportNo || "",

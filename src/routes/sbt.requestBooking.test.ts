@@ -209,7 +209,7 @@ const save = (extra: Record<string, any> = {}) => ({
 const checkout = (userId: mongoose.Types.ObjectId, q: string, mode: "personal" | "official", roles?: string[]) =>
   as(request(app).post("/api/sbt/flights/checkout"), userId, roles).send({
     kind: "FLIGHT_LCC", mode, quoteIds: [q],
-    request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ Title: "Ms", FirstName: "Lata", LastName: "Iyer", PaxType: 1, IsLeadPax: true }] },
+    request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ Title: "Ms", FirstName: "Lata", LastName: "Iyer", PaxType: 1, IsLeadPax: true, Gender: 2, ContactNo: "9876543210" }] },
     save: save(),
   });
 async function pay(c: any, userId: mongoose.Types.ObjectId) {
@@ -317,7 +317,7 @@ describe("an L2 / Workspace Leader books a request through checkout", () => {
     const q = await quote(OTHER_L2);
     const r = await as(request(app).post("/api/sbt/flights/checkout"), OTHER_L2).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [q],
-      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ Title: "Mr", FirstName: "A", LastName: "B", PaxType: 1 }] },
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ Title: "Mr", FirstName: "A", LastName: "B", PaxType: 1, Gender: 1, ContactNo: "9876543210" }] },
       save: save({ sbtRequestId: undefined, common: undefined }),
     });
     expect(r.body.status).toBe("TICKETED");

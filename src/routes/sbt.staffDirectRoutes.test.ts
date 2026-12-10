@@ -251,7 +251,7 @@ describe("checkout is unaffected for customers", () => {
     const q = fq.body.Response.Results.quoteId as string;
     const c = await as(request(app).post("/api/sbt/flights/checkout"), CUSTOMER, String(WS)).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [q],
-      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true }] },
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210" }] },
       save: {
         origin: { code: "DEL", city: "Delhi" }, destination: { code: "BOM", city: "Mumbai" },
         departureTime: "2026-11-01T06:00:00", arrivalTime: "2026-11-01T08:00:00",
@@ -271,7 +271,7 @@ describe("checkout is unaffected for customers", () => {
     const q = fq.body.Response.Results.quoteId as string;
     const c = await as(request(app).post("/api/sbt/flights/checkout"), CUSTOMER, String(WS)).send({
       kind: "FLIGHT_LCC", mode: "personal", quoteIds: [q],
-      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true }] },
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [{ FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9876543210" }] },
       save: { totalFare: 1 },
     });
     expect(c.status).toBe(200);
