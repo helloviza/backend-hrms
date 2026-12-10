@@ -206,6 +206,11 @@ export function overlaySecondCompany(safe: any, m: any, ws: any) {
     customerId: claims.customerId,
     businessId: claims.businessId,
     workspaceId: str(ws._id),
+    // A customer company: Travelbox is its stored flags (copied below), never
+    // HOUSE's computed access, and its bookings are always real
+    // (services/houseSbt.ts).
+    houseSbt: false,
+    sbtTestMode: false,
   };
   delete out.vendorId;
   for (const k of ["sbtEnabled", "sbtBookingType", "sbtRole", "sbtAssignedBookerId", "bandNumber", "canRaiseRequest", "canViewBilling", "canManageUsers"]) {

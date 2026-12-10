@@ -56,6 +56,7 @@ import {
 import { consolidateCertificationLogs } from "../services/tbo.log.consolidator.js";
 import { getCompanySettings } from "../utils/companySettings.js";
 import { maybeRouteToDemoSimulator } from "../utils/demoSimulator.js";
+import { isHouseSbtMember, ownTestBookingsClause } from "../services/houseSbt.js";
 import {
   callerScope,
   sbtBookerGuards,
@@ -375,6 +376,10 @@ async function requireSBT(req: any, res: any, next: any) {
 
     const userId = req.user?.id || req.user?._id;
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    // Rule A (services/houseSbt.ts): a HOUSE member has Travelbox, computed —
+    // whatever User.sbtEnabled or their level template says.
+    if (await isHouseSbtMember(req)) return next();
 
     // The caller in the session's company (services/activeMembership.ts).
     const am = await getActiveMembership(req);
@@ -1983,6 +1988,8 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       // Demo Platform — defensive tagging if the simulator-created doc was lost.
       isDemo: req.user?.isDemoUser === true,
       createdByDemoUser: req.user?.isDemoUser === true,
+      // TEST booking: from the server's payment row only (services/houseSbt.ts).
+      ...(payFacts?.isTest === true ? { isTest: true, testSimulated: true } : {}),
       raw: (() => {
         const r = saveRaw as any;
         if (!r || typeof r !== 'object') return r;
@@ -2081,7 +2088,9 @@ router.get("/my-bookings", requireAuth, async (req: any, res: any) => {
     if (status) filter.status = String(status).toUpperCase();
 
     // Demo Platform — demo users see only their demo bookings; real users see real bookings.
-    filter.isTest = { $ne: true }; // internal test bookings never appear in history
+    // Internal test data never appears in history — except the caller's own
+    // TEST-mode bookings (services/houseSbt.ts), shown with a TEST badge.
+    Object.assign(filter, ownTestBookingsClause(userId));
     if (req.user?.isDemoUser) {
       filter.isDemo = true;
     } else {
@@ -2110,7 +2119,8 @@ router.get("/bookings", requireSBT, async (req: any, res: any) => {
 
     // Demo Platform — demo users see only their demo bookings; real users see real bookings.
     // Internal test bookings (scripts/mark-sbt-test-data.ts) never appear in booking history.
-    const demoClause = { ...(req.user?.isDemoUser ? { isDemo: true } : { isDemo: { $ne: true } }), isTest: { $ne: true } };
+    // …except the caller's own TEST-mode bookings (services/houseSbt.ts), shown with a TEST badge.
+    const demoClause = { ...(req.user?.isDemoUser ? { isDemo: true } : { isDemo: { $ne: true } }), ...ownTestBookingsClause(rawId) };
 
     let bookings;
     if (isWL) {
@@ -2656,7 +2666,9 @@ router.get("/bookings/:id/reissue-search", requireAuth, requireSBT, async (req: 
       return res.status(400).json({ error: "Booking reference not found. Please contact Plumtrips support." });
     }
 
-    const searchResult = await reissueSearch({
+    // A TEST booking (services/houseSbt.ts) has no supplier booking to reissue:
+    // it searches the new date normally (read-only); its /reissue is simulated.
+    const searchParams = {
       origin: booking.origin.code,
       destination: booking.destination.code,
       departDate,
@@ -2664,9 +2676,10 @@ router.get("/bookings/:id/reissue-search", requireAuth, requireSBT, async (req: 
       children,
       infants,
       cabinClass: booking.cabin || 2,
-      Pnr: booking.pnr,
-      BookingId: booking.bookingId,
-    });
+    };
+    const searchResult = (booking as any).testSimulated === true
+      ? await searchFlights(searchParams)
+      : await reissueSearch({ ...searchParams, Pnr: booking.pnr, BookingId: booking.bookingId });
 
     const tboResponse = (searchResult as any)?.Response ?? searchResult;
     const tboStatus = (tboResponse as any)?.ResponseStatus;
@@ -2988,6 +3001,10 @@ router.post("/bookings/:id/reissue-order", requireAuth, requireSBT, requireFligh
     const userId = req.user?._id ?? req.user?.id ?? req.user?.sub;
     const booking = await SBTBooking.findOne({ _id: req.params.id, userId }).lean();
     if (!booking) return res.status(404).json({ error: "Booking not found" });
+    // A TEST booking's reissue charges nothing (utils/testSimulator.ts): no order.
+    if ((booking as any).testSimulated === true) {
+      return res.status(409).json({ error: "Test booking: nothing is charged — confirm the reschedule without paying.", code: "TEST_BOOKING_NO_PAYMENT" });
+    }
 
     // Paying a fare difference online is Plumtrips staff only (Admin Queue grant
     // / SUPERADMIN); self-service reissues with a difference are raised to ops

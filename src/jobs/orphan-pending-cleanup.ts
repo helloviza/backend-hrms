@@ -57,6 +57,7 @@ export async function runOrphanPendingCleanup(): Promise<void> {
     status: "PENDING",
     createdAt: { $lt: cutoff },
     isDemo: { $ne: true },
+    isTest: { $ne: true }, // no supplier booking to look up (services/houseSbt.ts)
   }).lean();
 
   if (candidates.length === 0) {

@@ -49,6 +49,11 @@ type ModulesTemplate = {
   workspaceSettings: ModulePermission
   accessConsole:     ModulePermission
   sbt:               ModulePermission
+  // HOUSE only: may this person's OWN HOUSE Travelbox bookings be REAL? Off =
+  // TEST mode (services/houseSbt.ts). NONE in every template: granted per
+  // person in the Access Console (the visaScreening posture); Apply Template
+  // resets it to off, a level change keeps it.
+  sbtRealBookings:   ModulePermission
   // Travel (Customer universe)
   sbtSearch:         ModulePermission
   sbtBookings:       ModulePermission
@@ -154,6 +159,7 @@ const L1: ModulesTemplate = {
   workspaceSettings: NONE,
   accessConsole:     NONE,
   sbt:               NONE,
+  sbtRealBookings:   NONE,
   sbtSearch:         NONE,
   sbtBookings:       NONE,
   sbtRequest:        NONE,
@@ -254,6 +260,7 @@ const L6: ModulesTemplate = {
   analytics:         FULL_ALL,
   workspaceSettings: FULL_WS,
   sbt:               FULL_WS,
+  sbtRealBookings:   NONE,
   payrollAdmin:      FULL_WS,
   accessConsole:     NONE, // Admin cannot manage access — SuperAdmin only
   tasks:             FULL_WS,
@@ -334,6 +341,7 @@ const L8: ModulesTemplate = {
   workspaceSettings: FULL_ALL,
   accessConsole:     FULL_ALL,
   sbt:               FULL_ALL,
+  sbtRealBookings:   NONE,
   sbtSearch:         FULL_ALL,
   sbtBookings:       FULL_ALL,
   sbtRequest:        FULL_ALL,
@@ -394,6 +402,7 @@ const VENDOR: ModulesTemplate = {
   workspaceSettings: NONE,
   accessConsole:     NONE,
   sbt:               NONE,
+  sbtRealBookings:   NONE,
   sbtSearch:         NONE,
   sbtBookings:       NONE,
   sbtRequest:        NONE,
@@ -454,6 +463,7 @@ const CUSTOMER_SBT: ModulesTemplate = {
   workspaceSettings: NONE,
   accessConsole:     NONE,
   sbt:               NONE,
+  sbtRealBookings:   NONE,
   sbtSearch:         WRITE_OWN,
   sbtBookings:       READ_OWN,
   sbtRequest:        WRITE_OWN,
@@ -514,6 +524,7 @@ const CUSTOMER_APPROVAL: ModulesTemplate = {
   workspaceSettings: NONE,
   accessConsole:     NONE,
   sbt:               NONE,
+  sbtRealBookings:   NONE,
   sbtSearch:         NONE,
   sbtBookings:       NONE,
   sbtRequest:        NONE,
@@ -614,6 +625,7 @@ const TENANT_ADMIN: ModulesTemplate = {
   // Travel self-booking — workspace-scoped AND feature-flagged behind
   // sbtEnabled, so this grants nothing to a tenant without the flag.
   sbt:               FULL_WS,
+  sbtRealBookings:   NONE,
   sbtSearch:         FULL_WS,
   sbtBookings:       FULL_WS,
   sbtRequest:        FULL_WS,

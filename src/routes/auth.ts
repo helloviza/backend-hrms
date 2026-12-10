@@ -39,6 +39,7 @@ import { findUserByLoginEmail } from "../utils/loginEmailLookup.js";
 import { isLoginDisabled, loginEnabledFilter } from "../utils/loginDisabled.js";
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
 import { isOwnCompany } from "../services/activeMembership.js";
+import { houseSbtSessionFields } from "../services/houseSbt.js";
 import {
   multiWorkspaceLoginEnabled,
   switchableCompanies,
@@ -717,7 +718,29 @@ async function findLinkedCustomerVendor(userId: any, email: string) {
 async function buildAuthSafeUser(userDoc: any) {
   const built = await buildAuthSafeUserCore(userDoc);
   await applyRealName(built.safe);
+  if (built.staff) built.safe = await applyHouseSbt(built.safe, userDoc);
   return built;
+}
+
+/**
+ * Rule A (services/houseSbt.ts): a HOUSE member gets Travelbox, computed here
+ * from the stored + resolved workspace — never stored, never the email domain
+ * — plus the TEST banner hint unless they hold "SBT real bookings". Everyone
+ * else keeps their stored sbtEnabled. A second company's session replaces
+ * these in overlaySecondCompany.
+ */
+async function applyHouseSbt(safe: any, userDoc: any): Promise<any> {
+  try {
+    const base = userDoc?.toJSON ? userDoc.toJSON() : userDoc;
+    const ws: any = await resolveWorkspaceForUser(base, "_id");
+    const fields = await houseSbtSessionFields(base, ws?._id);
+    if (!fields) return safe;
+    return stripTravelFields({ ...safe, ...fields });
+  } catch (err: any) {
+    // Display only: never fails login. The /sbt/* guards decide on their own.
+    console.error("[auth] HOUSE SBT resolution failed", err?.message || err);
+    return safe;
+  }
 }
 
 async function applyRealName(safe: any) {

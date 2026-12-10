@@ -1,4 +1,5 @@
 import { logTBOCall } from "../utils/tboFileLogger.js";
+import { assertSupplierWriteAllowed } from "./houseSbt.js";
 import { TBO_URLS } from "../config/tboUrls.js";
 
 export interface VoucherPanPayload {
@@ -66,6 +67,7 @@ export async function getBookingDetail(lookups: BookingDetailLookup[]): Promise<
 }
 
 export async function generateHotelVoucher(bookingId: number, panPayload?: VoucherPanPayload): Promise<any> {
+  assertSupplierWriteAllowed("generateHotelVoucher"); // services/houseSbt.ts — never inside a test booking
   const creds = Buffer.from(
     `${process.env.TBO_HOTEL_USERNAME}:${process.env.TBO_HOTEL_PASSWORD}`
   ).toString("base64");

@@ -37,7 +37,8 @@ import {
   type Refusal,
 } from "./sbtPaymentGate.js";
 import { createRazorpayOrder, razorpayConfigured, razorpayKeyId } from "./sbtRazorpay.js";
-import { requestBookingRefusal, markRequestBooked } from "./sbtRequestBooking.js";
+import { requestBookingRefusal, markRequestBooked, requestIdOfSave } from "./sbtRequestBooking.js";
+import { isHouseTestCheckout, runInTestContext } from "./houseSbt.js";
 import { resolveCheckoutBillTo } from "./sbtInvoiceTo.js";
 import { billingModeOfWorkspace } from "./sbtWalletMode.js";
 import SBTBooking from "../models/SBTBooking.js";
@@ -133,6 +134,11 @@ function ticketFacts(body: AnyObj) {
 }
 
 export async function alertOps(row: AnyObj, subject: string, lines: string[]) {
+  // A TEST booking emails nobody (services/houseSbt.ts) — logged only.
+  if (row?.isTest === true) {
+    sbtLogger.info("[sbt-fulfil] test booking — ops alert not sent", { paymentRowId: String(row._id), subject });
+    return;
+  }
   try {
     await sendMail({
       to: DESK_EMAIL,
@@ -278,6 +284,8 @@ export interface FulfilResult {
   result?: AnyObj;
   refundedAmount?: number;
   pendingDecision?: AnyObj;
+  /** A TEST booking (services/houseSbt.ts) — from the server's payment row. */
+  isTest?: boolean;
 }
 
 export async function checkoutView(rowId: unknown): Promise<FulfilResult> {
@@ -298,6 +306,7 @@ export async function checkoutView(rowId: unknown): Promise<FulfilResult> {
     result: row.result,
     refundedAmount: Number(row.refundedPaise || 0) / 100,
     pendingDecision: row.status === "PAID" ? row.pendingDecision : undefined,
+    ...(row.isTest === true ? { isTest: true } : {}),
   };
 }
 
@@ -317,7 +326,17 @@ export async function fulfilCheckout(
     { new: true },
   ).lean()) as AnyObj | null;
   if (!row) return checkoutView(rowId);
+  // A TEST booking (services/houseSbt.ts) is fulfilled inside the test context:
+  // the handlers simulate the supplier and any TBO write that slips through refuses.
+  if (row.isTest === true) return runInTestContext(String(row._id), () => fulfilClaimedRow(row, via, opts));
+  return fulfilClaimedRow(row, via, opts);
+}
 
+async function fulfilClaimedRow(
+  row: AnyObj,
+  via: "browser" | "webhook" | "retry",
+  opts: { acceptCancellationPolicyChange?: boolean },
+): Promise<FulfilResult> {
   const f = row.fulfilment as AnyObj;
   const opsCtx = [`Kind: ${f.kind}`, `Fulfilled via: ${via}`];
   try {
@@ -568,6 +587,7 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       const invoiceTo = await resolveCheckoutBillTo(req as AnyObj, mode, b.invoiceTo);
       if ("error" in invoiceTo) return res.status(invoiceTo.status).json({ error: invoiceTo.error, code: invoiceTo.code });
       let row: AnyObj;
+      let heldIsTest = false;
 
       if (product === "FLIGHT") {
         const lists = kind === "FLIGHT_MULTI"
@@ -590,6 +610,7 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       } else if (kind === "HOTEL_VOUCHER") {
         const p = await priceHeldHotel(scope, b.heldBookingId);
         if (isRefusal(p)) return send(res, p);
+        heldIsTest = p.booking?.isTest === true;
         row = { product, ...scope, heldBookingId: String(b.heldBookingId), amount: p.amount, baseAmount: p.amount };
       } else {
         const p = await priceHotelQuote(scope, b.quoteId);
@@ -606,10 +627,24 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
 
       row.fulfilment = { kind, request, save };
       row.actor = actorOf(req);
+      // TEST booking (services/houseSbt.ts) — decided here, on the server, from
+      // the booking context only. Paying for a held room follows that booking.
+      const isTest = kind === "HOTEL_VOUCHER"
+        ? heldIsTest === true
+        : await isHouseTestCheckout(req as AnyObj, { requestId: requestIdOfSave(save) });
       // Snapshots (spec §3.6 / §3.7): never re-read later.
       if (invoiceTo.billTo) row.billTo = invoiceTo.billTo;
-      if (mode === "official") row.walletMode = await billingModeOfWorkspace(scope.workspaceId);
+      if (mode === "official" && !isTest) row.walletMode = await billingModeOfWorkspace(scope.workspaceId);
       row.amountPaise = Math.round(row.amount * 100);
+
+      if (isTest) {
+        // No wallet reservation, no Razorpay order: nothing is charged. The
+        // handlers simulate the supplier (utils/demoSimulator.ts "test").
+        const _id = new mongoose.Types.ObjectId();
+        await SBTPayment.create({ ...row, _id, mode: "OFFICIAL", status: "PAID", paidAt: new Date(), isTest: true });
+        sbtLogger.info("[sbt-fulfil] TEST checkout — no money moves", { paymentRowId: String(_id), product, kind, amount: row.amount });
+        return res.json(await fulfilCheckout(_id, "browser"));
+      }
 
       if (mode === "official" && (req as AnyObj).user?.isDemoUser === true) {
         // Demo Platform: the simulator inside each handler deducts the demo wallet.

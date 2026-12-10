@@ -47,6 +47,12 @@ const MODULE_FEATURE_MAP: Record<string, Array<keyof WorkspaceFeatures>> = {
   workspaceSettings: ["hrmsEnabled"],
   accessConsole:     ["hrmsEnabled"],
   sbt:               ["sbtEnabled"],
+  // HOUSE-only in effect: routes/permissions.ts forces it to NONE on every
+  // non-HOUSE row and services/houseSbt.ts reads HOUSE rows only. Mapped (not
+  // left unmapped) because allowedModuleKeysFor lists mapped keys only, and an
+  // unmapped key is stripped from a non-SuperAdmin's change-set — a HOUSE
+  // admin could then not even switch it OFF.
+  sbtRealBookings:   ["sbtEnabled"],
   // OPERATIONS
   supportTickets:    ["ticketsEnabled"],
   tasks:             ["hrmsEnabled"],

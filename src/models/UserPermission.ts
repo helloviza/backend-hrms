@@ -81,6 +81,8 @@ export interface UserPermissionDoc extends Document {
     workspaceSettings: ModulePermission
     accessConsole: ModulePermission
     sbt: ModulePermission
+    /** HOUSE only: real (not TEST) own HOUSE Travelbox bookings — services/houseSbt.ts. Per person; NONE in every template. */
+    sbtRealBookings: ModulePermission
 
     // Travel (Customer universe)
     sbtSearch: ModulePermission
@@ -294,6 +296,7 @@ const modulesSchema = new Schema(
     workspaceSettings: { type: modulePermissionSchema, default: () => ({ access: 'NONE', scope: 'NONE' }) },
     accessConsole: { type: modulePermissionSchema, default: () => ({ access: 'NONE', scope: 'NONE' }) },
     sbt: { type: modulePermissionSchema, default: () => ({ access: 'NONE', scope: 'NONE' }) },
+    sbtRealBookings: { type: modulePermissionSchema, default: () => ({ access: 'NONE', scope: 'NONE' }) },
 
     // Travel (Customer universe)
     sbtSearch: { type: modulePermissionSchema, default: () => ({ access: 'NONE', scope: 'NONE' }) },

@@ -3,6 +3,7 @@ import { requireAuth } from "../middleware/auth.js";
 import { requireWorkspace } from "../middleware/requireWorkspace.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import User from "../models/User.js";
+import { isHouseSbtMember } from "../services/houseSbt.js";
 import { walletState } from "../services/sbtWallet.js";
 
 const router = express.Router();
@@ -18,6 +19,9 @@ async function requireSBT(req: any, res: any, next: any) {
     }
     const userId = req.user?.id || req.user?._id;
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    // Rule A (services/houseSbt.ts): a HOUSE member has Travelbox, computed —
+    // whatever User.sbtEnabled or their level template says.
+    if (await isHouseSbtMember(req)) return next();
     const user = await User.findById(userId).select("sbtEnabled").lean();
     if (!user || !(user as any).sbtEnabled) {
       return res.status(403).json({ error: "SBT access not enabled for this account" });

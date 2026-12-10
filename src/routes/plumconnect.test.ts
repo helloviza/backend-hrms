@@ -601,7 +601,9 @@ describe("the five-site edit did not leak into other modules", () => {
     for (const [code, t] of Object.entries(LEVEL_TEMPLATES as Record<string, any>)) {
       const mods = t.modules ?? t;
       const rest: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(mods)) if (!/^plumconnect/i.test(k)) rest[k] = v;
+      // sbtRealBookings (services/houseSbt.ts) is set aside the same way: a
+      // per-person HOUSE key added later, NONE in every template.
+      for (const [k, v] of Object.entries(mods)) if (!/^plumconnect/i.test(k) && k !== "sbtRealBookings") rest[k] = v;
       now[code] = rest;
     }
     expect(now).toEqual(golden);

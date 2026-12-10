@@ -17,6 +17,7 @@ import CustomerWorkspace from '../models/CustomerWorkspace.js'
 import { allowedModuleKeysFor } from '../utils/featureToModules.js'
 import { syncMembershipFromUser } from '../services/workspaceMembership.service.js'
 import { endUserSessions } from '../services/sessionRevocation.js'
+import SbtRealBookingsAudit from '../models/SbtRealBookingsAudit.js'
 
 // The login a UserPermission row belongs to, for the role / SBT sync writes:
 // by its userId (and workspace), never by bare email — duplicate-email User
@@ -337,6 +338,46 @@ router.get('/list', async (req: any, res: any) => {
 })
 
 // ── POST /api/permissions/grant ──────────────────────────────────────────────
+/* ── "SBT real bookings" (services/houseSbt.ts) ────────────────────────────────
+ * modules.sbtRealBookings — HOUSE rows only. Off (NONE, every template's
+ * default) = the person's OWN HOUSE Travelbox bookings are TEST bookings.
+ *   - a non-HOUSE row is always forced to NONE;
+ *   - only a platform SuperAdmin may turn it ON (it lets the person spend the
+ *     HOUSE wallet / card for real); turning it off is open to any console
+ *     writer, and Apply Template / revoke turn it off;
+ *   - every change is written to SbtRealBookingsAudit (who, when, from → to).
+ */
+const REAL_KEY = 'sbtRealBookings'
+const OFF = { access: 'NONE', scope: 'NONE' }
+const realOn = (modules: any): boolean =>
+  String(modules?.[REAL_KEY]?.access || 'NONE').toUpperCase() !== 'NONE'
+
+/** Normalises modules[REAL_KEY] in place; 'REFUSED' once a 403 was sent. */
+function settleRealBookings(req: any, res: any, modules: any, isHouseRow: boolean, before: boolean): boolean | 'REFUSED' {
+  if (!isHouseRow || !modules[REAL_KEY]) modules[REAL_KEY] = { ...OFF }
+  const after = realOn(modules)
+  if (after && !before && (req as any).isPlatformSuperAdmin !== true) {
+    res.status(403).json({ success: false, message: 'Only a Super Admin can allow real SBT bookings', code: 'REAL_BOOKINGS_SUPERADMIN_ONLY' })
+    return 'REFUSED'
+  }
+  return after
+}
+
+async function auditRealBookings(req: any, perm: any, from: boolean, to: boolean, via: string): Promise<void> {
+  if (from === to) return
+  const actorEmail = String(req.user?.email || '')
+  const actorId = String(req.user?._id || req.user?.id || req.user?.sub || '')
+  try {
+    await SbtRealBookingsAudit.create({
+      userId: String(perm.userId), email: perm.email, workspaceId: String(perm.workspaceId || ''),
+      from, to, via, actorId, actorEmail,
+    })
+  } catch (err: any) {
+    logger.error('[PERMISSION] sbtRealBookings audit write failed', { userId: String(perm.userId), error: err?.message })
+  }
+  logger.info(`[PERMISSION] SBT REAL BOOKINGS ${perm.email}: ${from ? 'ON' : 'OFF'} → ${to ? 'ON' : 'OFF'} via ${via} by ${actorEmail || actorId}`)
+}
+
 router.post('/grant', requireAccessConsoleWrite, async (req: any, res: any) => {
   try {
     const { email, workspaceId, universe, levelCode, designation, modules: moduleOverrides } = req.body
@@ -404,6 +445,11 @@ router.post('/grant', requireAccessConsoleWrite, async (req: any, res: any) => {
     // Refuse to enable when the workspace is in approval flow (avoids a
     // nav-shows-but-book-fails half-state). Other workspaces are untouched.
     const isHouseGrant = String(resolvedWorkspaceId) === HOUSE_WORKSPACE_ID
+    const priorGrant: any = await UserPermission.findOne({ userId }).select(`workspaceId status modules.${REAL_KEY}`).lean()
+    const realBefore = !!priorGrant && priorGrant.status === 'active' &&
+      String(priorGrant.workspaceId) === HOUSE_WORKSPACE_ID && realOn(priorGrant.modules)
+    const realAfter = settleRealBookings(req, res, modules, isHouseGrant, realBefore)
+    if (realAfter === 'REFUSED') return
     const grantSbtAccess = (modules as any).sbt?.access as string | undefined
     const grantEnableSbt = !!grantSbtAccess && grantSbtAccess !== 'NONE'
     if (isHouseGrant && grantEnableSbt) {
@@ -462,6 +508,7 @@ router.post('/grant', requireAccessConsoleWrite, async (req: any, res: any) => {
     }
 
     await syncMembershipFromUser(userId, { source: 'permissions/grant' })
+    await auditRealBookings(req, saved, realBefore, realAfter, 'grant')
 
     logger.info(`[PERMISSION] GRANT ${normalizedEmail} → ${levelCode} by ${adminEmail}`)
     return res.json({ success: true, data: saved })
@@ -506,11 +553,16 @@ router.patch('/update', requireAccessConsoleWrite, async (req: any, res: any) =>
       }
     }
 
+    const updRealBefore = existing.status === 'active' &&
+      String(existing.workspaceId) === HOUSE_WORKSPACE_ID && realOn(existing.modules)
     if (moduleChanges) {
       for (const [key, val] of Object.entries(moduleChanges)) {
         ;(existing.modules as any)[key] = val
       }
     }
+    const updRealAfter = settleRealBookings(req, res, existing.modules as any, String(existing.workspaceId) === HOUSE_WORKSPACE_ID, updRealBefore)
+    if (updRealAfter === 'REFUSED') return
+    existing.markModified(`modules.${REAL_KEY}`)
 
     // HOUSE-scoped: SBT module row drives the real User.sbtEnabled flag.
     // Computed from the merged doc so an explicit NONE disables SBT. Refuse to
@@ -577,6 +629,7 @@ router.patch('/update', requireAccessConsoleWrite, async (req: any, res: any) =>
     }
 
     await syncMembershipForPermission(existing, 'permissions/update')
+    await auditRealBookings(req, existing, updRealBefore, updRealAfter, 'update')
 
     logger.info(`[PERMISSION] UPDATE ${existing.email} by ${adminEmail}`)
     return res.json({ success: true, data: existing })
@@ -780,6 +833,10 @@ router.post('/apply-template', requireAccessConsoleWrite, async (req: any, res: 
       }
     }
 
+    // The template's NONE: Apply Template turns "SBT real bookings" off.
+    const tplRealBefore = existing.status === 'active' &&
+      String(existing.workspaceId) === HOUSE_WORKSPACE_ID && realOn(existing.modules)
+    modulesToApply[REAL_KEY] = { ...OFF }
     existing.modules = modulesToApply as any
     existing.level.code = levelCode
     existing.level.name = levelMeta?.name || levelCode
@@ -830,6 +887,7 @@ router.post('/apply-template', requireAccessConsoleWrite, async (req: any, res: 
     }
 
     await syncMembershipForPermission(existing, 'permissions/apply-template')
+    await auditRealBookings(req, existing, tplRealBefore, false, 'apply-template')
 
     logger.info(`[PERMISSION] TEMPLATE ${existing.email} → ${levelCode} by ${adminEmail}`)
     return res.json({ success: true, data: existing })
@@ -877,6 +935,9 @@ router.post('/revoke', requireAccessConsoleWrite, async (req: any, res: any) => 
     }
 
     await UserPermission.deleteOne({ _id: existing._id })
+    // The row — and with it "SBT real bookings" — is gone.
+    await auditRealBookings(req, existing, existing.status === 'active' &&
+      String(existing.workspaceId) === HOUSE_WORKSPACE_ID && realOn(existing.modules), false, 'revoke')
 
     // Back to a plain employee (decision 2026-11-30, audit F5): the role the
     // grant synced onto the User goes, and so do the HOUSE SBT flags the grant

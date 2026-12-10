@@ -52,6 +52,8 @@ import {
 import { runDeferredStatusCheck } from "../jobs/deferred-status-check.js";
 import { BLOCKED_CORPORATE_PANS } from "../config/corporate-pan-blocklist.js";
 import { maybeRouteToDemoSimulator } from "../utils/demoSimulator.js";
+import { simulateTestHotelBook } from "../utils/testSimulator.js";
+import { assertSupplierWriteAllowed, isHouseSbtMember, isHouseTestCheckout, ownTestBookingsClause } from "../services/houseSbt.js";
 import {
   callerScope,
   sbtBookerGuards,
@@ -160,7 +162,8 @@ const getHotelBookingsHandler = async (req: any, res: any) => {
 
     // Demo Platform — demo users see only their demo bookings; real users see real bookings.
     // Internal test bookings (scripts/mark-sbt-test-data.ts) never appear in booking history.
-    const demoClause = { ...(req.user?.isDemoUser ? { isDemo: true } : { isDemo: { $ne: true } }), isTest: { $ne: true } };
+    // …except the caller's own TEST-mode bookings (services/houseSbt.ts), shown with a TEST badge.
+    const demoClause = { ...(req.user?.isDemoUser ? { isDemo: true } : { isDemo: { $ne: true } }), ...ownTestBookingsClause(rawId) };
 
     let bookings;
     if (isWL) {
@@ -243,6 +246,10 @@ async function requireSBT(req: any, res: any, next: any) {
 
     const userId = req.user?.id || req.user?._id;
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    // Rule A (services/houseSbt.ts): a HOUSE member has Travelbox, computed —
+    // whatever User.sbtEnabled or their level template says.
+    if (await isHouseSbtMember(req)) return next();
 
     // The caller in the session's company (services/activeMembership.ts).
     const am = await getActiveMembership(req);
@@ -1161,6 +1168,14 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
   let clientRef = "";
   try {
     if (await maybeRouteToDemoSimulator(req, res, "hotel-book")) return;
+    // TEST booking (services/houseSbt.ts): a test checkout's payment row, or a
+    // hold (no money, no payment row) that is a HOUSE self-booking. Decided on
+    // the server; simulated below at the TBO call, after every check has run.
+    const isTestBook = req.user?.isDemoUser !== true && (
+      (req as any).sbtPayment?.isTest === true ||
+      (!(req as any).sbtPayment && (req.body?.bookingMode || "voucher") === "hold" &&
+        await isHouseTestCheckout(req, { requestId: req.body?.sbtRequestId }))
+    );
     // UNREGISTERED (B2C) company: no GST details go to TBO.
     await stripSbtGstIfUnregistered(req);
     const {
@@ -1512,6 +1527,7 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
         await SBTHotelBooking.create({
           clientReferenceId: clientRef,
           status: "PENDING",
+          ...(isTestBook ? { isTest: true, testSimulated: true } : {}),
           ...(_sellingQuote ? { serverSellingTotal: Math.round(Number(_sellingQuote.serverDisplayFare) || 0) } : {}),
           // Our cost, from the server quote — bookings/save never takes these from the body.
           netAmount: NetAmount,
@@ -1905,6 +1921,11 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
       }
     }
 
+    if (isTestBook) {
+      await simulateTestHotelBook(req, res, { clientRef, bookingMode, paymentId: PaymentId });
+      return;
+    }
+
     const t0 = Date.now();
     let data: any;
     let bookTimedOut = false;
@@ -1914,6 +1935,7 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
       const bookController = new AbortController();
       const bookTimer = setTimeout(() => bookController.abort(), 120_000);
       try {
+        assertSupplierWriteAllowed("hotelBook"); // services/houseSbt.ts
         const tboRes = await fetch(
           TBO_URLS.BOOK,
           {
@@ -1950,6 +1972,7 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
         const _srTimer = setTimeout(() => _srController.abort(), 120_000);
         const _srT0 = Date.now();
         try {
+          assertSupplierWriteAllowed("hotelBook"); // services/houseSbt.ts
           const _srRes = await fetch(
             TBO_URLS.BOOK,
             {
@@ -2076,6 +2099,7 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
             let retryData: any;
             try {
               const retryT0 = Date.now();
+              assertSupplierWriteAllowed("hotelBook"); // services/houseSbt.ts
               const retryRes = await fetch(
                 TBO_URLS.BOOK,
                 {
@@ -2674,6 +2698,17 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       heldServerTotal = Math.round(Number(held?.serverSellingTotal) || 0);
     }
 
+    // A TEST hold (services/houseSbt.ts — its /book was simulated) can never
+    // book an approval request: those are always real.
+    if (linkedRequest && typeof b.clientReferenceId === "string" && b.clientReferenceId) {
+      const testHold = await SBTHotelBooking.exists({
+        clientReferenceId: b.clientReferenceId, userId, workspaceId: req.workspaceObjectId, isTest: true,
+      });
+      if (testHold) {
+        return res.status(409).json({ error: "A test booking cannot book an approval request", code: "TEST_BOOKING_NOT_FOR_REQUEST" });
+      }
+    }
+
     // GAP-01: Shared booking data for both pre-persist update and fresh create paths.
     const _bookingData = {
       userId,
@@ -2723,6 +2758,9 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       amenities: Array.isArray(b.amenities) ? b.amenities.map(String) : [],
       supplements: Array.isArray(b.supplements) ? b.supplements : [],
       ...(b.rebookFromBookingId ? { rebookFromBookingId: String(b.rebookFromBookingId) } : {}),
+      // TEST booking: from the server's payment row only (services/houseSbt.ts);
+      // a test hold was already marked by its simulated /book.
+      ...(payFacts?.isTest === true ? { isTest: true, testSimulated: true } : {}),
       bookedAt: new Date(),
     };
 
@@ -2889,7 +2927,7 @@ router.post("/bookings/sync-all-pending", requireAuth, async (req: any, res: any
     const userId = req.user?._id ?? req.user?.id ?? req.user?.sub;
     if (!userId) return res.status(401).json({ error: "Not authenticated" });
 
-    const pendingBookings = await SBTHotelBooking.find({ userId, status: "PENDING", isDemo: { $ne: true } });
+    const pendingBookings = await SBTHotelBooking.find({ userId, status: "PENDING", isDemo: { $ne: true }, testSimulated: { $ne: true } });
     if (pendingBookings.length === 0) {
       return res.json({ ok: true, synced: 0, updated: 0 });
     }
@@ -2959,6 +2997,8 @@ router.post("/bookings/:id/sync-status", requireAuth, async (req: any, res: any)
 
     const doc = await SBTHotelBooking.findOne({ _id: req.params.id, userId });
     if (!doc) return res.status(404).json({ error: "Booking not found" });
+    // A TEST booking has no supplier booking to sync (services/houseSbt.ts).
+    if ((doc as any).testSimulated === true) return res.json({ ok: true, status: doc.status, isTest: true });
 
     if (doc.status === "CONFIRMED" || doc.status === "CANCELLED") {
       return res.json({ ok: true, status: doc.status, updated: false });
@@ -3321,6 +3361,7 @@ router.post("/bookings/:id/cancel", requireSBT, async (req: any, res: any) => {
       EndUserIp: endUserIp,
     };
     const t0 = Date.now();
+    assertSupplierWriteAllowed("hotelSendChangeRequest"); // services/houseSbt.ts
     const changeRes = await fetch(
       TBO_URLS.SEND_CHANGE_REQUEST,
       {
@@ -3467,6 +3508,8 @@ router.get("/bookings/:id/voucher-summary", requireAuth, async (req: any, res: a
         // Reconciliation gate (see voucher-premature-display audit 2026-05-13).
         statusCheckDone: !!(booking as any).statusCheckDone,
         bookingDetailFetched: !!(booking as any).bookingDetailFetched,
+        // TEST booking (services/houseSbt.ts) — the voucher carries a TEST banner.
+        testSimulated: (booking as any).testSimulated === true,
       },
       voucherSummary: summary,
     });
@@ -3635,6 +3678,10 @@ router.post("/bookings/:id/request-date-change", requireSBT, async (req: any, re
     const userId = req.user?._id ?? req.user?.id ?? req.user?.sub;
     const doc = await SBTHotelBooking.findOne({ _id: req.params.id, userId });
     if (!doc) return res.status(404).json({ error: "Booking not found" });
+    // A date change emails the Travel Desk: never for a TEST booking (services/houseSbt.ts).
+    if ((doc as any).testSimulated === true) {
+      return res.status(409).json({ error: "Date changes are not available for test bookings.", code: "TEST_BOOKING_NO_DATE_CHANGE" });
+    }
 
     const { newCheckIn, newCheckOut, remarks } = req.body;
 

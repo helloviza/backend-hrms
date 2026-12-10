@@ -1,4 +1,5 @@
 import { getTBOToken, getTokenAcquiredAt, clearTBOToken } from "./tbo.auth.service.js";
+import { assertSupplierWriteAllowed } from "./houseSbt.js";
 import { logTBOCall } from "../utils/tboFileLogger.js";
 import { writeFile, mkdir } from "fs/promises";
 import path from "path";
@@ -597,6 +598,7 @@ export async function bookFlight(params: {
   isCorporate?: boolean;
   corporatePAN?: string;
 }) {
+  assertSupplierWriteAllowed("bookFlight"); // services/houseSbt.ts — never inside a test booking
   if (!Array.isArray(params.Passengers) || params.Passengers.length === 0) {
     throw new Error("bookFlight: Passengers array is missing or empty");
   }
@@ -756,6 +758,7 @@ export async function ticketFlight(params: {
    *  is ticketed — the customer was charged the quoted fare. */
   acceptPriceChange?: boolean;
 }) {
+  assertSupplierWriteAllowed("ticketFlight"); // services/houseSbt.ts — never inside a test booking
   const token = await getTBOToken();
 
   const gdsPayload = {
@@ -966,6 +969,7 @@ export async function ticketLCC(params: {
   isCorporate?: boolean;
   corporatePAN?: string;
 }) {
+  assertSupplierWriteAllowed("ticketLCC"); // services/houseSbt.ts — never inside a test booking
   // IsGSTMandatory is the stored FareQuote's (routes/sbt.flights.ts →
   // services/sbtQuote.ts applyQuoteGst, which already refused a missing GSTIN).
   // GST rides on the lead passenger (Book.aspx 5.7-5.11), so that is what this
@@ -1250,6 +1254,7 @@ export async function cancelFlight(params: {
   CancellationType?: number;
   Remarks?: string;
 }): Promise<any> {
+  assertSupplierWriteAllowed("cancelFlight"); // services/houseSbt.ts — never inside a test booking
   const token = await getTBOToken();
   const requestType = params.RequestType ?? 1;
   const payload: Record<string, unknown> = {
@@ -1308,6 +1313,7 @@ export async function releasePNR(params: {
   BookingId: number;
   PNR: string;
 }) {
+  assertSupplierWriteAllowed("releasePNR"); // services/houseSbt.ts — never inside a test booking
   const token = await getTBOToken();
   return post("/ReleasePNRRequest", {
     EndUserIp: process.env.TBO_EndUserIp || "1.1.1.1",
@@ -1395,6 +1401,7 @@ export async function ticketReissue(params: {
     AgentDealCode?: string;
   };
 }): Promise<unknown> {
+  assertSupplierWriteAllowed("ticketReissue"); // services/houseSbt.ts — never inside a test booking
   const token = await getTBOToken();
 
   return post("/TicketReIssue", {

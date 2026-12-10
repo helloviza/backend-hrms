@@ -137,6 +137,7 @@ export interface ISBTHotelBooking extends Document {
   isDemo?: boolean;
   // Internal test data — see scripts/mark-sbt-test-data.ts.
   isTest?: boolean;
+  testSimulated?: boolean;
   createdByDemoUser?: boolean;
   // SBT → Manual Booking link (services/sbtManualLink.ts, spec §3.1). The
   // back-pointer is written once, by the link service only.
@@ -282,6 +283,10 @@ const SBTHotelBookingSchema = new Schema(
     // Demo Platform — booking authored under impersonation / seeded for a demo workspace
     isDemo: { type: Boolean, default: false, index: true },
     isTest: { type: Boolean, default: false, index: true },
+    // TEST-mode booking (services/houseSbt.ts): the supplier was never called.
+    // Only these cancel / voucher as a simulation; an older isTest row (a real
+    // booking marked for reporting) still cancels for real.
+    testSimulated: { type: Boolean, default: false },
     createdByDemoUser: { type: Boolean, default: false, index: true },
     manualBookingId: { type: Schema.Types.ObjectId, ref: "ManualBooking", default: undefined },
     manualLinkError: { type: String, default: undefined },

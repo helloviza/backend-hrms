@@ -32,6 +32,8 @@ export function toCustomerSafeFlight(doc: any) {
     ticketId: doc.ticketId,
     status: doc.status,
     paymentMode: doc.paymentMode,
+    // TEST booking (services/houseSbt.ts) — shown with a TEST badge.
+    testSimulated: doc.testSimulated === true,
     origin: doc.origin ? { code: doc.origin.code, city: doc.origin.city } : undefined,
     destination: doc.destination ? { code: doc.destination.code, city: doc.destination.city } : undefined,
     airlineCode: doc.airlineCode,

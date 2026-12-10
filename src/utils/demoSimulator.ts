@@ -29,6 +29,7 @@ import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import SBTRequest from "../models/SBTRequest.js";
 import { sbtLogger } from "./logger.js";
+import { maybeRouteToTestSimulator } from "./testSimulator.js";
 
 export type DemoBookingKind =
   | "flight-book"
@@ -865,7 +866,9 @@ export async function maybeRouteToDemoSimulator(
   res: Response,
   kind: DemoBookingKind,
 ): Promise<boolean> {
-  if (!(req as any).user?.isDemoUser) return false;
+  // Not a demo user: HOUSE staff TEST bookings (utils/testSimulator.ts) — decided
+  // from the server-side booking context; false = the real handler runs.
+  if (!(req as any).user?.isDemoUser) return maybeRouteToTestSimulator(req as any, res, kind);
 
   try {
     switch (kind) {

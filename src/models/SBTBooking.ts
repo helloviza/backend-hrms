@@ -29,6 +29,7 @@ export interface ISBTBooking extends Document {
   // Internal test data — excluded from invoices, analytics, reconciliation and
   // customer history (scripts/mark-sbt-test-data.ts).
   isTest?: boolean;
+  testSimulated?: boolean;
   returnTraceId?: string;
   status: "CONFIRMED" | "CANCELLED" | "PENDING" | "FAILED" | "REISSUED";
   origin: { code: string; city: string };
@@ -163,6 +164,10 @@ const SBTBookingSchema = new Schema(
     legIndex: { type: Number },
     legCount: { type: Number },
     isTest: { type: Boolean, default: false, index: true },
+    // TEST-mode booking (services/houseSbt.ts): the supplier was never called.
+    // Only these cancel / reissue / release as a simulation; an older isTest
+    // row (a real ticket marked for reporting) still cancels for real.
+    testSimulated: { type: Boolean, default: false },
     returnTraceId: { type: String, default: "" },
     status: {
       type: String,

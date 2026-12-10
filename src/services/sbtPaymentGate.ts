@@ -544,11 +544,12 @@ export async function creditCancelledBooking(
   const id = String(booking?._id ?? "");
   const wsId = String(booking?.workspaceId ?? "");
   if (!id || !wsId) return { credited: 0 };
+  if (booking?.isTest === true) return { credited: 0 }; // a test booking charged nothing (services/houseSbt.ts)
   const or: AnyObj[] = [{ bookingDocIds: id }, { heldBookingId: id }];
   const tboId = String(booking.bookingId ?? "");
   if (tboId && tboId !== "0") or.push({ tboBookingId: tboId });
   const row = (await SBTPayment.findOne({
-    product, mode: "OFFICIAL", workspaceId: wsId, isDemo: { $ne: true }, $or: or,
+    product, mode: "OFFICIAL", workspaceId: wsId, isDemo: { $ne: true }, isTest: { $ne: true }, $or: or,
   }).sort({ createdAt: -1 }).lean()) as AnyObj | null;
   if (!row) return { credited: 0 };
   const moves = (await SBTWalletLedger.find({ paymentId: String(row._id) }).select("type amount").lean()) as AnyObj[];
@@ -594,8 +595,9 @@ export async function refundPaymentRow(
   if (!reserved) return { ok: true, refundedPaise: 0 }; // already refunded (or more than was paid)
   try {
     if (row.mode === "OFFICIAL") {
-      // Demo rows never reserved the limit (the simulator moves the demo wallet).
-      if (row.isDemo !== true) await creditOfficial(row.workspaceId, amt / 100, row.monthKey, {
+      // Demo rows never reserved the limit (the simulator moves the demo wallet);
+      // test rows (services/houseSbt.ts) never charged anything at all.
+      if (row.isDemo !== true && row.isTest !== true) await creditOfficial(row.workspaceId, amt / 100, row.monthKey, {
         key: `credit:${row._id}:${reason}:${amt}`, reason, paymentId: String(row._id), product: row.product,
       });
       await SBTPayment.updateOne({ _id: row._id }, { $push: { refunds: {
@@ -921,6 +923,11 @@ export function paymentGate(kind: GateKind) {
         const heldId = String((req.params as AnyObj)?.id ?? "");
         const price = await priceHeldHotel(scope, heldId);
         if (isRefusal(price)) return send(res, price);
+        // A TEST hold is paid through /checkout only (charges nothing there):
+        // this direct route would claim real money for it (services/houseSbt.ts).
+        if (price.booking?.testSimulated === true) {
+          return send(res, refuse(409, "TEST_BOOKING_USE_CHECKOUT", "Test booking: confirm it from Your Stays — nothing is charged."));
+        }
         if (b.walletPayment === true || b.paymentMode === "official") {
           claim = await claimOfficial(req, scope, {
             product: "HOTEL", heldBookingId: heldId, amount: price.amount, baseAmount: price.amount,
@@ -1043,5 +1050,7 @@ export async function paymentFactsForSave(
     // Snapshots for the booking (spec §3.6 / §3.7).
     walletMode: row.mode === "OFFICIAL" ? (row.walletMode ?? null) : null,
     billTo: row.billTo && typeof row.billTo === "object" ? row.billTo : null,
+    // A TEST checkout (services/houseSbt.ts) — the booking it saves is a test one.
+    isTest: row.isTest === true,
   };
 }

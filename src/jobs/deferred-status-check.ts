@@ -378,6 +378,7 @@ export async function runDeferredStatusCheckSweep(): Promise<void> {
     pendingStatusCheckAt: { $ne: null, $lte: now },
     statusCheckDone: false,
     isDemo: { $ne: true },
+    isTest: { $ne: true }, // no supplier booking to check (services/houseSbt.ts)
   })
     .limit(50)
     .select({ _id: 1 })
