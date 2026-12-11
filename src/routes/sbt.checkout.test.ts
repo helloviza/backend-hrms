@@ -545,3 +545,148 @@ describe("test data", () => {
     await expect(markSbtTestData({ expectDb: mongoose.connection.name, before: undefined, log: () => {} })).rejects.toThrow(/before/);
   });
 });
+
+// PNR 986KPR (11 Dec 2026): a GDS outbound + return was charged for both legs
+// and booked the outbound only. Every fare paid for must be booked; a booking
+// row (and its Manual Booking) carries its own share; extras priced = charged.
+// The auto-created Manual Booking is priced from the booking row by sbtLinkPricing.
+const { sbtLinkPricing } = await import("../services/sbtManualLink.js");
+describe("returns — every leg paid for is booked, each booking carries its own share", () => {
+  beforeEach(async () => {
+    tbo.bookFlight.mockImplementation(async () => ({ Response: { ResponseStatus: 1, Response: { PNR: `GDS${++seq}`, BookingId: 550000 + seq } } }));
+    tbo.ticketFlight.mockImplementation(async () => ({ Response: { ResponseStatus: 1, Response: { PNR: `GDS${seq}`, BookingId: 550000 + seq,
+      FlightItinerary: { Passenger: [{ Ticket: { TicketId: 800 + seq } }] } } } }));
+  });
+  const mbPrice = (booking: any) => sbtLinkPricing(booking).quotedPrice;
+  const noMoneyMoved = async () => {
+    expect(await spend()).toBe(0);
+    expect(await col("sbtwalletledgers").countDocuments({})).toBe(0);
+    expect(await col("sbtpayments").countDocuments({})).toBe(0);
+    expect(rzp.createRazorpayOrder).not.toHaveBeenCalled();
+    expect(tbo.bookFlight).not.toHaveBeenCalled();
+    expect(tbo.ticketLCC).not.toHaveBeenCalled();
+  };
+  const gdsReturn = (q1: string, q2: string, mode: "official" | "personal", request: Record<string, any> = {}) =>
+    as(request_(), BOOKER).send({
+      kind: "FLIGHT_GDS", mode, quoteIds: [q1, q2],
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax(), ...request }, save: saveInfo,
+    });
+  const request_ = () => request(app).post("/api/sbt/flights/checkout");
+
+  it("GDS outbound + return, return left out of the request (today's browser) → 400 before any money", async () => {
+    await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
+    const r = await gdsReturn(await quote("RI-1"), await quote("LEG-2"), "official");
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("PRICED_LEG_NOT_BOOKED");
+    expect(r.body.error).toBe("This return can't be booked online yet. Book two one-way flights, or contact the travel desk.");
+    await noMoneyMoved();
+  });
+
+  it("GDS outbound + return sent in full (isReturn + returnResultIndex) → still refused: GDS never books the return", async () => {
+    await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
+    const r = await gdsReturn(await quote("RI-1"), await quote("LEG-2"), "official",
+      { isReturn: true, returnResultIndex: "LEG-2", returnTraceId: "T1", returnPassengers: pax() });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("PRICED_LEG_NOT_BOOKED");
+    await noMoneyMoved();
+  });
+
+  it("card checkout: no Razorpay order for a GDS outbound + return", async () => {
+    const r = await gdsReturn(await quote("RI-1"), await quote("LEG-2"), "personal");
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("PRICED_LEG_NOT_BOOKED");
+    await noMoneyMoved();
+  });
+
+  it("LCC return unchanged: both legs ticketed; one booking + Manual Booking carry both legs' fare", async () => {
+    await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
+    const r = await as(request_(), BOOKER).send({
+      kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote("RI-1"), await quote("LEG-2")],
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax(), isReturn: true,
+        returnResultIndex: "LEG-2", returnTraceId: "T1", returnPassengers: pax() },
+      save: saveInfo,
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.status).toBe("TICKETED");
+    expect(tbo.ticketLCC).toHaveBeenCalledTimes(2);
+    expect(r.body.result.returnPnr).toMatch(/^PNR/);
+    const bookings = (await col("sbtbookings").find({}).toArray()) as any[];
+    expect(bookings).toHaveLength(1);
+    expect(bookings[0].returnPnr).toMatch(/^PNR/);
+    expect(bookings[0].totalFare).toBe(18000); // ceil(11999.5 + 6000)
+    expect(bookings[0].extras).toBe(0);
+    expect(await spend()).toBe(18000);
+    expect(mbPrice(bookings[0])).toBe(18000);
+  });
+
+  it("LCC return whose return leg fails: booking + Manual Booking carry the outbound share only; the return share is credited", async () => {
+    await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
+    tbo.ticketLCC
+      .mockImplementationOnce(async () => ({ Response: { ResponseStatus: 1, Response: { BookingId: 1, PNR: "OBPNR" } } }))
+      .mockResolvedValue({ Response: { ResponseStatus: 2, Error: { ErrorMessage: "IB failed" } } });
+    const r = await as(request_(), BOOKER).send({
+      kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote("RI-1"), await quote("LEG-2")],
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax(), isReturn: true,
+        returnResultIndex: "LEG-2", returnTraceId: "T1", returnPassengers: pax() },
+      save: saveInfo,
+    });
+    expect(r.body.status).toBe("TICKETED");
+    expect(r.body.result.partialRefundAmount).toBe(6000);
+    const b: any = await col("sbtbookings").findOne({});
+    expect(b.totalFare).toBe(12000);
+    expect(await spend()).toBe(12000);
+    expect(mbPrice(b)).toBe(12000);
+  });
+
+  it("GDS one-way unchanged: Book + Ticket, booking + Manual Booking carry the charge", async () => {
+    const r = await as(request_(), BOOKER).send({
+      kind: "FLIGHT_GDS", mode: "official", quoteIds: [await quote("RI-1")],
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax() }, save: { ...saveInfo, extras: 800, totalFare: 30667 },
+    });
+    expect(r.body.status).toBe("TICKETED");
+    expect(tbo.bookFlight).toHaveBeenCalledTimes(1);
+    const b: any = await col("sbtbookings").findOne({});
+    expect(b.totalFare).toBe(12000);
+    expect(b.extras).toBe(0); // the browser's ₹800 was never charged → never recorded
+    expect(await spend()).toBe(12000);
+    expect(mbPrice(b)).toBe(12000);
+  });
+
+  it("add-ons on a GDS flight are refused before money (GDS Book never carries them)", async () => {
+    const r = await as(request_(), BOOKER).send({
+      kind: "FLIGHT_GDS", mode: "official", quoteIds: [await quote("RI-1")],
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax({ code: "12A", price: 500 }) }, save: saveInfo,
+    });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("ADDONS_NOT_BOOKABLE");
+    await noMoneyMoved();
+  });
+
+  it("LCC extras priced = extras charged = extras recorded", async () => {
+    const r = await as(request_(), BOOKER).send({
+      kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote("RI-1")],
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax({ code: "12A", price: 500 }) },
+      save: { ...saveInfo, extras: 800 },
+    });
+    expect(r.body.status).toBe("TICKETED");
+    expect((await row(r.body.checkoutId)).addOnAmount).toBe(500);
+    const b: any = await col("sbtbookings").findOne({});
+    expect(b.extras).toBe(500);
+    expect(b.totalFare).toBe(12500);
+    expect(await spend()).toBe(12500);
+  });
+
+  it("staff direct GDS /book (official) priced with a return quote → refused before the wallet", async () => {
+    await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
+    const q1 = await quote("RI-1");
+    const q2 = await quote("LEG-2");
+    const r = await request(app).post("/api/sbt/flights/book")
+      .set("x-test-user", JSON.stringify({ _id: String(BOOKER), id: String(BOOKER), sub: String(BOOKER), email: "s@test", roles: ["SUPERADMIN"] }))
+      .set("x-test-ws", String(WS))
+      .send({ TraceId: "T1", ResultIndex: "RI-1", Passengers: pax(), paymentMode: "official", quoteIds: [q1, q2] });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("PRICED_LEG_NOT_BOOKED");
+    expect(await spend()).toBe(0);
+    expect(tbo.bookFlight).not.toHaveBeenCalled();
+  });
+});

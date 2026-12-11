@@ -268,6 +268,19 @@ function legAmountFor(row: AnyObj, resultIndex: string): number {
   return Number(hit?.amount) || 0;
 }
 
+/** Fare share (rupees) of every quote that covers one of these ResultIndexes,
+ *  each quote counted once. undefined when the row recorded no shares. */
+function fareShareFor(row: AnyObj, resultIndexes: string[]): number | undefined {
+  const legs = (row.legAmounts || []) as Array<{ resultIndexes?: string[]; resultIndex?: string; amount: number }>;
+  let sum = 0;
+  let hit = false;
+  for (const l of legs) {
+    const ris = l.resultIndexes || [l.resultIndex];
+    if (resultIndexes.some((ri) => ri && ris.includes(ri))) { sum += Number(l.amount) || 0; hit = true; }
+  }
+  return hit ? sum : undefined;
+}
+
 /** Add-ons TBO made us drop, in rupees ("seat" = seats, "all" = every add-on). */
 function droppedAddOns(row: AnyObj, stripped: string[]): number {
   const b = row.addOnBreakdown || { seat: 0, meal: 0, baggage: 0 };
@@ -458,14 +471,38 @@ async function fulfilClaimedRow(
       return checkoutView(row._id);
     }
 
+    // Add-ons TBO made us drop are refunded below; known now so the booking
+    // records only the add-ons actually charged.
+    const addOnRefund = droppedAddOns(row, stripped);
+
     // Some or all legs ticketed: save one booking per ticketed leg.
     const bookingDocIds: string[] = [];
     const legResults: AnyObj[] = [];
     const groupId = legs.length > 1 ? String(row._id) : undefined;
     for (const b of booked) {
-      const legAmount = groupId ? legAmountFor(row, String(b.leg.request.ResultIndex || "")) : undefined;
+      // A booking records its own share of the charge, never the checkout
+      // total: multi-city → its leg's share (as before); one-way / return →
+      // the fares it ticketed (a return whose second leg failed keeps only
+      // the outbound) + the add-ons charged and kept.
+      let legAmount: number | undefined;
+      let ownExtras: number | undefined;
+      let coveredResultIndexes: string[] | undefined;
+      if (groupId) {
+        legAmount = legAmountFor(row, String(b.leg.request.ResultIndex || ""));
+      } else {
+        coveredResultIndexes = [String(b.leg.request.ResultIndex || "")];
+        // Same test as the partial refund above: a return refunded is not covered.
+        const returnTicketed = !!b.partial?.returnBookingId && !b.partial?.returnFailed && !b.partial?.returnFareChanged;
+        if (returnTicketed && b.leg.request.returnResultIndex) {
+          coveredResultIndexes.push(String(b.leg.request.returnResultIndex));
+        }
+        ownExtras = Math.max(0, Number(row.addOnAmount || 0) - addOnRefund);
+        const fares = fareShareFor(row, coveredResultIndexes);
+        if (fares !== undefined) legAmount = fares + ownExtras;
+      }
       const saved = await invokeHandler("flightSave", await fakeRequest(row, {
         ...b.leg.save,
+        ...(ownExtras !== undefined ? { extras: ownExtras } : {}),
         paymentMode: row.mode === "OFFICIAL" ? "official" : "personal",
         razorpayOrderId: row.razorpayOrderId,
         pnr: b.facts.pnr,
@@ -477,7 +514,10 @@ async function fulfilClaimedRow(
         returnPnr: b.partial?.returnPnr || "",
         returnBookingId: b.partial?.returnBookingId || "",
         raw: b.raw,
-      }, { sbtFulfil: { paymentRowId: String(row._id), legAmount, multiCityGroupId: groupId, legIndex: b.i, legCount: legs.length } }));
+      }, { sbtFulfil: {
+        paymentRowId: String(row._id), legAmount, multiCityGroupId: groupId, legIndex: b.i, legCount: legs.length,
+        coveredResultIndexes,
+      } }));
       const docId = String(saved.body?.booking?._id || "");
       if (docId) bookingDocIds.push(docId);
       legResults.push({ legIndex: b.i, pnr: b.facts.pnr, bookingId: b.facts.bookingId, ticketId: b.facts.ticketId,
@@ -494,7 +534,6 @@ async function fulfilClaimedRow(
         partialNotes.push(`Leg ${j + 1} NOT ticketed (${failure?.code || "stopped"}) — refunded ₹${amt}.`);
       }
     }
-    const addOnRefund = droppedAddOns(row, stripped);
     if (addOnRefund > 0) partialNotes.push(`TBO rejected selected add-ons (${stripped.join(", ")}) — refunded ₹${addOnRefund}.`);
     const toRefund = Math.round((partialRefund + addOnRefund) * 100);
     let refundFailed = false;
@@ -538,12 +577,42 @@ async function fulfilClaimedRow(
 
 const FULFIL_KINDS = ["FLIGHT_LCC", "FLIGHT_GDS", "FLIGHT_MULTI", "HOTEL_BOOK", "HOTEL_VOUCHER"];
 
-/** The ResultIndexes a flight checkout will ticket. */
+/** The ResultIndexes a flight checkout will ticket: what fulfilFlightLeg
+ *  actually books. Only the LCC route (/ticket-lcc) books a split return's
+ *  second leg; a GDS Book/Ticket books its own ResultIndex and nothing else. */
 function ticketedResultIndexes(kind: string, request: AnyObj): string[] {
   if (kind === "FLIGHT_MULTI") return (request.legs || []).map((l: AnyObj) => String(l?.request?.ResultIndex || ""));
   const out = [String(request.ResultIndex || "")];
-  if (request.isReturn && !request.isSpecialReturn && request.returnResultIndex) out.push(String(request.returnResultIndex));
+  if (kind === "FLIGHT_LCC" && request.isReturn && !request.isSpecialReturn && request.returnResultIndex) {
+    out.push(String(request.returnResultIndex));
+  }
   return out;
+}
+
+/** Seats / meals / bags on a GDS leg would be priced and charged, but the GDS
+ *  Book never carries them (services/tbo.flight.service.ts bookFlight), so
+ *  they would never be booked. The booking page strips them; a request that
+ *  still carries them is refused. */
+export const GDS_ADDONS_MESSAGE =
+  "Seats, meals and extra baggage can't be added to this flight online yet. Remove them to continue, or contact the travel desk.";
+const SSR_KEYS = ["SeatDynamic", "MealDynamic", "Baggage", "Meal", "Seat"];
+const carriesAddOns = (list: unknown) => Array.isArray(list) && list.some((p: AnyObj) =>
+  SSR_KEYS.some((k) => (Array.isArray(p?.[k]) ? p[k].length > 0 : !!p?.[k] && typeof p[k] === "object")));
+function addOnsOnGdsLeg(kind: string, request: AnyObj): boolean {
+  if (kind === "FLIGHT_GDS") return carriesAddOns(request.Passengers) || carriesAddOns(request.returnPassengers);
+  if (kind === "FLIGHT_MULTI") {
+    return (Array.isArray(request.legs) ? request.legs : []).some((l: AnyObj) => l?.isLCC === false && carriesAddOns(l?.request?.Passengers));
+  }
+  return false;
+}
+
+/** Every priced fare must be booked. A quote none of whose ResultIndexes the
+ *  checkout tickets would be charged and never booked (PNR 986KPR, 11 Dec
+ *  2026: a GDS outbound + return charged both legs and booked the outbound). */
+export const PRICED_LEG_NOT_BOOKED_MESSAGE =
+  "This return can't be booked online yet. Book two one-way flights, or contact the travel desk.";
+function pricedLegNotBooked(pricedLegs: Array<{ resultIndexes: string[] }>, ticketed: string[]): boolean {
+  return pricedLegs.some((l) => !l.resultIndexes.some((ri) => ticketed.includes(ri)));
 }
 
 /** The first passenger problem in a flight checkout's Book / Ticket request(s),
@@ -618,6 +687,9 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       if (product === "FLIGHT") {
         const problem = flightCheckoutPassengerProblem(kind, request);
         if (problem) return res.status(400).json({ error: problem, code: "PASSENGER_DETAILS_INVALID" });
+        if (addOnsOnGdsLeg(kind, request)) {
+          return res.status(400).json({ error: GDS_ADDONS_MESSAGE, code: "ADDONS_NOT_BOOKABLE" });
+        }
       }
       // Booking an L1's request: only its assigned booker / a Workspace Leader,
       // only while PENDING — refused here, before any money moves.
@@ -642,6 +714,15 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
         }
         if (kind === "FLIGHT_MULTI" && (request.legs || []).length !== (b.quoteIds || []).length) {
           return res.status(400).json({ error: "Every leg needs its own fare quote", code: "LEG_NOT_QUOTED" });
+        }
+        // Every leg paid for must be booked: refused before any wallet
+        // reservation or Razorpay order, whatever the browser sent.
+        if (pricedLegNotBooked(p.legs, ris)) {
+          sbtLogger.warn("[sbt-fulfil] checkout refused: a priced fare would not be booked", {
+            kind, quoteCount: p.legs.length, ticketedCount: ris.length,
+            isReturn: !!request.isReturn, userId: scope.userId, workspaceId: scope.workspaceId,
+          });
+          return res.status(400).json({ error: PRICED_LEG_NOT_BOOKED_MESSAGE, code: "PRICED_LEG_NOT_BOOKED" });
         }
         row = {
           product, ...scope, quoteIds: p.quoteIds, resultIndexes: p.resultIndexes,

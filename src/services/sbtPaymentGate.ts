@@ -795,12 +795,17 @@ function settleOnResponse(res: Response, settle: (statusCode: number, body: AnyO
   };
 }
 
-/** The ResultIndexes a flight request will actually ticket. */
-function ticketedResultIndexes(b: AnyObj): string[] {
+/** The ResultIndexes a flight request will actually ticket. Only /ticket-lcc
+ *  books a split return's second leg; a GDS /book books its own ResultIndex. */
+function ticketedResultIndexes(b: AnyObj, kind: string): string[] {
   const out = [String(b.ResultIndex ?? "")];
-  if (b.isReturn && !b.isSpecialReturn && b.returnResultIndex) out.push(String(b.returnResultIndex));
+  if (kind === "flight-ticket-lcc" && b.isReturn && !b.isSpecialReturn && b.returnResultIndex) out.push(String(b.returnResultIndex));
   return out.filter(Boolean);
 }
+
+/** Every leg paid for must be booked (PNR 986KPR, 11 Dec 2026). */
+const PRICED_LEG_NOT_BOOKED = refuse(400, "PRICED_LEG_NOT_BOOKED",
+  "This return can't be booked online yet. Book two one-way flights, or contact the travel desk.");
 
 const PAYMENT_REQUIRED = refuse(402, "PAYMENT_REQUIRED", "Payment is required before this booking can be confirmed");
 
@@ -876,7 +881,7 @@ export function paymentGate(kind: GateKind) {
         claim = row ? { ok: true, row: row as AnyObj } : PAYMENT_REQUIRED;
         onFail = "BACK_TO_BOOKED";
       } else if (kind === "flight-ticket-lcc" || kind === "flight-book") {
-        const ris = ticketedResultIndexes(b);
+        const ris = ticketedResultIndexes(b, kind);
         const lists = [b.Passengers, b.returnPassengers];
         const mc = await multiCityRefusal(req);
         if (mc) return send(res, mc);
@@ -886,6 +891,7 @@ export function paymentGate(kind: GateKind) {
           const mcQuote = await multiCityRefusal(req, p.isMultiCity);
           if (mcQuote) return send(res, mcQuote);
           if (!ris.length || ris.some((ri) => !p.resultIndexes.includes(ri))) return send(res, FARE_EXPIRED);
+          if (p.legs.some((l) => !l.resultIndexes.some((ri) => ris.includes(ri)))) return send(res, PRICED_LEG_NOT_BOOKED);
           claim = await claimOfficial(req, scope, {
             product: "FLIGHT", quoteIds: p.quoteIds, resultIndexes: p.resultIndexes,
             amount: p.amount, baseAmount: p.base, addOnAmount: p.addOn, margin: p.margin,
@@ -895,6 +901,8 @@ export function paymentGate(kind: GateKind) {
             if (!ris.length || ris.some((ri) => !(row.resultIndexes || []).includes(ri))) {
               return refuse(409, "PAYMENT_MISMATCH", "This payment was made for a different flight");
             }
+            // Paid for a fare this call would not book (a GDS outbound + return).
+            if ((row.resultIndexes || []).some((ri: string) => !ris.includes(String(ri)))) return PRICED_LEG_NOT_BOOKED;
             const add = await priceAddOns(scope, row.resultIndexes || [], lists);
             if (isRefusal(add)) return add;
             if (Number(row.baseAmount) + add.amount > Number(row.amount)) {

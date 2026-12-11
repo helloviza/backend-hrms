@@ -1846,8 +1846,10 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
     }
     // Server-side fulfilment (services/sbtFulfil.ts) saves one booking per
     // multi-city leg, each with its share of the charge. Set only in-process.
+    // One-way / return: legAmount is the fares it ticketed + add-ons kept, and
+    // coveredResultIndexes names those fares (never the whole checkout).
     const fulfilCtx = (req as any).sbtFulfil as
-      | { legAmount?: number; multiCityGroupId?: string; legIndex?: number; legCount?: number }
+      | { legAmount?: number; multiCityGroupId?: string; legIndex?: number; legCount?: number; coveredResultIndexes?: string[] }
       | undefined;
     const chargedAmount = payFacts
       ? (typeof fulfilCtx?.legAmount === "number" ? fulfilCtx.legAmount : payFacts.amount)
@@ -1858,7 +1860,13 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
     // multi-city leg takes its own quote's record; one booking covering a return
     // takes the sum of its quotes.
     const recorded = payFacts?.margin ?? null;
-    const legMargin = recorded && typeof fulfilCtx?.legIndex === "number"
+    const covered = fulfilCtx?.coveredResultIndexes;
+    const coveredLegs = recorded && covered?.length
+      ? (recorded.legs || []).filter((l: any) => (l.resultIndexes || []).some((ri: string) => covered.includes(ri)))
+      : [];
+    const legMargin = coveredLegs.length
+      ? { ...coveredLegs[0], marginAmount: Math.round(coveredLegs.reduce((s: number, l: any) => s + (Number(l.marginAmount) || 0), 0) * 100) / 100 }
+      : recorded && typeof fulfilCtx?.legIndex === "number"
       ? (recorded.legs || []).find((l: any) => (l.resultIndexes || []).includes(String(reconResultIndex)))
         ?? recorded.legs?.[fulfilCtx.legIndex] ?? null
       : null;
