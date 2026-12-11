@@ -28,6 +28,7 @@ export interface ISBTQuote extends Document {
   sellingFare?: number;
   // FLIGHT — quoted from a multi-city search (self-service may not book these).
   isMultiCity?: boolean;
+  isLCC?: boolean;
   // FLIGHT — TBO's SupplierReissueCharges on this quote (reissue fare difference).
   supplierReissueCharges?: number;
   // FLIGHT — TBO's FareQuote Fare and FareBreakdown, untouched (pre-margin).
@@ -70,6 +71,7 @@ const SBTQuoteSchema = new Schema<ISBTQuote>({
   resultIndexes: { type: [String], default: undefined },
   sellingFare: { type: Number },
   isMultiCity: { type: Boolean },
+  isLCC: { type: Boolean },
   supplierReissueCharges: { type: Number },
   netFare: { type: Schema.Types.Mixed, default: undefined },
   netFareBreakdown: { type: Schema.Types.Mixed, default: undefined },

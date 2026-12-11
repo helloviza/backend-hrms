@@ -578,17 +578,20 @@ describe("returns — every leg paid for is booked, each booking carries its own
     const r = await gdsReturn(await quote("RI-1"), await quote("LEG-2"), "official");
     expect(r.status).toBe(400);
     expect(r.body.code).toBe("PRICED_LEG_NOT_BOOKED");
-    expect(r.body.error).toBe("This return can't be booked online yet. Book two one-way flights, or contact the travel desk.");
+    expect(r.body.error).toBe("Every flight you pay for must be booked in the same checkout. Please search again, or contact the travel desk.");
     await noMoneyMoved();
   });
 
-  it("GDS outbound + return sent in full (isReturn + returnResultIndex) → still refused: GDS never books the return", async () => {
+  it("GDS outbound + return sent in full → both legs booked, each on its own route and PNR (sbt.roundTrip.test.ts)", async () => {
     await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
     const r = await gdsReturn(await quote("RI-1"), await quote("LEG-2"), "official",
       { isReturn: true, returnResultIndex: "LEG-2", returnTraceId: "T1", returnPassengers: pax() });
-    expect(r.status).toBe(400);
-    expect(r.body.code).toBe("PRICED_LEG_NOT_BOOKED");
-    await noMoneyMoved();
+    expect(r.body.status).toBe("TICKETED");
+    expect(tbo.bookFlight).toHaveBeenCalledTimes(1); // outbound GDS
+    expect(tbo.ticketLCC).toHaveBeenCalledTimes(1); // return: its quote says LCC
+    const bookings = (await col("sbtbookings").find({}).sort({ legIndex: 1 }).toArray()) as any[];
+    expect(bookings.map((b) => b.totalFare)).toEqual([12000, 6000]);
+    expect(await spend()).toBe(18000);
   });
 
   it("card checkout: no Razorpay order for a GDS outbound + return", async () => {
@@ -598,7 +601,7 @@ describe("returns — every leg paid for is booked, each booking carries its own
     await noMoneyMoved();
   });
 
-  it("LCC return unchanged: both legs ticketed; one booking + Manual Booking carry both legs' fare", async () => {
+  it("LCC return: both legs ticketed; one booking + Manual Booking per leg, each with its own fare", async () => {
     await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
     const r = await as(request_(), BOOKER).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote("RI-1"), await quote("LEG-2")],
@@ -610,13 +613,13 @@ describe("returns — every leg paid for is booked, each booking carries its own
     expect(r.body.status).toBe("TICKETED");
     expect(tbo.ticketLCC).toHaveBeenCalledTimes(2);
     expect(r.body.result.returnPnr).toMatch(/^PNR/);
-    const bookings = (await col("sbtbookings").find({}).toArray()) as any[];
-    expect(bookings).toHaveLength(1);
-    expect(bookings[0].returnPnr).toMatch(/^PNR/);
-    expect(bookings[0].totalFare).toBe(18000); // ceil(11999.5 + 6000)
-    expect(bookings[0].extras).toBe(0);
+    const bookings = (await col("sbtbookings").find({}).sort({ legIndex: 1 }).toArray()) as any[];
+    expect(bookings).toHaveLength(2);
+    expect(bookings[1].pnr).toBe(r.body.result.returnPnr);
+    expect(bookings.map((b) => b.totalFare)).toEqual([12000, 6000]); // shares of ceil(11999.5 + 6000)
+    expect(bookings.map((b) => b.extras)).toEqual([0, 0]);
     expect(await spend()).toBe(18000);
-    expect(mbPrice(bookings[0])).toBe(18000);
+    expect(bookings.map(mbPrice)).toEqual([12000, 6000]);
   });
 
   it("LCC return whose return leg fails: booking + Manual Booking carry the outbound share only; the return share is credited", async () => {

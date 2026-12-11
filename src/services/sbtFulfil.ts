@@ -26,8 +26,10 @@ import { sendMail } from "../utils/mailer.js";
 import { DESK_EMAIL } from "./actorNames.js";
 import { flightPassengersProblem, releasePNR } from "./tbo.flight.service.js";
 import {
+  addOnsByLeg,
   callerScope,
   isRefusal,
+  loadScopedQuote,
   priceFlight,
   priceHotelQuote,
   priceHeldHotel,
@@ -281,9 +283,32 @@ function fareShareFor(row: AnyObj, resultIndexes: string[]): number | undefined 
   return hit ? sum : undefined;
 }
 
+/** A leg's entry in the row's shares (fare amount; a round trip's also its add-ons). */
+function legEntryFor(row: AnyObj, resultIndex: string): AnyObj | undefined {
+  const legs = (row.legAmounts || []) as AnyObj[];
+  return legs.find((l) => (l.resultIndexes || [l.resultIndex]).includes(resultIndex));
+}
+
+/** For the Ops alert: the lead passenger and a flight's number / route. */
+function leadPassengerName(request: AnyObj, save: AnyObj): string {
+  const fromSave = (save?.passengers || []).find((p: AnyObj) => p?.isLead) || save?.passengers?.[0];
+  if (fromSave) return `${fromSave.firstName || ""} ${fromSave.lastName || ""}`.trim() || "passenger";
+  const pax = (request?.Passengers || []).find((p: AnyObj) => p?.IsLeadPax) || request?.Passengers?.[0];
+  return `${pax?.FirstName || ""} ${pax?.LastName || ""}`.trim() || "passenger";
+}
+function flightLabel(save: AnyObj, request: AnyObj): string {
+  const no = [save?.airlineCode, save?.flightNumber].filter(Boolean).join("");
+  const route = [save?.origin?.code, save?.destination?.code].filter(Boolean).join("→");
+  const when = save?.departureTime ? String(save.departureTime).slice(0, 16).replace("T", " ") : "";
+  return [no, route, when].filter(Boolean).join(" ") || `ResultIndex ${request?.ResultIndex || "?"}`;
+}
+
 /** Add-ons TBO made us drop, in rupees ("seat" = seats, "all" = every add-on). */
 function droppedAddOns(row: AnyObj, stripped: string[]): number {
-  const b = row.addOnBreakdown || { seat: 0, meal: 0, baggage: 0 };
+  return droppedFrom(row.addOnBreakdown, stripped);
+}
+function droppedFrom(breakdown: AnyObj | undefined, stripped: string[]): number {
+  const b = breakdown || { seat: 0, meal: 0, baggage: 0 };
   if (stripped.includes("all")) return Number(b.seat || 0) + Number(b.meal || 0) + Number(b.baggage || 0);
   if (stripped.includes("seat")) return Number(b.seat || 0);
   return 0;
@@ -435,8 +460,12 @@ async function fulfilClaimedRow(
           }))
         : [{ request: f.request, isLCC: f.kind === "FLIGHT_LCC", save: f.save || {} }];
 
+    // A round trip (splitReturnAsLegs): each direction has its own fare share
+    // and add-ons — what its booking records and what it refunds if it fails.
+    const returnTrip = isReturnTrip(f.kind, f.request);
     const booked: AnyObj[] = [];
     const stripped: string[] = [];
+    const legStripped: string[][] = legs.map(() => []);
     let failure: { code: string; reason: string; legIndex: number } | null = null;
     let uncertain: string | null = null;
     let partialRefund = 0; // rupees
@@ -451,8 +480,8 @@ async function fulfilClaimedRow(
         failure = { code: out.code, reason: out.reason, legIndex: i };
         break;
       }
-      if (out.ssrStripped) stripped.push(out.ssrStripped);
-      if (out.partial?.returnSsrStripped) stripped.push(out.partial.returnSsrStripped);
+      if (out.ssrStripped) { stripped.push(out.ssrStripped); legStripped[i].push(out.ssrStripped); }
+      if (out.partial?.returnSsrStripped) { stripped.push(out.partial.returnSsrStripped); legStripped[i].push(out.partial.returnSsrStripped); }
       if (out.partial?.returnFailed || out.partial?.returnFareChanged) {
         const ibAmount = legAmountFor(row, String(leg.request.returnResultIndex || ""));
         partialRefund += ibAmount;
@@ -473,7 +502,11 @@ async function fulfilClaimedRow(
 
     // Add-ons TBO made us drop are refunded below; known now so the booking
     // records only the add-ons actually charged.
-    const addOnRefund = droppedAddOns(row, stripped);
+    const legDropped = legs.map((l, i) => (returnTrip
+      ? droppedFrom(legEntryFor(row, String(l.request.ResultIndex || ""))?.addOnBreakdown, legStripped[i]) : 0));
+    const addOnRefund = returnTrip
+      ? booked.reduce((s, b) => s + legDropped[b.i], 0)
+      : droppedAddOns(row, stripped);
 
     // Some or all legs ticketed: save one booking per ticketed leg.
     const bookingDocIds: string[] = [];
@@ -487,7 +520,11 @@ async function fulfilClaimedRow(
       let legAmount: number | undefined;
       let ownExtras: number | undefined;
       let coveredResultIndexes: string[] | undefined;
-      if (groupId) {
+      if (returnTrip) {
+        const entry = legEntryFor(row, String(b.leg.request.ResultIndex || ""));
+        ownExtras = Math.max(0, (Number(entry?.addOn) || 0) - legDropped[b.i]);
+        if (entry) legAmount = (Number(entry.amount) || 0) + ownExtras;
+      } else if (groupId) {
         legAmount = legAmountFor(row, String(b.leg.request.ResultIndex || ""));
       } else {
         coveredResultIndexes = [String(b.leg.request.ResultIndex || "")];
@@ -516,7 +553,7 @@ async function fulfilClaimedRow(
         raw: b.raw,
       }, { sbtFulfil: {
         paymentRowId: String(row._id), legAmount, multiCityGroupId: groupId, legIndex: b.i, legCount: legs.length,
-        coveredResultIndexes,
+        coveredResultIndexes, ...(returnTrip ? { tripType: "RETURN" } : {}),
       } }));
       const docId = String(saved.body?.booking?._id || "");
       if (docId) bookingDocIds.push(docId);
@@ -529,9 +566,12 @@ async function fulfilClaimedRow(
     if (failure || uncertain) {
       for (let j = (failure?.legIndex ?? booked.length); j < legs.length; j++) {
         if (uncertain && j === booked.length) continue; // outcome unknown — never refund blind
-        const amt = legAmountFor(row, String(legs[j].request.ResultIndex || ""));
+        const ri = String(legs[j].request.ResultIndex || "");
+        const amt = legAmountFor(row, ri) + (returnTrip ? Number(legEntryFor(row, ri)?.addOn) || 0 : 0);
         partialRefund += amt;
-        partialNotes.push(`Leg ${j + 1} NOT ticketed (${failure?.code || "stopped"}) — refunded ₹${amt}.`);
+        partialNotes.push(returnTrip && j === 1
+          ? `Return flight NOT booked (${failure?.code || "stopped"}: ${failure?.reason || ""}) — refunded ₹${amt} automatically.`
+          : `Leg ${j + 1} NOT ticketed (${failure?.code || "stopped"}) — refunded ₹${amt}.`);
       }
     }
     if (addOnRefund > 0) partialNotes.push(`TBO rejected selected add-ons (${stripped.join(", ")}) — refunded ₹${addOnRefund}.`);
@@ -551,11 +591,19 @@ async function fulfilClaimedRow(
       tboBookingId: first?.bookingId,
       bookingDocIds,
       ...(failure ? { failureCode: `PARTIAL_${failure.code}`, failureReason: failure.reason } : {}),
-      result: { ...first, legs: legResults, partialRefundAmount: toRefund / 100 },
+      result: {
+        ...first, legs: legResults, partialRefundAmount: toRefund / 100,
+        // The confirmation page reads a round trip's return PNR here.
+        ...(returnTrip ? { tripType: "RETURN", returnPnr: legResults[1]?.pnr || "", returnBookingId: legResults[1]?.bookingId || "" } : {}),
+      },
     } });
     if (!needsOps) await markCheckoutRequestBooked("FLIGHT", bookingDocIds, row.workspaceId);
     if (needsOps || partialNotes.length) {
-      await alertOps(row, needsOps ? "Booking needs action" : "Booking completed with a partial refund", [
+      const returnMissing = returnTrip && booked.length === 1;
+      await alertOps(row, returnMissing
+        ? `Return not booked for ${first?.pnr || "(no PNR)"}, ${leadPassengerName(legs[0].request, legs[0].save)}, ${flightLabel(legs[1].save, legs[1].request)}`
+          + (needsOps ? " — needs action" : "")
+        : needsOps ? "Booking needs action" : "Booking completed with a partial refund", [
         ...partialNotes,
         ...(saveFailed ? ["A ticketed leg failed to save in our records — do NOT refund it."] : []),
         ...(refundFailed ? ["The partial refund FAILED — refund manually."] : []),
@@ -578,16 +626,94 @@ async function fulfilClaimedRow(
 const FULFIL_KINDS = ["FLIGHT_LCC", "FLIGHT_GDS", "FLIGHT_MULTI", "HOTEL_BOOK", "HOTEL_VOUCHER"];
 
 /** The ResultIndexes a flight checkout will ticket: what fulfilFlightLeg
- *  actually books. Only the LCC route (/ticket-lcc) books a split return's
- *  second leg; a GDS Book/Ticket books its own ResultIndex and nothing else. */
+ *  actually books — one per leg. A split round trip is two legs by now
+ *  (splitReturnAsLegs); a special return is one fare covering both directions. */
 function ticketedResultIndexes(kind: string, request: AnyObj): string[] {
   if (kind === "FLIGHT_MULTI") return (request.legs || []).map((l: AnyObj) => String(l?.request?.ResultIndex || ""));
-  const out = [String(request.ResultIndex || "")];
-  if (kind === "FLIGHT_LCC" && request.isReturn && !request.isSpecialReturn && request.returnResultIndex) {
-    out.push(String(request.returnResultIndex));
-  }
-  return out;
+  return [String(request.ResultIndex || "")];
 }
+
+/* ───────────────────────── round trips ───────────────────────── */
+
+/** A domestic round trip on two fares (one ResultIndex each way) — as opposed
+ *  to a special / international return, one fare covering both directions. */
+export function isSplitReturn(kind: string, request: AnyObj): boolean {
+  return (kind === "FLIGHT_LCC" || kind === "FLIGHT_GDS")
+    && request?.isReturn === true && request?.isSpecialReturn !== true && !!request?.returnResultIndex;
+}
+
+/** Return-leg fields of the one-request shape (never sent on the outbound). */
+const RETURN_KEYS = [
+  "isReturn", "returnResultIndex", "returnTraceId", "returnPassengers", "isReturnGDS", "returnIsLCC", "returnIsNDC",
+  "returnOriginCode", "returnDestinationCode", "returnAirlineCode", "returnFlightNumber", "returnDepartureDate",
+  "ReturnSegments", "ReturnFreeBaggage", "returnFareQuoteResults", "returnIsPassportFullDetailRequired",
+];
+/** Trip-wide flags both legs carry. */
+const SHARED_KEYS = [
+  "IsPriceChangedAccepted", "isInternational", "isCalendarFare", "isPriceRBD", "corporateBookingAllowed", "GSTCompanyInfo",
+];
+const TBO_SSR_KEYS = ["Baggage", "MealDynamic", "SeatDynamic", "Seat", "Meal"];
+const withoutSsr = (list: unknown) => (Array.isArray(list) ? list : []).map((p: AnyObj) => {
+  const out = { ...p };
+  for (const k of TBO_SSR_KEYS) delete out[k];
+  return out;
+});
+
+/**
+ * A split round trip as two legs: the multi-leg checkout books, tickets,
+ * saves and refunds each direction on its own (GDS: Book → Ticket; LCC:
+ * ticket-lcc), whatever the airline mix. The return leg's LCC / GDS type is
+ * the one its fare quote recorded, else the browser's (returnIsLCC; older
+ * pages: isReturnGDS). A GDS leg never carries add-ons — the GDS Book sends
+ * none; add-ons priced for a GDS leg are refused at checkout.
+ */
+export function splitReturnAsLegs(kind: string, request: AnyObj, save: AnyObj, quotedReturnIsLCC?: boolean) {
+  const obIsLCC = kind === "FLIGHT_LCC";
+  const ibIsLCC = typeof quotedReturnIsLCC === "boolean" ? quotedReturnIsLCC
+    : typeof request.returnIsLCC === "boolean" ? request.returnIsLCC
+    : obIsLCC && request.isReturnGDS !== true;
+
+  const ob: AnyObj = { ...request, isLCC: obIsLCC };
+  for (const k of RETURN_KEYS) delete ob[k];
+  if (!obIsLCC) ob.Passengers = withoutSsr(ob.Passengers);
+
+  const ib: AnyObj = {};
+  for (const k of SHARED_KEYS) if (request[k] !== undefined) ib[k] = request[k];
+  const ibPassengers = Array.isArray(request.returnPassengers) && request.returnPassengers.length
+    ? request.returnPassengers : request.Passengers;
+  Object.assign(ib, {
+    TraceId: request.returnTraceId || request.TraceId,
+    ResultIndex: String(request.returnResultIndex),
+    Passengers: ibIsLCC ? ibPassengers : withoutSsr(ibPassengers),
+    isLCC: ibIsLCC,
+    ...(request.returnIsNDC === true ? { isNDC: true } : {}),
+    ...(request.returnAirlineCode ? { airlineCode: request.returnAirlineCode } : {}),
+    ...(request.returnOriginCode ? { originCode: request.returnOriginCode } : {}),
+    ...(request.returnDestinationCode ? { destinationCode: request.returnDestinationCode } : {}),
+    ...(request.returnFlightNumber ? { flightNumber: request.returnFlightNumber } : {}),
+    ...(request.returnDepartureDate ? { departureDate: request.returnDepartureDate } : {}),
+    ...(request.ReturnSegments ? { Segments: request.ReturnSegments } : {}),
+    ...(request.ReturnFreeBaggage ? { FreeBaggage: request.ReturnFreeBaggage } : {}),
+    ...(request.returnFareQuoteResults ? { fareQuoteResults: request.returnFareQuoteResults } : {}),
+    ...(!ibIsLCC ? { isPassportFullDetailRequired: request.returnIsPassportFullDetailRequired === true } : {}),
+  });
+
+  // Booking details: the outbound's are the save itself; the return's ride in
+  // save.returnLeg (older pages sent none — the route is then the reverse).
+  const { returnLeg, ...common } = (save || {}) as AnyObj;
+  const ibSave: AnyObj = returnLeg && typeof returnLeg === "object"
+    ? returnLeg
+    : { origin: common.destination, destination: common.origin };
+
+  return {
+    kind: "FLIGHT_MULTI" as const,
+    request: { tripType: "RETURN", legs: [{ request: ob, isLCC: obIsLCC }, { request: ib, isLCC: ibIsLCC }] },
+    save: { common, legs: [{ isLCC: obIsLCC }, { ...ibSave, isLCC: ibIsLCC }] },
+  };
+}
+
+export const isReturnTrip = (kind: string, request: AnyObj) =>
+  kind === "FLIGHT_MULTI" && request?.tripType === "RETURN" && Array.isArray(request?.legs) && request.legs.length === 2;
 
 /** Seats / meals / bags on a GDS leg would be priced and charged, but the GDS
  *  Book never carries them (services/tbo.flight.service.ts bookFlight), so
@@ -610,7 +736,7 @@ function addOnsOnGdsLeg(kind: string, request: AnyObj): boolean {
  *  checkout tickets would be charged and never booked (PNR 986KPR, 11 Dec
  *  2026: a GDS outbound + return charged both legs and booked the outbound). */
 export const PRICED_LEG_NOT_BOOKED_MESSAGE =
-  "This return can't be booked online yet. Book two one-way flights, or contact the travel desk.";
+  "Every flight you pay for must be booked in the same checkout. Please search again, or contact the travel desk.";
 function pricedLegNotBooked(pricedLegs: Array<{ resultIndexes: string[] }>, ticketed: string[]): boolean {
   return pricedLegs.some((l) => !l.resultIndexes.some((ri) => ticketed.includes(ri)));
 }
@@ -628,7 +754,8 @@ function flightCheckoutPassengerProblem(kind: string, request: AnyObj): string |
     ? (Array.isArray(request.legs) ? request.legs : []).map((l: AnyObj) => ({ req: l?.request || {}, isLCC: l?.isLCC !== false }))
     : [{ req: request, isLCC: kind === "FLIGHT_LCC" }];
   if (!legs.length) return "Passenger details are required";
-  for (const { req: leg, isLCC } of legs) {
+  const roundTrip = isReturnTrip(kind, request);
+  for (const [li, { req: leg, isLCC }] of legs.entries()) {
     const airlineCode = isLCC
       ? String(leg.airlineCode || "")
       : String(leg.airlineCode || leg.Passengers?.[0]?.Fare?.AirlineCode || "");
@@ -638,7 +765,7 @@ function flightCheckoutPassengerProblem(kind: string, request: AnyObj): string |
       airlineCode,
       destinationCode: leg.destinationCode || "",
     });
-    if (problem) return problem;
+    if (problem) return roundTrip && li === 1 ? `Return flight: ${problem}` : problem;
     const splitReturn = kind !== "FLIGHT_MULTI" && leg.isReturn && !leg.isSpecialReturn && leg.returnResultIndex;
     if (splitReturn && Array.isArray(leg.returnPassengers) && leg.returnPassengers.length) {
       const ib = flightPassengersProblem(leg.returnPassengers, {
@@ -675,13 +802,31 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
     try {
       const scope = callerScope(req);
       const b = (req.body || {}) as AnyObj;
-      const kind = String(b.kind || "");
+      let kind = String(b.kind || "");
       const mode = b.mode === "official" ? "official" : "personal";
       if (!FULFIL_KINDS.includes(kind) || kind.startsWith("FLIGHT") !== (product === "FLIGHT")) {
         return res.status(400).json({ error: "Unknown booking kind", code: "BAD_KIND" });
       }
-      const request = (b.request && typeof b.request === "object") ? b.request : {};
-      const save = (b.save && typeof b.save === "object") ? b.save : {};
+      let request: AnyObj = (b.request && typeof b.request === "object") ? b.request : {};
+      let save: AnyObj = (b.save && typeof b.save === "object") ? b.save : {};
+      // A split round trip is booked as two legs, each on its own route and PNR
+      // (splitReturnAsLegs) — for every booker and every airline mix.
+      if (product === "FLIGHT" && isSplitReturn(kind, request)) {
+        let quotedReturnIsLCC: boolean | undefined;
+        for (const id of Array.isArray(b.quoteIds) ? b.quoteIds : []) {
+          const q = await loadScopedQuote(scope, id, "FLIGHT");
+          if (q && ((q.resultIndexes || []) as unknown[]).map(String).includes(String(request.returnResultIndex))) {
+            if (typeof q.isLCC === "boolean") quotedReturnIsLCC = q.isLCC;
+            break;
+          }
+        }
+        const legs = splitReturnAsLegs(kind, request, save, quotedReturnIsLCC);
+        kind = legs.kind;
+        request = legs.request;
+        save = legs.save;
+      } else if (kind === "FLIGHT_MULTI" && request.tripType === "RETURN" && !isReturnTrip(kind, request)) {
+        return res.status(400).json({ error: "A round trip has exactly two flights", code: "BAD_RETURN" });
+      }
       // Passenger details: checked here, before any wallet debit or Razorpay
       // order — and for TEST bookings too, whose simulated supplier never would.
       if (product === "FLIGHT") {
@@ -724,10 +869,25 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
           });
           return res.status(400).json({ error: PRICED_LEG_NOT_BOOKED_MESSAGE, code: "PRICED_LEG_NOT_BOOKED" });
         }
+        let legAmounts: AnyObj[] = legShares(p.legs, p.base);
+        if (isReturnTrip(kind, request)) {
+          // Each direction carries its own add-ons (its booking's extras, its
+          // refund if it fails). A GDS leg can carry none.
+          const legRis = (request.legs as AnyObj[]).map((l) => [String(l?.request?.ResultIndex || "")]);
+          const split = await addOnsByLeg(scope, legRis, lists, p.addOnBreakdown);
+          if ((request.legs as AnyObj[]).some((l, i) => l?.isLCC === false && split[i].amount > 0)) {
+            return res.status(400).json({ error: GDS_ADDONS_MESSAGE, code: "ADDONS_NOT_BOOKABLE" });
+          }
+          legAmounts = legAmounts.map((share) => {
+            const li = legRis.findIndex((ris) => ris.some((ri) => share.resultIndexes.includes(ri)));
+            const a = li >= 0 ? split[li] : { seat: 0, meal: 0, baggage: 0, amount: 0 };
+            return { ...share, addOn: a.amount, addOnBreakdown: { seat: a.seat, meal: a.meal, baggage: a.baggage } };
+          });
+        }
         row = {
           product, ...scope, quoteIds: p.quoteIds, resultIndexes: p.resultIndexes,
           amount: p.amount, baseAmount: p.base, addOnAmount: p.addOn, addOnBreakdown: p.addOnBreakdown,
-          legAmounts: legShares(p.legs, p.base), margin: p.margin,
+          legAmounts, margin: p.margin,
         };
       } else if (kind === "HOTEL_VOUCHER") {
         const p = await priceHeldHotel(scope, b.heldBookingId);

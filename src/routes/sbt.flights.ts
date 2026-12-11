@@ -80,6 +80,8 @@ import {
   isMultiCityTrace,
   reissueFareDifference,
   FARE_DIFFERENCE_MESSAGE,
+  isDirectSplitReturn,
+  RETURN_USE_CHECKOUT_BODY,
 } from "../services/sbtPaymentGate.js";
 import { bookableRequest, markRequestBooked } from "../services/sbtRequestBooking.js";
 import { createRazorpayOrder, razorpayConfigured, razorpayKeyId } from "../services/sbtRazorpay.js";
@@ -783,6 +785,8 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
           // Whether GST details may / must go to TBO (applyQuoteGst at Book / Ticket).
           ...(typeof fareResults?.GSTAllowed === "boolean" ? { gstAllowed: fareResults.GSTAllowed } : {}),
           ...(typeof fareResults?.IsGSTMandatory === "boolean" ? { isGstMandatory: fareResults.IsGSTMandatory } : {}),
+          // LCC (ticket-lcc) or GDS (Book → Ticket): a round trip's return leg is booked by this.
+          ...(typeof fareResults?.IsLCC === "boolean" ? { isLCC: fareResults.IsLCC } : {}),
         });
       } catch (qErr: any) {
         // Booking needs this quote (the net lives only here): no quote, no fare.
@@ -859,6 +863,7 @@ router.post("/farerule", requireAuth, requireSBT, async (req: any, res: any) => 
 // POST /api/sbt/flights/book
 router.post("/book", requireSBT, requireFlightAccess, ...sbtBookerGuards, requireSBTStaffDirect, paymentGate("flight-book"), async (req: any, res: any) => {
   try {
+    if (isDirectSplitReturn(req.body)) return res.status(400).json(RETURN_USE_CHECKOUT_BODY);
     if (await maybeRouteToDemoSimulator(req, res, "flight-book")) return;
     // UNREGISTERED (B2C) company: no GST details go to TBO.
     await stripSbtGstIfUnregistered(req);
@@ -1101,6 +1106,8 @@ router.post("/ssr", requireSBT, async (req: any, res: any) => {
 // POST /api/sbt/flights/ticket-lcc
 router.post("/ticket-lcc", requireAuth, requireSBT, requireFlightAccess, ...sbtBookerGuards, requireSBTStaffDirect, paymentGate("flight-ticket-lcc"), async (req: any, res: any) => {
   try {
+    // A split round trip is booked through checkout only (both legs, own PNRs).
+    if (isDirectSplitReturn(req.body)) return res.status(400).json(RETURN_USE_CHECKOUT_BODY);
     if (await maybeRouteToDemoSimulator(req, res, "flight-ticket-lcc")) return;
     // UNREGISTERED (B2C) company: no GST details go to TBO (both legs).
     await stripSbtGstIfUnregistered(req);
@@ -1735,8 +1742,11 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       }
     }
 
-    // Task 7: Check if webhook already created/confirmed this booking
-    if (b.razorpayOrderId) {
+    // Task 7: Check if webhook already created/confirmed this booking. Never
+    // inside server fulfilment (services/sbtFulfil.ts): it saves exactly once
+    // per ticketed leg, and every leg of a multi-leg checkout shares one
+    // Razorpay order — this lookup would overwrite the first leg's booking.
+    if (b.razorpayOrderId && !(req as any).sbtFulfil) {
       const existing = await SBTBooking.findOne({ razorpayOrderId: b.razorpayOrderId, userId: bookingUserId, workspaceId: req.workspaceObjectId });
       if (existing && existing.status === "CONFIRMED") {
         // Webhook beat the frontend — update with any missing details
@@ -1849,7 +1859,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
     // One-way / return: legAmount is the fares it ticketed + add-ons kept, and
     // coveredResultIndexes names those fares (never the whole checkout).
     const fulfilCtx = (req as any).sbtFulfil as
-      | { legAmount?: number; multiCityGroupId?: string; legIndex?: number; legCount?: number; coveredResultIndexes?: string[] }
+      | { legAmount?: number; multiCityGroupId?: string; legIndex?: number; legCount?: number; coveredResultIndexes?: string[]; tripType?: string }
       | undefined;
     const chargedAmount = payFacts
       ? (typeof fulfilCtx?.legAmount === "number" ? fulfilCtx.legAmount : payFacts.amount)
@@ -1936,6 +1946,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       ...(Number(b.returnBookingId) > 0 ? { returnBookingId: Number(b.returnBookingId) } : {}),
       ...(fulfilCtx?.multiCityGroupId ? {
         multiCityGroupId: fulfilCtx.multiCityGroupId, legIndex: fulfilCtx.legIndex, legCount: fulfilCtx.legCount,
+        ...(fulfilCtx.tripType === "RETURN" ? { tripType: "RETURN" } : {}),
       } : {}),
       // Demo Platform — defensive tagging if the simulator-created doc was lost.
       isDemo: req.user?.isDemoUser === true,

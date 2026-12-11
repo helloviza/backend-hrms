@@ -256,6 +256,64 @@ export async function priceAddOns(
   return { ok: true, amount: breakdown.seat + breakdown.baggage + breakdown.meal, breakdown };
 }
 
+/**
+ * The add-ons of a multi-leg trip split by leg: each chosen item belongs to
+ * the leg whose TBO SSR list offered it (items are keyed by their own route).
+ * Per kind, the legs' amounts add up to exactly `total` (priceAddOns' ceiled
+ * breakdown): the one leg holding a kind takes it whole; otherwise the last
+ * leg takes the rounding remainder.
+ */
+export async function addOnsByLeg(
+  scope: { userId: string; workspaceId: string },
+  legResultIndexes: string[][],
+  passengerLists: unknown[],
+  total: { seat: number; meal: number; baggage: number },
+): Promise<Array<{ seat: number; meal: number; baggage: number; amount: number }>> {
+  const kinds = ["seat", "meal", "baggage"] as const;
+  const zero = () => ({ seat: 0, meal: 0, baggage: 0, amount: 0 });
+  const out = legResultIndexes.map(zero);
+  if (!legResultIndexes.length || kinds.every((k) => !(Number(total[k]) > 0))) return out;
+
+  const chosen = new Map<string, SsrPriceItem>();
+  for (const list of passengerLists) {
+    if (!Array.isArray(list)) continue;
+    list.forEach((pax: AnyObj, i: number) => {
+      for (const it of priceItemsOf(pax)) chosen.set(`${i}|${itemKey(it)}`, it);
+    });
+  }
+  const snaps = (await SBTSsrSnapshot.find({
+    userId: scope.userId, workspaceId: scope.workspaceId, resultIndex: { $in: legResultIndexes.flat() },
+  }).lean()) as AnyObj[];
+  const legPrice = legResultIndexes.map(() => new Map<string, number>());
+  for (const s of snaps) {
+    const li = legResultIndexes.findIndex((ris) => ris.includes(String(s.resultIndex)));
+    if (li < 0) continue;
+    for (const it of (s.items || []) as SsrPriceItem[]) {
+      const k = itemKey(it);
+      legPrice[li].set(k, Math.max(legPrice[li].get(k) ?? 0, Number(it.price) || 0));
+    }
+  }
+  const raw = legResultIndexes.map(() => ({ seat: 0, meal: 0, baggage: 0 }));
+  for (const it of chosen.values()) {
+    const li = legPrice.findIndex((m) => m.has(itemKey(it)));
+    if (li >= 0) raw[li][it.kind] += legPrice[li].get(itemKey(it)) || 0;
+  }
+  for (const k of kinds) {
+    const t = Math.max(0, Math.round(Number(total[k]) || 0));
+    if (!t) continue;
+    const holders = raw.map((r, i) => (r[k] > 0 ? i : -1)).filter((i) => i >= 0);
+    if (holders.length <= 1) { out[holders[0] ?? 0][k] = t; continue; }
+    let given = 0;
+    holders.forEach((li, n) => {
+      const v = n === holders.length - 1 ? t - given : Math.min(t - given, Math.ceil(raw[li][k]));
+      out[li][k] = v;
+      given += v;
+    });
+  }
+  for (const o of out) o.amount = o.seat + o.meal + o.baggage;
+  return out;
+}
+
 /* ───────────────────────── quote pricing ───────────────────────── */
 
 export async function loadScopedQuote(scope: { userId: string; workspaceId: string }, quoteId: unknown, product: Product) {
@@ -795,17 +853,26 @@ function settleOnResponse(res: Response, settle: (statusCode: number, body: AnyO
   };
 }
 
-/** The ResultIndexes a flight request will actually ticket. Only /ticket-lcc
- *  books a split return's second leg; a GDS /book books its own ResultIndex. */
-function ticketedResultIndexes(b: AnyObj, kind: string): string[] {
-  const out = [String(b.ResultIndex ?? "")];
-  if (kind === "flight-ticket-lcc" && b.isReturn && !b.isSpecialReturn && b.returnResultIndex) out.push(String(b.returnResultIndex));
-  return out.filter(Boolean);
+/** The ResultIndexes a direct flight request tickets: its own. A split round
+ *  trip never reaches here (isDirectSplitReturn). */
+function ticketedResultIndexes(b: AnyObj): string[] {
+  return [String(b.ResultIndex ?? "")].filter(Boolean);
 }
+
+/** A split round trip (two fares) sent to a direct route (/book, /ticket-lcc).
+ *  Those routes book one leg; a round trip is booked through checkout, which
+ *  books and tickets both legs on their own PNRs (services/sbtFulfil.ts). */
+export function isDirectSplitReturn(b: AnyObj | undefined): boolean {
+  return !!b && b.isReturn === true && b.isSpecialReturn !== true && !!b.returnResultIndex;
+}
+export const RETURN_USE_CHECKOUT_BODY = {
+  error: "Round trips are booked through checkout, so both flights are ticketed. Please book this trip from flight search.",
+  code: "RETURN_USE_CHECKOUT",
+};
 
 /** Every leg paid for must be booked (PNR 986KPR, 11 Dec 2026). */
 const PRICED_LEG_NOT_BOOKED = refuse(400, "PRICED_LEG_NOT_BOOKED",
-  "This return can't be booked online yet. Book two one-way flights, or contact the travel desk.");
+  "Every flight you pay for must be booked in the same checkout. Please book from flight search, or contact the travel desk.");
 
 const PAYMENT_REQUIRED = refuse(402, "PAYMENT_REQUIRED", "Payment is required before this booking can be confirmed");
 
@@ -881,7 +948,9 @@ export function paymentGate(kind: GateKind) {
         claim = row ? { ok: true, row: row as AnyObj } : PAYMENT_REQUIRED;
         onFail = "BACK_TO_BOOKED";
       } else if (kind === "flight-ticket-lcc" || kind === "flight-book") {
-        const ris = ticketedResultIndexes(b, kind);
+        // Refused before any money moves: these routes would book one leg.
+        if (isDirectSplitReturn(b)) return res.status(400).json(RETURN_USE_CHECKOUT_BODY);
+        const ris = ticketedResultIndexes(b);
         const lists = [b.Passengers, b.returnPassengers];
         const mc = await multiCityRefusal(req);
         if (mc) return send(res, mc);

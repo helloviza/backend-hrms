@@ -26,6 +26,8 @@ export interface ISBTBooking extends Document {
   multiCityGroupId?: string;
   legIndex?: number;
   legCount?: number;
+  /** "RETURN": one direction of a round trip booked as two legs (legIndex 0 = outbound). */
+  tripType?: string;
   // Internal test data — excluded from invoices, analytics, reconciliation and
   // customer history (scripts/mark-sbt-test-data.ts).
   isTest?: boolean;
@@ -163,6 +165,7 @@ const SBTBookingSchema = new Schema(
     multiCityGroupId: { type: String, index: true },
     legIndex: { type: Number },
     legCount: { type: Number },
+    tripType: { type: String },
     isTest: { type: Boolean, default: false, index: true },
     // TEST-mode booking (services/houseSbt.ts): the supplier was never called.
     // Only these cancel / reissue / release as a simulation; an older isTest

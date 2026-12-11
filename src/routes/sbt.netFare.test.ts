@@ -370,8 +370,9 @@ describe("flight booking: the server supplies the net, the browser's is ignored"
     const calls = tbo.ticketLCC.mock.calls.map((x: any[]) => x[0]);
     expect(calls.find((p: any) => p.ResultIndex === "RI-1").Passengers[0].Fare.OfferedFare).toBe(NET_FARE.OfferedFare);
     expect(calls.find((p: any) => p.ResultIndex === "RI-2").Passengers[0].Fare.OfferedFare).toBe(IB_FARE.OfferedFare);
-    const b: any = await col("sbtbookings").findOne({});
-    expect(b.netAmount).toBe(NET_FARE.OfferedFare + IB_FARE.OfferedFare);
+    // One booking per direction, each with its own net.
+    const [b0, b1] = (await col("sbtbookings").find({}).sort({ legIndex: 1 }).toArray()) as any[];
+    expect([b0.netAmount, b1.netAmount]).toEqual([NET_FARE.OfferedFare, IB_FARE.OfferedFare]);
   });
 
   it("GDS checkout: Book is sent the stored net; Book and Ticket replies carry no fares", async () => {
