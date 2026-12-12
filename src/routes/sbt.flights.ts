@@ -444,6 +444,51 @@ router.get("/logs/:traceId/:filename", requirePlatformAdmin, async (req: any, re
   }
 });
 
+/** One one-way TBO search (JourneyType 1): its flights and its own TraceId. */
+type OneWayLeg = { results: any[]; traceId: string; error?: string };
+type OneWayPayload = Parameters<typeof searchFlights>[0];
+async function searchOneWayLeg(payload: OneWayPayload): Promise<OneWayLeg> {
+  try {
+    const result: any = await searchFlights({ ...payload, JourneyType: 1 });
+    const tboStatus = result?.Response?.ResponseStatus ?? result?.Response?.Status;
+    if (tboStatus !== undefined && tboStatus !== 1) {
+      const errMsg = result?.Response?.Error?.ErrorMessage || "Unknown TBO error";
+      return { results: [] as any[], traceId: "", error: errMsg };
+    }
+    const rawResults = result?.Response?.Results ?? [];
+    const flights: any[] = Array.isArray(rawResults)
+      ? rawResults.flatMap((item: any) => (Array.isArray(item) ? item : [item]))
+      : [];
+    return { results: flights, traceId: result?.Response?.TraceId ?? "" };
+  } catch (err: any) {
+    return { results: [] as any[], traceId: "", error: err.message || "Search failed" };
+  }
+}
+
+/**
+ * Parallel one-way searches, one per leg, each with its OWN TraceId — used by
+ * multi-city and by domestic round trips (two one-ways: TBO ends a TraceId
+ * once a booking is made on it, so a return must never share the outbound's;
+ * incident 2026-12-12, docs/audits/round-trip-traceid-expiry.md). A leg that
+ * failed or came back empty is retried once after 2 s.
+ */
+async function searchOneWayLegs(payloads: OneWayPayload[]): Promise<OneWayLeg[]> {
+  const legResults = await Promise.all(payloads.map(searchOneWayLeg));
+  const failedIndexes = legResults
+    .map((r, i) => (r.error || r.results.length === 0) ? i : -1)
+    .filter((i) => i !== -1);
+  if (failedIndexes.length > 0) {
+    await new Promise<void>((r) => setTimeout(r, 2000));
+    const retries = await Promise.all(failedIndexes.map((i) => searchOneWayLeg(payloads[i])));
+    for (let j = 0; j < failedIndexes.length; j++) legResults[failedIndexes[j]] = retries[j];
+  }
+  return legResults;
+}
+
+/** Results shaped [[outbound…], [return…]] — TBO's split (domestic) return. */
+const isSplitReturnResults = (results: unknown) =>
+  Array.isArray(results) && results.length >= 2 && Array.isArray(results[0]) && Array.isArray(results[1]);
+
 // POST /api/sbt/flights/search-multi-city
 // Fires N parallel one-way searches (one per leg) and returns per-leg results + traceIds
 router.post("/search-multi-city", requireSBT, requireFlightAccess, async (req: any, res: any) => {
@@ -465,46 +510,7 @@ router.post("/search-multi-city", requireSBT, requireFlightAccess, async (req: a
       cabinClass: leg.FlightCabinClass ?? leg.cabinClass,
     }));
 
-    const searchLeg = async (payload: typeof tboPayloads[number]) => {
-      try {
-        const result: any = await searchFlights(payload);
-        const tboStatus = result?.Response?.ResponseStatus ?? result?.Response?.Status;
-        if (tboStatus !== undefined && tboStatus !== 1) {
-          const errMsg = result?.Response?.Error?.ErrorMessage || "Unknown TBO error";
-          return { results: [] as any[], traceId: "", error: errMsg };
-        }
-        const rawResults = result?.Response?.Results ?? [];
-        const flights: any[] = Array.isArray(rawResults)
-          ? rawResults.flatMap((item: any) => (Array.isArray(item) ? item : [item]))
-          : [];
-        return {
-          results: flights,
-          traceId: result?.Response?.TraceId ?? "",
-        };
-      } catch (err: any) {
-        return { results: [] as any[], traceId: "", error: err.message || "Search failed" };
-      }
-    };
-
-    const legResults = await Promise.all(tboPayloads.map(searchLeg));
-
-    // Single retry for any leg that failed or returned 0 results
-    const failedIndexes = legResults
-      .map((r, i) => (r.error || r.results.length === 0) ? i : -1)
-      .filter((i) => i !== -1);
-
-    if (failedIndexes.length > 0) {
-      const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-      await delay(2000);
-
-      const retries = await Promise.all(
-        failedIndexes.map((i) => searchLeg(tboPayloads[i]))
-      );
-
-      for (let j = 0; j < failedIndexes.length; j++) {
-        legResults[failedIndexes[j]] = retries[j];
-      }
-    }
+    const legResults = await searchOneWayLegs(tboPayloads);
 
     // Multi-city is Travel Desk only for self-service: remember these traces so
     // a booking on them is recognised without trusting the browser.
@@ -612,6 +618,56 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
     const resolvedSources = Sources ?? null;
     const tboSearchPayload = { ...rest, JourneyType: jt as 1 | 2 | 4 | 5, Sources: resolvedSources };
     console.log('[TBO SEARCH PAYLOAD]', JSON.stringify({ SearchType: tboSearchPayload.SearchType, Pnr: tboSearchPayload.Pnr, Bookingid: tboSearchPayload.Bookingid, BookingId: tboSearchPayload.BookingId }, null, 2));
+
+    // ── Round trip = two one-ways (booking pages that send splitReturn) ──
+    // A split return's two flights must sit on DIFFERENT TraceIds: TBO ends a
+    // TraceId once a booking is made on it, so the return of a shared-TraceId
+    // round trip was lost (incident 2026-12-12). Domestic routes: one one-way
+    // search per direction, in parallel, each with its own TraceId (the
+    // multi-city per-leg search). Other routes keep JourneyType 2 — an
+    // international return is one combined fare and one ticket; should TBO
+    // still answer with split lists, the return list is replaced by its own
+    // one-way search. Response: Results [[outbound], [return]], TraceId (the
+    // outbound's) and ReturnTraceId (the return's).
+    if (jt === 2 && req.body?.splitReturn === true && rest.returnDate && tboSearchPayload.SearchType == null) {
+      const routeMargins = await flightRouteMargins(req.workspaceObjectId);
+      const leg = (origin: string, destination: string, departDate: string): OneWayPayload => ({
+        origin, destination, departDate,
+        adults: rest.adults, children: rest.children, infants: rest.infants,
+        cabinClass: rest.cabinClass, Sources: resolvedSources,
+      });
+      const outboundLeg = leg(rest.origin, rest.destination, rest.departDate);
+      const returnLeg = leg(rest.destination, rest.origin, rest.returnDate);
+      const domestic = !isInternationalRoute([rest.origin, rest.destination])
+        || (String(rest.originCountry || "").toUpperCase() === "IN" && String(rest.destCountry || "").toUpperCase() === "IN");
+      if (domestic) {
+        const [ob, ib] = await searchOneWayLegs([outboundLeg, returnLeg]);
+        if (!ob.traceId && !ib.traceId) {
+          sbtLogger.error("Round-trip one-way searches failed", { obError: ob.error, ibError: ib.error });
+          return res.status(502).json({ error: "Flight search failed. Please try different dates or contact Plumtrips support." });
+        }
+        return res.json(sellingFlightResults({ Response: {
+          ResponseStatus: 1, TraceId: ob.traceId, ReturnTraceId: ib.traceId,
+          Results: [ob.results, ib.results],
+          ...(ob.error || ib.error ? { LegErrors: [ob.error || "", ib.error || ""] } : {}),
+        } }, routeMargins));
+      }
+      const rt: any = await searchFlights(tboSearchPayload);
+      if (isSplitReturnResults(rt?.Response?.Results)) {
+        const ib = await searchOneWayLeg(returnLeg);
+        rt.Response.Results = [rt.Response.Results[0], ib.results];
+        rt.Response.ReturnTraceId = ib.traceId;
+        if (ib.error) rt.Response.LegErrors = ["", ib.error];
+      }
+      const rtStatus = rt?.Response?.ResponseStatus ?? rt?.Response?.Status;
+      const rtHasResults = Array.isArray(rt?.Response?.Results) && rt.Response.Results.length > 0;
+      if (rtStatus !== undefined && rtStatus !== 1 && !rtHasResults) {
+        sbtLogger.error("TBO search failed", { errCode: rt?.Response?.Error?.ErrorCode ?? "unknown", errMsg: rt?.Response?.Error?.ErrorMessage });
+        return res.status(502).json({ error: "Flight search failed. Please try different dates or contact Plumtrips support.", tboStatus: rtStatus });
+      }
+      return res.json(sellingFlightResults(rt, routeMargins));
+    }
+
     const result: any = await searchFlights(tboSearchPayload);
 
     // Temporary logging for Advance Search debugging

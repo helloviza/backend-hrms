@@ -57,6 +57,7 @@ vi.mock("../jobs/static-data-refresh.js", () => ({
 }));
 
 const tbo = vi.hoisted(() => ({
+  searchFlights: vi.fn(),
   getFareQuote: vi.fn(),
   getSSR: vi.fn(),
   ticketLCC: vi.fn(),
@@ -195,11 +196,13 @@ beforeEach(async () => {
 
 /* ── helpers ── */
 type Air = "LCC" | "GDS";
+/** Return flights (ResultIndex IB) come from their own one-way search: T2. */
+const traceOf = (ri: string) => (ri === "IB" ? "T2" : "T1");
 async function quote(w: Who, ri: string, air: Air) {
   lccByRi[ri] = air === "LCC";
-  const fq = await as(request(app).post("/api/sbt/flights/farequote"), w).send({ TraceId: "T1", ResultIndex: ri });
+  const fq = await as(request(app).post("/api/sbt/flights/farequote"), w).send({ TraceId: traceOf(ri), ResultIndex: ri });
   expect(fq.status).toBe(200);
-  await as(request(app).post("/api/sbt/flights/ssr"), w).send({ TraceId: "T1", ResultIndex: ri });
+  await as(request(app).post("/api/sbt/flights/ssr"), w).send({ TraceId: traceOf(ri), ResultIndex: ri });
   return fq.body.Response.Results.quoteId as string;
 }
 const seat = (code: string, price: number, o: string, d: string) =>
@@ -233,7 +236,7 @@ async function roundTrip(w: Who, ob: Air, ib: Air, o: TripOpts = {}) {
     kind: ob === "LCC" ? "FLIGHT_LCC" : "FLIGHT_GDS", mode: o.mode || "official", quoteIds: [q1, q2],
     request: {
       TraceId: "T1", ResultIndex: "OB", Passengers: passengers, isLCC: ob === "LCC",
-      isReturn: true, returnResultIndex: "IB", returnTraceId: "T1", returnPassengers: passengers,
+      isReturn: true, returnResultIndex: "IB", returnTraceId: "T2", returnPassengers: passengers,
       returnIsLCC: ib === "LCC", returnAirlineCode: "AI", returnOriginCode: "BOM", returnDestinationCode: "DEL",
     },
     save: { ...obSave(o.save), returnLeg: ibSave },
@@ -493,6 +496,11 @@ describe("every airline mix books both directions on its own route", () => {
       const lccRis = tbo.ticketLCC.mock.calls.map((c: any) => c[0].ResultIndex);
       const gdsRis = tbo.bookFlight.mock.calls.map((c: any) => c[0].ResultIndex);
       expect([...lccRis, ...gdsRis].sort()).toEqual(["IB", "OB"]);
+      // …and its OWN TraceId: the return never rides on the outbound's search.
+      const traceByRi = Object.fromEntries([...tbo.ticketLCC.mock.calls, ...tbo.bookFlight.mock.calls]
+        .map((c: any) => [c[0].ResultIndex, c[0].TraceId]));
+      expect(traceByRi).toEqual({ OB: "T1", IB: "T2" });
+      expect([b0.traceId, b1.traceId]).toEqual(["T1", "T2"]);
       expect(await used(CUST_WS)).toBe(18000);
     });
   }
@@ -503,7 +511,7 @@ describe("every airline mix books both directions on its own route", () => {
     const r = await as(request(app).post("/api/sbt/flights/checkout"), WHO.employee).send({
       kind: "FLIGHT_GDS", mode: "official", quoteIds: [q1, q2],
       request: { TraceId: "T1", ResultIndex: "OB", Passengers: pax(), isReturn: true, returnResultIndex: "IB",
-        returnPassengers: pax(), returnIsLCC: false },
+        returnTraceId: "T2", returnPassengers: pax(), returnIsLCC: false },
       save: { ...obSave(), returnLeg: ibSave },
     });
     await expectBothLegs(r);
@@ -516,7 +524,7 @@ describe("every airline mix books both directions on its own route", () => {
     const r = await as(request(app).post("/api/sbt/flights/checkout"), WHO.employee).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [q1, q2],
       request: { TraceId: "T1", ResultIndex: "OB", Passengers: pax(), isReturn: true, returnResultIndex: "IB",
-        returnTraceId: "T1", returnPassengers: pax() },
+        returnTraceId: "T2", returnPassengers: pax() },
       save: obSave(),
     });
     expect(r.body.status).toBe("TICKETED");
@@ -613,7 +621,7 @@ describe("passengers", () => {
     const r = await as(request(app).post("/api/sbt/flights/checkout"), WHO.employee).send({
       kind: "FLIGHT_GDS", mode: "official", quoteIds: [q1, q2],
       request: { TraceId: "T1", ResultIndex: "OB", Passengers: pax(), isReturn: true, returnResultIndex: "IB",
-        returnPassengers: bad, returnIsLCC: false },
+        returnTraceId: "T2", returnPassengers: bad, returnIsLCC: false },
       save: { ...obSave(), returnLeg: ibSave },
     });
     expect(r.status).toBe(400);
@@ -708,7 +716,7 @@ describe("each leg sends TBO only its own add-ons", () => {
       kind: ob === "LCC" ? "FLIGHT_LCC" : "FLIGHT_GDS", mode: "official", quoteIds: [q1, q2],
       request: {
         TraceId: "T1", ResultIndex: "OB", Passengers: obPax, isLCC: ob === "LCC",
-        isReturn: true, returnResultIndex: "IB", returnTraceId: "T1", returnPassengers: ibPax,
+        isReturn: true, returnResultIndex: "IB", returnTraceId: "T2", returnPassengers: ibPax,
         returnIsLCC: ib === "LCC", returnAirlineCode: "AI", returnOriginCode: "BOM", returnDestinationCode: "DEL",
       },
       save: { ...obSave({ passengers: [{ firstName: "Kabir", lastName: "Sandbox", paxType: "adult", isLead: true }] }), returnLeg: ibSave },
@@ -807,4 +815,111 @@ describe("each leg sends TBO only its own add-ons", () => {
     expect(l2.legFlight).toMatchObject({ flightNumber: "2617", origin: "BOM", destination: "DEL" });
     expect(await used(CUST_WS)).toBe(18500);
   });
+});
+
+/* ═════════════════════ round trip = two one-way searches ═════════════════════ */
+/*
+ * TBO ends a TraceId once a booking is made on it, so a return booked on the
+ * outbound's TraceId was lost after payment (incident 2026-12-12). Each
+ * direction of a domestic round trip now comes from its own one-way search,
+ * with its own TraceId, and checkout refuses a split return on one TraceId.
+ */
+describe("round trip = two one-way searches, two TraceIds", () => {
+  const flight = (o: string, d: string) => ({
+    ResultIndex: `${o}${d}`, IsLCC: true, Source: 6,
+    Fare: { Currency: "INR", BaseFare: 4000, Tax: 1000, PublishedFare: 5000, OfferedFare: 4800 },
+    Segments: [[{ Airline: { AirlineCode: "AI", FlightNumber: "101" },
+      Origin: { Airport: { AirportCode: o, CountryCode: "" } }, Destination: { Airport: { AirportCode: d, CountryCode: "" } } }]],
+  });
+  let split = true; // what TBO answers to a JourneyType 2 search
+  beforeEach(() => {
+    split = true;
+    tbo.searchFlights.mockReset();
+    tbo.searchFlights.mockImplementation(async (p: any) => ({
+      Response: {
+        ResponseStatus: 1, TraceId: `TR-${p.origin}${p.destination}-JT${p.JourneyType}`,
+        Results: p.JourneyType === 2
+          ? (split ? [[flight(p.origin, p.destination)], [flight(p.destination, p.origin)]] : [[flight(p.origin, p.destination)]])
+          : [[flight(p.origin, p.destination)]],
+      },
+    }));
+  });
+  const search = (body: Record<string, unknown>) => as(request(app).post("/api/sbt/flights/search"), WHO.employee).send({
+    adults: 1, children: 0, infants: 0, cabinClass: 2, departDate: "2027-01-10", returnDate: "2027-01-14", ...body,
+  });
+  const calls = () => tbo.searchFlights.mock.calls.map((c: any) => `${c[0].origin}-${c[0].destination} ${c[0].departDate} JT${c[0].JourneyType}`);
+
+  it("domestic round trip: two one-way searches in parallel, each direction its own TraceId", async () => {
+    const r = await search({ origin: "DEL", destination: "BOM", JourneyType: 2, splitReturn: true, originCountry: "IN", destCountry: "IN" });
+    expect(r.status).toBe(200);
+    expect(calls().sort()).toEqual(["BOM-DEL 2027-01-14 JT1", "DEL-BOM 2027-01-10 JT1"]);
+    const res = r.body.Response;
+    expect(res.Results.map((l: any[]) => l.map((f) => f.ResultIndex))).toEqual([["DELBOM"], ["BOMDEL"]]);
+    expect(res.TraceId).toBe("TR-DELBOM-JT1");
+    expect(res.ReturnTraceId).toBe("TR-BOMDEL-JT1");
+    expect(res.TraceId).not.toBe(res.ReturnTraceId);
+    // Selling price only: no net fare reaches the browser.
+    for (const f of res.Results.flat()) {
+      expect(f.Fare.OfferedFare).toBe(f.Fare.PublishedFare);
+      expect(f.Fare._netOfferedFare).toBeUndefined();
+    }
+  });
+
+  it("an older page (no splitReturn) keeps the one JourneyType 2 search", async () => {
+    const r = await search({ origin: "DEL", destination: "BOM", JourneyType: 2 });
+    expect(r.status).toBe(200);
+    expect(calls()).toEqual(["DEL-BOM 2027-01-10 JT2"]);
+    expect(r.body.Response.ReturnTraceId).toBeUndefined();
+  });
+
+  it("international return (one combined fare) keeps JourneyType 2: one ticket, one TraceId", async () => {
+    split = false;
+    const r = await search({ origin: "DEL", destination: "DXB", JourneyType: 2, splitReturn: true, originCountry: "IN", destCountry: "AE" });
+    expect(r.status).toBe(200);
+    expect(calls()).toEqual(["DEL-DXB 2027-01-10 JT2"]);
+    expect(r.body.Response.Results).toHaveLength(1);
+    expect(r.body.Response.ReturnTraceId).toBeUndefined();
+  });
+
+  it("international return answered as two lists: the return list comes from its own one-way search", async () => {
+    const r = await search({ origin: "DEL", destination: "DXB", JourneyType: 2, splitReturn: true, originCountry: "IN", destCountry: "AE" });
+    expect(r.status).toBe(200);
+    expect(calls()).toEqual(["DEL-DXB 2027-01-10 JT2", "DXB-DEL 2027-01-14 JT1"]);
+    expect(r.body.Response.TraceId).toBe("TR-DELDXB-JT2");
+    expect(r.body.Response.ReturnTraceId).toBe("TR-DXBDEL-JT1");
+  });
+
+  it("one-way search unchanged: one JourneyType 1 search", async () => {
+    const r = await search({ origin: "DEL", destination: "BOM", JourneyType: 1, returnDate: undefined });
+    expect(r.status).toBe(200);
+    expect(calls()).toEqual(["DEL-BOM 2027-01-10 JT1"]);
+  });
+
+  it("multi-city search unchanged: one one-way search per leg", async () => {
+    const r = await as(request(app).post("/api/sbt/flights/search-multi-city"), WHO.employee).send({ legs: [
+      { Origin: "DEL", Destination: "BOM", departDate: "2027-01-10", adults: 1 },
+      { Origin: "BOM", Destination: "BLR", departDate: "2027-01-12", adults: 1 },
+    ] });
+    expect(r.status).toBe(200);
+    expect(calls().sort()).toEqual(["BOM-BLR 2027-01-12 JT1", "DEL-BOM 2027-01-10 JT1"]);
+    expect(r.body.legs.map((l: any) => l.traceId)).toEqual(["TR-DELBOM-JT1", "TR-BOMBLR-JT1"]);
+  });
+
+  for (const [label, returnTraceId] of [["the outbound's TraceId", "T1"], ["no return TraceId", undefined]] as const) {
+    it(`checkout refuses a split return on ${label}, before any money`, async () => {
+      const q1 = await quote(WHO.employee, "OB", "LCC");
+      const q2 = await quote(WHO.employee, "IB", "LCC");
+      const r = await as(request(app).post("/api/sbt/flights/checkout"), WHO.employee).send({
+        kind: "FLIGHT_LCC", mode: "official", quoteIds: [q1, q2],
+        request: { TraceId: "T1", ResultIndex: "OB", Passengers: pax(), isLCC: true, isReturn: true, returnResultIndex: "IB",
+          ...(returnTraceId ? { returnTraceId } : {}), returnPassengers: pax(), returnIsLCC: true },
+        save: { ...obSave(), returnLeg: ibSave },
+      });
+      expect(r.status).toBe(409);
+      expect(r.body.code).toBe("RETURN_SEARCH_OUTDATED");
+      expect(supplierWrites()).toBe(0);
+      expect(await used(CUST_WS)).toBe(0);
+      expect(await bookings()).toHaveLength(0);
+    });
+  }
 });

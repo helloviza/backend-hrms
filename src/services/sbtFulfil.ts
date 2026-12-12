@@ -761,6 +761,13 @@ export const isReturnTrip = (kind: string, request: AnyObj) =>
  *  Book never carries them (services/tbo.flight.service.ts bookFlight), so
  *  they would never be booked. The booking page strips them; a request that
  *  still carries them is refused. */
+/** A split round trip whose return is booked on the outbound's TraceId
+ *  (pages before the two-search round trip). */
+export const returnSharesTraceId = (request: AnyObj) =>
+  !request?.returnTraceId || String(request.returnTraceId) === String(request.TraceId ?? "");
+export const RETURN_SAME_TRACE_MESSAGE =
+  "This round trip needs a fresh search. Please refresh the page and search again — nothing has been charged.";
+
 export const GDS_ADDONS_MESSAGE =
   "Seats, meals and extra baggage can't be added to this flight online yet. Remove them to continue, or contact the travel desk.";
 const SSR_KEYS = ["SeatDynamic", "MealDynamic", "Baggage", "Meal", "Seat"];
@@ -854,6 +861,16 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       // A split round trip is booked as two legs, each on its own route and PNR
       // (splitReturnAsLegs) — for every booker and every airline mix.
       if (product === "FLIGHT" && isSplitReturn(kind, request)) {
+        // Each direction must come from its own search: TBO ends a TraceId once
+        // a booking is made on it, so a return sharing the outbound's TraceId
+        // is lost after payment (incident 2026-12-12). Pages since then search
+        // each direction separately; an older page is refused here, before money.
+        if (returnSharesTraceId(request)) {
+          sbtLogger.warn("[sbt-fulfil] checkout refused: round trip on one TraceId", {
+            userId: scope.userId, workspaceId: scope.workspaceId,
+          });
+          return res.status(409).json({ error: RETURN_SAME_TRACE_MESSAGE, code: "RETURN_SEARCH_OUTDATED" });
+        }
         let quotedReturnIsLCC: boolean | undefined;
         for (const id of Array.isArray(b.quoteIds) ? b.quoteIds : []) {
           const q = await loadScopedQuote(scope, id, "FLIGHT");

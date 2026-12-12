@@ -361,7 +361,7 @@ describe("flight booking: the server supplies the net, the browser's is ignored"
     const c = await as(request(app).post("/api/sbt/flights/checkout")).send({
       kind: "FLIGHT_LCC", mode: "personal", quoteIds: [ob.body.quoteId, ib.body.quoteId],
       request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax(), isReturn: true, returnResultIndex: "RI-2",
-        returnTraceId: "T1", returnPassengers: pax() },
+        returnTraceId: "T2", returnPassengers: pax() },
       save: saveInfo,
     });
     const done = await payCheckout(c.body);

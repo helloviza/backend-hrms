@@ -585,7 +585,7 @@ describe("returns — every leg paid for is booked, each booking carries its own
   it("GDS outbound + return sent in full → both legs booked, each on its own route and PNR (sbt.roundTrip.test.ts)", async () => {
     await col("customerworkspaces").updateOne({ _id: WS }, { $set: { "sbtOfficialBooking.creditLimit": 50000 } });
     const r = await gdsReturn(await quote("RI-1"), await quote("LEG-2"), "official",
-      { isReturn: true, returnResultIndex: "LEG-2", returnTraceId: "T1", returnPassengers: pax() });
+      { isReturn: true, returnResultIndex: "LEG-2", returnTraceId: "T2", returnPassengers: pax() });
     expect(r.body.status).toBe("TICKETED");
     expect(tbo.bookFlight).toHaveBeenCalledTimes(1); // outbound GDS
     expect(tbo.ticketLCC).toHaveBeenCalledTimes(1); // return: its quote says LCC
@@ -606,7 +606,7 @@ describe("returns — every leg paid for is booked, each booking carries its own
     const r = await as(request_(), BOOKER).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote("RI-1"), await quote("LEG-2")],
       request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax(), isReturn: true,
-        returnResultIndex: "LEG-2", returnTraceId: "T1", returnPassengers: pax() },
+        returnResultIndex: "LEG-2", returnTraceId: "T2", returnPassengers: pax() },
       save: saveInfo,
     });
     expect(r.status).toBe(200);
@@ -630,7 +630,7 @@ describe("returns — every leg paid for is booked, each booking carries its own
     const r = await as(request_(), BOOKER).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote("RI-1"), await quote("LEG-2")],
       request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax(), isReturn: true,
-        returnResultIndex: "LEG-2", returnTraceId: "T1", returnPassengers: pax() },
+        returnResultIndex: "LEG-2", returnTraceId: "T2", returnPassengers: pax() },
       save: saveInfo,
     });
     expect(r.body.status).toBe("TICKETED");

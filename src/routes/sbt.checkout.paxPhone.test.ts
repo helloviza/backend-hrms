@@ -275,7 +275,7 @@ describe("a bad form is refused when the checkout is created — nothing charged
     expect(name.body.error).toBe("Passenger 2: First name is required");
     const ret = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [q],
-      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [lead()], isReturn: true, returnResultIndex: "RI-2",
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [lead()], isReturn: true, returnResultIndex: "RI-2", returnTraceId: "T2",
         returnPassengers: [lead({ ContactNo: "" })] },
       save: saveInfo(1),
     });
@@ -306,7 +306,7 @@ describe("a bad form is refused when the checkout is created — nothing charged
     const ret = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER).send({
       kind: "FLIGHT_LCC", mode: "official", quoteIds: [q],
       request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: [lead({ PAN: "ABCDE1234F" })],
-        fareQuoteResults: { IsPanRequiredAtBook: true }, isReturn: true, returnResultIndex: "RI-2", returnPassengers: [lead()] },
+        fareQuoteResults: { IsPanRequiredAtBook: true }, isReturn: true, returnResultIndex: "RI-2", returnTraceId: "T2", returnPassengers: [lead()] },
       save: saveInfo(1),
     });
     expect(ret.body.code).not.toBe("PASSENGER_DETAILS_INVALID"); // return list: no fare rules
