@@ -12,7 +12,9 @@ import { sbtLogger } from "../utils/logger.js";
 import {
   flightCancelPreview, ticketSettlements, settlementState, applySettlement,
   estimateFromBands, bookingBands, bookingMiniFareRules, flagCancellation, hoursBeforeDeparture, GST_EXTRA_TEXT,
+  structuredFareRules,
 } from "../services/sbtFlightCancel.js";
+import SBTFareRuleQuote from "../models/SBTFareRuleQuote.js";
 import SBTBooking from "../models/SBTBooking.js";
 import SBTQuote from "../models/SBTQuote.js";
 import SBTPayment from "../models/SBTPayment.js";
@@ -931,6 +933,16 @@ router.post("/farerule", requireAuth, requireSBT, async (req: any, res: any) => 
       });
     }
     const result = await getFareRule(req.body);
+    // Keep the structured rules for this fare: the booking takes them at save
+    // (the Cancel preview reads them before the FareQuote's flat list).
+    const fareRules = structuredFareRules(result);
+    if (fareRules.length && req.body?.TraceId && req.body?.ResultIndex) {
+      try {
+        await SBTFareRuleQuote.create({ sourceRef: `${req.body.TraceId}:${req.body.ResultIndex}`, ...callerScope(req), fareRules });
+      } catch (frErr: any) {
+        sbtLogger.warn("[farerule] rules not kept", { traceId: req.body.TraceId, err: frErr?.message });
+      }
+    }
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1875,6 +1887,19 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
         sbtLogger.warn("[booking-save] MiniFareRules lookup failed", { traceId: b.traceId, err: mqErr?.message });
       }
     }
+    // The same fare's FareRule rules (per passenger type; read first by the
+    // Cancel preview). Read-only; a miss saves without them.
+    let fareRuleRules: unknown[] = [];
+    if (b.traceId && reconResultIndex) {
+      try {
+        const fr = await SBTFareRuleQuote.findOne({
+          sourceRef: `${b.traceId}:${reconResultIndex}`, ...callerScope(req),
+        }).sort({ createdAt: -1 }).select("fareRules").lean();
+        if (Array.isArray((fr as any)?.fareRules)) fareRuleRules = (fr as any).fareRules;
+      } catch (frErr: any) {
+        sbtLogger.warn("[booking-save] FareRule lookup failed", { traceId: b.traceId, err: frErr?.message });
+      }
+    }
 
     // Keystone: normalize the supplier net + margin onto the booking at save so the
     // flight Margin / NET-cost report columns have a DURABLE source. Today raw is a
@@ -2068,6 +2093,8 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       // the itinerary's NonRefundable (the Ticket reply carries only that one);
       // neither → unset (unknown). services/sbtTicket.ts.
       isRefundable: bookedFareRefundable(saveRaw),
+      // The FareRule reply's structured rules (services/sbtFlightCancel.ts bookingBands).
+      ...(fareRuleRules.length ? { cancelRules: { source: "FARE_RULE", fetchedAt: new Date(), fareRules: fareRuleRules, miniFareRules: [] } } : {}),
     });
 
     // Official (business wallet) spend is reserved by the payment gate before TBO

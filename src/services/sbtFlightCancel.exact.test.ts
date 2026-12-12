@@ -18,7 +18,7 @@
 import { describe, it, expect } from "vitest";
 import {
   bandsFor, bandsFromFareRules, bandsFromRuleText, ruleTextLines, bookingBands, bookingNonRefundable,
-  estimateFromBands, flightCancelPreview, withFetchedRules,
+  estimateFromBands, flightCancelPreview, withFetchedRules, structuredFareRules,
 } from "./sbtFlightCancel.js";
 import { rulesFromTboLogLines } from "./sbtFlightCancelRulesFromLog.js";
 
@@ -165,5 +165,24 @@ describe("rulesFromTboLogLines — the booking's own FareQuote / FareRule from p
     expect(rulesFromTboLogLines(LINES, base({ flightNumber: "9999" }))).toBeNull();
     expect(rulesFromTboLogLines(LINES, base({ createdAt: new Date("2026-12-12T15:00:00.000Z") }))).toBeNull();
     expect(rulesFromTboLogLines(LINES, base({ traceId: "" }))).toBeNull();
+  });
+});
+
+describe("new bookings keep the FareRule reply's rules (structuredFareRules) and they win", () => {
+  it("keeps only FareRules entries carrying structured rules, as TBO sends them", () => {
+    const reply = { Response: { ResponseStatus: 1, TraceId: "t", FareRules: [...FR_RULES, { Origin: "HYD", Destination: "BLR", FareRuleDetail: HTML_SHELL }] } };
+    expect(structuredFareRules(reply)).toEqual([{ Origin: "BLR", Destination: "HYD", Airline: "XY", FareBasisCode: "TSTCORP1", MiniFareRules: FR_RULES[0].MiniFareRules }]);
+    expect(structuredFareRules({ Response: { ResponseStatus: 1, FareRules: [{ FareRuleDetail: HTML_SHELL }] } })).toEqual([]);
+    expect(structuredFareRules(null)).toEqual([]);
+  });
+
+  it("booking with both: the FareRule rule (from 3 h) wins over the FareQuote's list (from 2 h)", async () => {
+    const b = base({ raw: { MiniFareRules: FQ_MINI }, cancelRules: { source: "FARE_RULE", fetchedAt: NOW, fareRules: structuredFareRules({ Response: { FareRules: FR_RULES } }), miniFareRules: [] } });
+    expect(bookingBands(b, "Cancellation").map((x) => [x.fromH, x.toH, x.text])).toEqual([[3, null, "Adult INR 150.00"]]);
+    expect(bookingBands(b, "Reissue").map((x) => [x.fromH, x.text])).toEqual([[3, "Adult INR 0.00"]]);
+    const p = await flightCancelPreview(b, { now: NOW, liveCharges: null, bookingDetails: async () => { throw new Error("must not be asked"); } });
+    expect(p).toMatchObject({ chargeSource: "FARE_RULES", airlineFee: 150, cancellationCharge: 177 });
+    // Without the FareRule rules the FareQuote list still prices it.
+    expect(bookingBands(base({ raw: { MiniFareRules: FQ_MINI } }), "Cancellation")[0]).toMatchObject({ fromH: 2, text: "INR 150" });
   });
 });

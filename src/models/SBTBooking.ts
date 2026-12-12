@@ -331,7 +331,7 @@ const SBTBookingSchema = new Schema(
     cancelRules: {
       type: new Schema({
         fetchedAt: { type: Date },
-        /** GET_BOOKING_DETAILS (preview read) or TBO_LOG (backfilled from the booking's own FareQuote / FareRule). */
+        /** FARE_RULE (the FareRule reply, kept at save), GET_BOOKING_DETAILS (preview read) or TBO_LOG (backfill script). */
         source: { type: String },
         miniFareRules: { type: Schema.Types.Mixed },
         fareRules: { type: Schema.Types.Mixed },

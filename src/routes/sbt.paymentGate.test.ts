@@ -55,6 +55,8 @@ vi.mock("../jobs/static-data-refresh.js", () => ({
 
 const tbo = vi.hoisted(() => ({
   getFareQuote: vi.fn(),
+  getFareRule: vi.fn(),
+  getCancellationCharges: vi.fn(async () => ({ ok: false })),
   getSSR: vi.fn(),
   ticketLCC: vi.fn(),
   getBookingDetails: vi.fn(async () => null),
@@ -70,6 +72,8 @@ vi.mock("../utils/companySettings.js", async (orig) => ({
 vi.mock("../services/tbo.flight.service.js", async (orig) => ({
   ...(await orig<any>()),
   getFareQuote: tbo.getFareQuote,
+  getFareRule: tbo.getFareRule,
+  getCancellationCharges: tbo.getCancellationCharges,
   getSSR: tbo.getSSR,
   ticketLCC: tbo.ticketLCC,
   getBookingDetails: tbo.getBookingDetails,
@@ -149,7 +153,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  for (const c of ["users", "customerworkspaces", "sbtquotes", "sbtpayments", "sbtssrsnapshots", "sbthotelbookings", "sbtbookings", "sbtmulticitytraces", "sbtwalletledgers"]) {
+  for (const c of ["users", "customerworkspaces", "sbtquotes", "sbtpayments", "sbtssrsnapshots", "sbthotelbookings", "sbtbookings", "sbtmulticitytraces", "sbtwalletledgers", "sbtfarerulequotes"]) {
     await col(c).deleteMany({});
   }
   await col("users").insertMany([
@@ -643,6 +647,53 @@ describe("booking save + cancel: the business wallet moves only by the ledger", 
     await col("sbtbookings").updateOne({ _id: fake }, { $set: { status: "CONFIRMED" } });
     await as(request(app).post(`/api/sbt/flights/bookings/${fake}/cancel`), BOOKER).send({});
     expect(await spend()).toBe(15000);
+  });
+
+  // The FareRule reply's structured rules, shaped as TBO sends them (FareRules[].MiniFareRules
+  // is an object; fictional values), next to the FareQuote's flat list.
+  const FARE_RULE_REPLY = { Response: { ResponseStatus: 1, TraceId: "T1", FareRules: [{
+    Origin: "DEL", Destination: "BOM", Airline: "6E", FareBasisCode: "TSTCORP1", FareRuleDetail: "<ul><li></li></ul><br/>", FareRestriction: null,
+    MiniFareRules: { Currency: "", Rules: [
+      { DepartureType: "BEFORE DEPARTURE", FromDuration: "PT3H", PaxPenalties: [{ AirlineFee: 150, Currency: "INR", PassengerType: 1 }], ToDuration: null, Type: 0 },
+      { DepartureType: "BEFORE DEPARTURE", FromDuration: "PT3H", PaxPenalties: [{ AirlineFee: 0, Currency: "INR", PassengerType: 1 }], ToDuration: null, Type: 1 },
+    ] },
+  }] } };
+  const FQ_MINI = [[
+    { CFARExcludedDetails: null, JourneyPoints: "DEL-BOM", Type: "Cancellation", From: "2", To: "", Unit: "HOURS", Details: "INR 3500", OnlineReissueAllowed: false, OnlineRefundAllowed: false },
+    { CFARExcludedDetails: null, JourneyPoints: "DEL-BOM", Type: "Cancellation", From: "0", To: "2", Unit: "Hours", Details: "100%", OnlineReissueAllowed: false, OnlineRefundAllowed: false },
+  ]];
+  const saveWithRules = async (fareRuleUser: mongoose.Types.ObjectId) => {
+    tbo.getFareRule.mockResolvedValueOnce(FARE_RULE_REPLY);
+    const fr = await as(request(app).post("/api/sbt/flights/farerule"), fareRuleUser).send({ TraceId: "T1", ResultIndex: "RI-1" });
+    expect(fr.status).toBe(200);
+    expect(fr.body).toEqual(FARE_RULE_REPLY); // passed through untouched
+    tbo.getFareQuote.mockImplementationOnce(async (body: any) => ({ Response: { ResponseStatus: 1, TraceId: body.TraceId,
+      Results: { ResultIndex: body.ResultIndex, IsLCC: true, MiniFareRules: FQ_MINI, Fare: { PublishedFare: 11999.5, OfferedFare: 11500, Currency: "INR" } } } }));
+    const q = await quoteFlight();
+    expect((await ticket(BOOKER, { paymentMode: "official", quoteIds: [q] })).status).toBe(200);
+    const saved = await as(request(app).post("/api/sbt/flights/bookings/save"), BOOKER)
+      .send({ ...FLIGHT, departureTime: "2027-03-01T06:00:00", passengers: [{ title: "Mr", firstName: "Test", lastName: "Pax", paxType: "adult", isLead: true }], traceId: "T1", resultIndex: "RI-1", pnr: "ABC123", bookingId: "777001", ticketingStatus: "TICKETED" });
+    expect(saved.status).toBe(200);
+    return col("sbtbookings").findOne({ pnr: "ABC123" }) as Promise<any>;
+  };
+
+  it("a new booking keeps the FareRule reply's rules as well as the FareQuote's; the FareRule ones win in the preview", async () => {
+    const b = await saveWithRules(BOOKER);
+    expect(b.cancelRules).toMatchObject({ source: "FARE_RULE", miniFareRules: [] });
+    expect(b.cancelRules.fareRules).toEqual([{ Origin: "DEL", Destination: "BOM", Airline: "6E", FareBasisCode: "TSTCORP1", MiniFareRules: FARE_RULE_REPLY.Response.FareRules[0].MiniFareRules }]);
+    expect(b.raw.MiniFareRules).toEqual(FQ_MINI); // the FareQuote's list is kept too
+    tbo.getBookingDetails.mockClear(); // the ticket step reads it; the preview must not
+    const p = await as(request(app).get(`/api/sbt/flights/bookings/${b._id}/cancel-preview`), BOOKER);
+    expect(p.status).toBe(200);
+    // ₹150 a head (FareRule), not the FareQuote's ₹3,500 — + 18% GST.
+    expect(p.body).toMatchObject({ chargeSource: "FARE_RULES", airlineFee: 150, airlineFeeGst: 27, cancellationCharge: 177 });
+    expect(tbo.getBookingDetails).not.toHaveBeenCalled(); // rules on the booking: TBO is not asked
+  });
+
+  it("another user's FareRule read is not taken; a booking without one keeps only the FareQuote's list", async () => {
+    const b = await saveWithRules(OTHER);
+    expect(b.cancelRules).toBeUndefined();
+    expect(b.raw.MiniFareRules).toEqual(FQ_MINI);
   });
 });
 

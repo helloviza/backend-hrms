@@ -246,24 +246,39 @@ export function bandsFromFareRuleTexts(fareRules: unknown, type: "Cancellation" 
   return out;
 }
 
+/** A FareRule reply's FareRules[] reduced to the entries that carry structured
+ *  rules (route, airline, fare basis and MiniFareRules) — what a booking keeps. */
+export function structuredFareRules(reply: unknown): AnyObj[] {
+  const r = (reply as AnyObj)?.Response ?? reply;
+  const list = Array.isArray(r?.FareRules) ? r.FareRules : [];
+  return (list as AnyObj[])
+    .filter((x) => bandsFromFareRules([x], "Cancellation").length || bandsFromFareRules([x], "Reissue").length)
+    .map((x) => ({
+      Origin: x.Origin, Destination: x.Destination, Airline: x.Airline, FareBasisCode: x.FareBasisCode,
+      MiniFareRules: x.MiniFareRules ?? x.MiniFarRules,
+    }));
+}
+
 function itineraryOf(raw: AnyObj): AnyObj {
   return raw?.Response?.Response?.FlightItinerary ?? raw?.Response?.FlightItinerary ?? raw?.FlightItinerary ?? {};
 }
 
-/** Every fare-rule band the booking carries, of one Type: its MiniFareRules
- *  (FareQuote, saved since this change), the Ticket reply's, the structured
- *  FareRules, then whatever GetBookingDetails gave (cancelRules). */
+/** Every fare-rule band the booking carries, of one Type: structured FareRules
+ *  first (the FareRule reply kept at save in cancelRules, the Ticket reply's,
+ *  GetBookingDetails'), then the flat MiniFareRules (FareQuote, kept at save),
+ *  then rules written out as a text table. */
 export function bookingBands(booking: AnyObj, type: "Cancellation" | "Reissue"): Band[] {
   const raw = booking?.raw ?? {};
   const fi = itineraryOf(raw);
   const sources: Array<() => Band[]> = [
-    () => bandsFor(raw?.MiniFareRules, type),
-    () => bandsFor(fi?.MiniFareRules, type),
+    // Structured rules first — the FareRule reply's (kept at save, or read
+    // later), a fee per passenger type and the windows TBO's booking page shows —
+    // then the FareQuote's flat list.
+    () => bandsFromFareRules(booking?.cancelRules?.fareRules, type),
     () => bandsFromFareRules(booking?.cancelPolicies, type),
     () => bandsFromFareRules(fi?.FareRules, type),
-    // Kept rules: the FareRule reply's (per passenger type, what TBO's booking
-    // page shows) before the FareQuote's flat list.
-    () => bandsFromFareRules(booking?.cancelRules?.fareRules, type),
+    () => bandsFor(raw?.MiniFareRules, type),
+    () => bandsFor(fi?.MiniFareRules, type),
     () => bandsFor(booking?.cancelRules?.miniFareRules, type),
     // The same rules written as a text / HTML table (FareRuleDetail).
     () => bandsFromFareRuleTexts(booking?.cancelPolicies, type),
