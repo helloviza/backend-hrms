@@ -593,11 +593,14 @@ export async function creditOfficial(
  * browser. No OFFICIAL row or nothing left on the ledger → credits nothing.
  * A row shared by several bookings (multi-city legs) gives back at most this
  * booking's server-set share.
+ * opts.maxAmount: credit no more than this — a flight cancellation credits the
+ * refund TBO settled (services/sbtFlightCancel.ts), not the whole fare.
  */
 export async function creditCancelledBooking(
   product: Product,
   booking: AnyObj,
   actorUserId?: string,
+  opts: { maxAmount?: number } = {},
 ): Promise<{ credited: number; paymentRowId?: string }> {
   const id = String(booking?._id ?? "");
   const wsId = String(booking?.workspaceId ?? "");
@@ -613,7 +616,8 @@ export async function creditCancelledBooking(
   const moves = (await SBTWalletLedger.find({ paymentId: String(row._id) }).select("type amount").lean()) as AnyObj[];
   const remaining = moves.reduce((sum, m) => sum + (m.type === "DEBIT" ? 1 : -1) * (Number(m.amount) || 0), 0);
   const shared = Array.isArray(row.bookingDocIds) && row.bookingDocIds.length > 1;
-  const amount = Math.round(Math.min(remaining, shared ? Number(booking.totalFare) || 0 : remaining) * 100) / 100;
+  const cap = typeof opts.maxAmount === "number" && Number.isFinite(opts.maxAmount) ? Math.max(0, opts.maxAmount) : Infinity;
+  const amount = Math.round(Math.min(remaining, shared ? Number(booking.totalFare) || 0 : remaining, cap) * 100) / 100;
   if (!(amount > 0)) return { credited: 0, paymentRowId: String(row._id) };
   const ok = await creditOfficial(row.workspaceId, amount, row.monthKey, {
     key: `cancel:${id}`, reason: "CANCELLATION", paymentId: String(row._id), bookingDocId: id, product, actorUserId,

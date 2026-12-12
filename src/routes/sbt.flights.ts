@@ -9,6 +9,10 @@ import { requirePlatformAdmin } from "../middleware/requirePlatformAdmin.js";
 import { requireWorkspace } from "../middleware/requireWorkspace.js";
 import { getActiveMembership } from "../services/activeMembership.js";
 import { sbtLogger } from "../utils/logger.js";
+import {
+  flightCancelPreview, ticketSettlements, settlementState, applySettlement,
+  estimateFromBands, bookingBands, bookingMiniFareRules, flagCancellation, hoursBeforeDeparture, GST_EXTRA_TEXT,
+} from "../services/sbtFlightCancel.js";
 import SBTBooking from "../models/SBTBooking.js";
 import SBTQuote from "../models/SBTQuote.js";
 import SBTPayment from "../models/SBTPayment.js";
@@ -849,6 +853,10 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
           isMultiCity: fqIsMultiCity,
           supplierReissueCharges:
             Number(rawFare.SupplierReissueCharges || fareResults?.FareBreakdown?.[0]?.SupplierReissueCharges) || 0,
+          // Cancellation / reissue bands: TBO's Ticket reply has none, so the
+          // booking takes them from here at save (services/sbtFlightCancel.ts).
+          ...(Array.isArray(fareResults?.MiniFareRules) && fareResults.MiniFareRules.length
+            ? { miniFareRules: fareResults.MiniFareRules } : {}),
           netFare: rawFare,
           netFareBreakdown: Array.isArray(fareResults?.FareBreakdown) ? fareResults.FareBreakdown : [],
           // Whether GST details may / must go to TBO (applyQuoteGst at Book / Ticket).
@@ -1854,6 +1862,20 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       chargedTotal: typeof b.totalFare === "number" ? b.totalFare : undefined,
     });
 
+    // The fare's cancellation / reissue bands from the caller's FareQuote of it
+    // (TBO's Ticket reply carries none). Read-only; a miss saves without them.
+    let quoteMiniFareRules: unknown[] = [];
+    if (b.traceId && reconResultIndex) {
+      try {
+        const mq = await SBTQuote.findOne({
+          product: "FLIGHT", sourceRef: `${b.traceId}:${reconResultIndex}`, ...callerScope(req),
+        }).sort({ createdAt: -1 }).select("miniFareRules").lean();
+        if (Array.isArray((mq as any)?.miniFareRules)) quoteMiniFareRules = (mq as any).miniFareRules;
+      } catch (mqErr: any) {
+        sbtLogger.warn("[booking-save] MiniFareRules lookup failed", { traceId: b.traceId, err: mqErr?.message });
+      }
+    }
+
     // Keystone: normalize the supplier net + margin onto the booking at save so the
     // flight Margin / NET-cost report columns have a DURABLE source. Today raw is a
     // Mixed blob (needs parsing) and the SBTQuote snapshot self-expires at 60 min —
@@ -2028,9 +2050,11 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
         const fi = r?.Response?.Response?.FlightItinerary
           ?? r?.Response?.FlightItinerary
           ?? {};
+        const own = fi.MiniFareRules ?? r?.MiniFareRules;
         return {
           ...r,
-          MiniFareRules: fi.MiniFareRules ?? r?.MiniFareRules ?? [],
+          // TBO sometimes sends one all-blank placeholder rule: use the quote's then.
+          MiniFareRules: bookingMiniFareRules({ raw: { MiniFareRules: own } }).length ? own : quoteMiniFareRules,
           OnlineReissueAllowed: fi.OnlineReissueAllowed ?? r?.OnlineReissueAllowed,
         };
       })(),
@@ -2383,62 +2407,25 @@ router.get("/bookings/:id/cancel-preview", requireAuth, requireSBT, async (req: 
     if (!booking) return res.status(404).json({ error: "Booking not found" });
     if (booking.status === "CANCELLED") return res.status(400).json({ error: "Already cancelled" });
 
-    const isPast = booking.departureTime
-      ? new Date(booking.departureTime) < new Date()
-      : false;
+    // Departure read in its airport's own time zone (services/sbtFlightCancel.ts).
+    const hoursLeft = hoursBeforeDeparture(booking.departureTime, (booking as any).origin, new Date());
+    const isPast = hoursLeft != null
+      ? hoursLeft <= 0
+      : booking.departureTime ? new Date(booking.departureTime) < new Date() : false;
 
     if (isPast) {
       return res.json({ canCancel: false, reason: "Flight has already departed" });
     }
 
-    // Read fare rules from the stored raw TBO response
-    const raw = booking.raw as any;
-    const fareRules: any[] =
-      (booking as any).cancelPolicies?.length
-        ? (booking as any).cancelPolicies
-        : raw?.Response?.Response?.FlightItinerary?.FareRules
-          ?? raw?.Response?.FlightItinerary?.FareRules
-          ?? [];
-
+    // TBO's live charge, else the stored fare-rule band, else no number
+    // (services/sbtFlightCancel.ts). Never a fixed estimate.
     const totalFare = booking.totalFare || 0;
-    let cancellationCharge = 0;
-    let isRefundable = true;
-    let policyText = "";
-
-    const fareRuleText = fareRules
-      .map((r: any) => r.FareRuleDetail || "")
-      .join(" ")
-      .toUpperCase();
-
-    if (
-      fareRuleText.includes("NON REFUNDABLE") ||
-      fareRuleText.includes("NON-REFUNDABLE") ||
-      fareRuleText.includes("NO REFUND") ||
-      (booking as any).isRefundable === false
-    ) {
-      isRefundable = false;
-      cancellationCharge = totalFare;
-      policyText = "This fare is non-refundable";
-    } else {
-      const isLCC = booking.isLCC || false;
-      cancellationCharge = isLCC
-        ? Math.min(3000, totalFare)
-        : Math.round(totalFare * 0.1);
-      isRefundable = true;
-      policyText = isLCC
-        ? "LCC cancellation charges apply (approx)"
-        : "Cancellation charges as per fare rules";
-    }
-
-    const refundAmount = Math.max(0, totalFare - cancellationCharge);
+    const preview = await flightCancelPreview(booking as any);
 
     return res.json({
       canCancel: true,
-      isRefundable,
-      cancellationCharge,
-      refundAmount,
+      ...preview,
       totalFare,
-      policyText,
       isPast,
       currency: booking.currency || "INR",
       ticketingStatus: booking.ticketingStatus,
@@ -2482,24 +2469,23 @@ router.post("/bookings/:id/cancel", requireSBT, async (req: any, res: any) => {
         });
       }
 
-      // For GDS/NDC flights, fetch live cancellation charges from supplier first
-      let tboRefundAmount: number | undefined;
-      let tboCancellationCharge: number | undefined;
+      // GDS/NDC: TBO requires GetCancellationCharges before the request. Its
+      // figure is a quote — kept for reference, never settled on.
+      let quotedCharge: number | null = null;
       if (!doc.isLCC) {
         try {
           const chargesResult = await getCancellationCharges({
             BookingId: Number(doc.bookingId),
           });
-          if (chargesResult.ok) {
-            tboRefundAmount = chargesResult.refundAmount;
-            tboCancellationCharge = chargesResult.cancellationCharge;
-          } else {
-            sbtLogger.warn("[CancelFlight] GetCancellationCharges failed — using local estimate", {
+          if (chargesResult.ok && Number.isFinite(Number(chargesResult.cancellationCharge))) {
+            quotedCharge = Number(chargesResult.cancellationCharge);
+          } else if (!chargesResult.ok) {
+            sbtLogger.warn("[CancelFlight] GetCancellationCharges failed", {
               bookingId: doc._id, error: chargesResult.error,
             });
           }
         } catch (chargesErr: any) {
-          sbtLogger.warn("[CancelFlight] GetCancellationCharges threw — using local estimate", {
+          sbtLogger.warn("[CancelFlight] GetCancellationCharges threw", {
             bookingId: doc._id, error: chargesErr?.message,
           });
         }
@@ -2539,92 +2525,76 @@ router.post("/bookings/:id/cancel", requireSBT, async (req: any, res: any) => {
         });
       }
 
-      const crInfo = cancelResult?.Response?.TicketCRInfo?.[0];
-      if (crInfo?.ChangeRequestId) {
-        (doc as any).changeRequestId = String(crInfo.ChangeRequestId);
-      }
-      if (typeof crInfo?.CancellationCharge === "number") tboCancellationCharge = crInfo.CancellationCharge;
-      if (typeof crInfo?.RefundedAmount === "number") tboRefundAmount = crInfo.RefundedAmount;
+      const tickets = ticketSettlements(cancelResult?.Response?.TicketCRInfo);
+      const firstCr = tickets.find((t) => Number(t.changeRequestId) > 0)?.changeRequestId;
+      if (firstCr) (doc as any).changeRequestId = String(firstCr);
 
       sbtLogger.info("[CancelFlight] SendChangeRequest success", {
-        bookingId: doc._id, pnr: doc.pnr, changeRequestId: crInfo?.ChangeRequestId,
+        bookingId: doc._id, pnr: doc.pnr, changeRequestIds: tickets.map((t) => t.changeRequestId),
       });
 
-      // Resolve final charge/refund (supplier values take precedence over local estimate)
-      const finalCharge = tboCancellationCharge ?? (() => {
-        const raw = doc.raw as any;
-        const fareRules: any[] =
-          (doc as any).cancelPolicies?.length
-            ? (doc as any).cancelPolicies
-            : raw?.Response?.Response?.FlightItinerary?.FareRules
-              ?? raw?.Response?.FlightItinerary?.FareRules
-              ?? [];
-        const fareRuleText = fareRules.map((r: any) => r.FareRuleDetail || "").join(" ").toUpperCase();
-        const nonRefundable =
-          fareRuleText.includes("NON REFUNDABLE") ||
-          fareRuleText.includes("NON-REFUNDABLE") ||
-          fareRuleText.includes("NO REFUND") ||
-          (doc as any).isRefundable === false;
-        return nonRefundable
-          ? totalFare
-          : doc.isLCC
-            ? Math.min(3000, totalFare)
-            : Math.round(totalFare * 0.1);
-      })();
-      const finalRefund = tboRefundAmount ?? Math.max(0, totalFare - finalCharge);
-
+      // The refund is what TBO settles (services/sbtFlightCancel.ts): settled
+      // now if TBO completed every ticket in this reply, else PENDING until
+      // GetChangeRequestStatus says so (jobs/sbt-flight-cancel-sweep.ts).
+      // Nothing is credited on an estimate.
+      const state = settlementState(tickets);
       doc.status = "CANCELLED";
       doc.cancelledAt = new Date();
-      (doc as any).cancellationCharge = finalCharge;
-      (doc as any).refundedAmount = finalRefund;
+      (doc as any).cancellationCharge = undefined;
+      (doc as any).refundedAmount = undefined;
+      (doc as any).cancellation = {
+        refundStatus: state === "SETTLED" ? "PENDING" : state,
+        requestedAt: new Date(),
+        quotedCharge,
+        tickets,
+        checkCount: 0,
+        ...(state === "REJECTED" ? { note: "TBO rejected the cancellation request" } : {}),
+        ...(state === "NEEDS_OPS" ? { note: "TBO sent no change request id to follow" } : {}),
+      };
       await doc.save();
+      if (state === "SETTLED") {
+        await applySettlement(doc._id, tickets, String(req.user?._id ?? req.user?.id ?? ""));
+      } else if (state !== "PENDING") {
+        await flagCancellation(doc.toObject(), state, state === "REJECTED" ? "TBO rejected the cancellation request" : "TBO sent no change request id to follow");
+      }
     } else {
       sbtLogger.info("[CancelFlight] Skipping supplier call — not ticketed or missing PNR", {
         bookingId: doc._id, ticketingStatus: doc.ticketingStatus, pnr: doc.pnr,
       });
 
-      // Compute cancellation charge locally for non-ticketed bookings
-      const raw = doc.raw as any;
-      const fareRules: any[] =
-        (doc as any).cancelPolicies?.length
-          ? (doc as any).cancelPolicies
-          : raw?.Response?.Response?.FlightItinerary?.FareRules
-            ?? raw?.Response?.FlightItinerary?.FareRules
-            ?? [];
-      const fareRuleText = fareRules.map((r: any) => r.FareRuleDetail || "").join(" ").toUpperCase();
-      const nonRefundable =
-        fareRuleText.includes("NON REFUNDABLE") ||
-        fareRuleText.includes("NON-REFUNDABLE") ||
-        fareRuleText.includes("NO REFUND") ||
-        (doc as any).isRefundable === false;
-      const charge = nonRefundable
-        ? totalFare
-        : doc.isLCC
-          ? Math.min(3000, totalFare)
-          : Math.round(totalFare * 0.1);
-
+      // No ticket was issued, so no airline charge: nothing is deducted (this
+      // used to record the same fixed estimate as the preview).
       doc.status = "CANCELLED";
       doc.cancelledAt = new Date();
-      (doc as any).cancellationCharge = charge;
-      (doc as any).refundedAmount = Math.max(0, totalFare - charge);
+      (doc as any).cancellationCharge = 0;
+      (doc as any).refundedAmount = totalFare;
+      (doc as any).cancellation = {
+        refundStatus: "SETTLED", requestedAt: new Date(), settledAt: new Date(),
+        supplierCharge: 0, serviceTaxOnRAF: 0, plumtripsFee: 0, serviceFee: 0, airlineCharge: 0, farePaid: totalFare, refundDue: totalFare, tickets: [],
+        note: "not ticketed — no supplier cancellation",
+      };
       await doc.save();
-    }
 
-    // Give the business-wallet spend back — only what the server reserved for this
-    // booking on the ledger (an earlier month's counter was already reset), never
-    // the booking's own totalFare/paymentMode. Once per booking.
-    if ((doc as any).workspaceId) {
-      try {
-        const { credited, paymentRowId } = await creditCancelledBooking("FLIGHT", doc.toObject(), String(req.user?._id ?? req.user?.id ?? ""));
-        sbtLogger.info("[OfficialBooking] Spend reversed on cancellation", {
-          bookingId: doc._id, credited, paymentRowId, workspaceId: (doc as any).workspaceId,
-        });
-      } catch (err) {
-        sbtLogger.error("[OfficialBooking] Failed to reverse spend on cancellation", { bookingId: doc._id, error: err });
+      // Give the business-wallet spend back — only what the server reserved for this
+      // booking on the ledger (an earlier month's counter was already reset), never
+      // the booking's own totalFare/paymentMode. Once per booking.
+      if ((doc as any).workspaceId) {
+        try {
+          const { credited, paymentRowId } = await creditCancelledBooking("FLIGHT", doc.toObject(), String(req.user?._id ?? req.user?.id ?? ""));
+          await SBTBooking.updateOne({ _id: doc._id }, { $set: {
+            "cancellation.credited": credited, "cancellation.payoutMode": paymentRowId ? "WALLET" : "MANUAL",
+          } });
+          sbtLogger.info("[OfficialBooking] Spend reversed on cancellation", {
+            bookingId: doc._id, credited, paymentRowId, workspaceId: (doc as any).workspaceId,
+          });
+        } catch (err) {
+          sbtLogger.error("[OfficialBooking] Failed to reverse spend on cancellation", { bookingId: doc._id, error: err });
+        }
       }
     }
 
-    res.json({ ok: true, booking: customerFlightBooking(doc) });
+    const fresh = await SBTBooking.findById(doc._id).lean();
+    res.json({ ok: true, booking: customerFlightBooking(fresh ?? doc) });
   } catch (err: any) {
     sbtLogger.error("Booking cancel failed", { userId: req.user?.id, bookingId: req.params.id, error: err.message });
     res.status(500).json({ error: err.message });
@@ -2641,11 +2611,7 @@ router.get("/bookings/:id/reissue-charges", requireAuth, async (req: any, res: a
     if (!booking) return res.status(404).json({ error: "Booking not found" });
     if (!booking.isLCC) return res.status(400).json({ error: "Reissue is only supported for LCC bookings" });
 
-    const raw = booking.raw as any;
-    const miniFareRules: any[][] =
-      raw?.Response?.Response?.FlightItinerary?.MiniFareRules
-      ?? raw?.Response?.FlightItinerary?.MiniFareRules
-      ?? [];
+    const miniFareRules: any[] = bookingMiniFareRules(booking as any);
 
     const reissueRules = miniFareRules
       .flat()
@@ -3021,19 +2987,16 @@ router.get("/bookings/:id/reissue-preview", requireAuth, requireSBT, async (req:
     const booking = await SBTBooking.findOne({ _id: req.params.id, userId }).lean();
     if (!booking) return res.status(404).json({ error: "Booking not found" });
 
-    const raw = booking.raw as any;
-    const miniFareRules: any[][] =
-      raw?.Response?.Response?.FlightItinerary?.MiniFareRules
-      ?? raw?.Response?.FlightItinerary?.MiniFareRules
-      ?? [];
-    const reissueRules = miniFareRules
-      .flat()
-      .filter((r: any) => r?.Type?.toLowerCase()?.includes("reissue") || r?.Type?.toLowerCase()?.includes("date change"));
-
-    const reissueCharges = reissueRules.reduce(
-      (sum: number, r: any) => sum + Number(r?.StructuredFare?.Amount ?? r?.Amount ?? 0),
-      0,
-    );
+    // The fare-rule reissue band for the time left before departure (the same
+    // reading as the Cancel preview, services/sbtFlightCancel.ts). The amount
+    // actually charged is TBO's SupplierReissueCharges on the new flight's
+    // FareQuote (reissueFareDifference); this is only the rule. Before this it
+    // summed fields TBO never sends, so it was always 0.
+    const est = estimateFromBands({
+      bands: bookingBands(booking as any, "Reissue"), origin: (booking as any).origin,
+      departureTime: booking.departureTime, passengers: (booking as any).passengers, now: new Date(),
+    });
+    const reissueCharges = est.kind === "AMOUNT" ? est.charge : null;
 
     return res.json({
       originalBooking: {
@@ -3050,6 +3013,11 @@ router.get("/bookings/:id/reissue-preview", requireAuth, requireSBT, async (req:
         passengers: booking.passengers,
       },
       reissueCharges,
+      reissueAllowed: est.kind !== "NOT_ALLOWED",
+      reissueChargesNote: est.kind === "AMOUNT"
+        ? `Airline change fee as per fare rule ${GST_EXTRA_TEXT}, plus any fare difference.`
+        : "Change fee as per airline fare rules; confirmed with the new fare.",
+      ...("ruleText" in est && est.ruleText ? { ruleText: est.ruleText } : {}),
     });
   } catch (err: any) {
     sbtLogger.error("Reissue-preview failed", { bookingId: req.params.id, error: err.message });

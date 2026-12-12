@@ -152,12 +152,12 @@ const FLIGHT_BOOKING_BASE = process.env.TBO_FLIGHT_BOOKING_BASE_URL || FLIGHT_BA
 
 const TIMEOUT = Number(process.env.TBO_HTTP_TIMEOUT_MS || 300_000);
 
-async function post(path: string, body: object, _retried = false, base = FLIGHT_BASE): Promise<unknown> {
+async function post(path: string, body: object, _retried = false, base = FLIGHT_BASE, timeoutMs = TIMEOUT): Promise<unknown> {
   const method = path.replace(/^\//, ""); // "/FareQuote" → "FareQuote"
   const traceId = (body as any)?.TraceId || undefined;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const start = Date.now();
   try {
     const res = await fetch(`${base}${path}`, {
@@ -189,7 +189,7 @@ async function post(path: string, body: object, _retried = false, base = FLIGHT_
       clearTBOToken();
       const freshToken = await getTBOToken({ forceRefresh: true });
       const retryBody = { ...body, TokenId: freshToken };
-      return post(path, retryBody, true, base);
+      return post(path, retryBody, true, base, timeoutMs);
     }
 
     return json;
@@ -1492,14 +1492,24 @@ export async function cancelFlight(params: {
   return post("/SendChangeRequest", payload, false, FLIGHT_BOOKING_BASE);
 }
 
+/**
+ * TBO GetCancellationCharges — a read-only quote of what a full cancellation
+ * would cost right now (TBO documents it for 6E / SG / G8, and as mandatory
+ * before cancelling a GDS / NDC booking). It cancels nothing. RefundAmount is
+ * against what Plumtrips paid TBO (net), so customer figures use
+ * CancellationCharge only (services/sbtFlightCancel.ts).
+ * timeoutMs: the Cancel preview waits seconds, never the 300 s booking timeout.
+ */
 export async function getCancellationCharges(params: {
   BookingId: number;
   RequestType?: number;
   BookingMode?: number;
+  timeoutMs?: number;
 }): Promise<{
   ok: boolean;
   refundAmount?: number;
   cancellationCharge?: number;
+  currency?: string;
   remarks?: string;
   raw: unknown;
   error?: { code: number; message: string };
@@ -1511,7 +1521,7 @@ export async function getCancellationCharges(params: {
     RequestType: params.RequestType ?? 1,
     BookingId: Number(params.BookingId),
     BookingMode: params.BookingMode ?? 5,
-  }, false, FLIGHT_BOOKING_BASE) as any;
+  }, false, FLIGHT_BOOKING_BASE, params.timeoutMs ?? TIMEOUT) as any;
 
   const status = raw?.Response?.ResponseStatus;
   if (status !== 1) {
@@ -1523,9 +1533,26 @@ export async function getCancellationCharges(params: {
     ok: true,
     refundAmount: raw?.Response?.RefundAmount,
     cancellationCharge: raw?.Response?.CancellationCharge,
+    currency: raw?.Response?.Currency,
     remarks: raw?.Response?.Remarks,
     raw,
   };
+}
+
+/**
+ * TBO GetChangeRequestStatus — read-only: where a SendChangeRequest stands and,
+ * once TBO has completed it (ChangeRequestStatus 4), the RefundedAmount,
+ * CancellationCharge and ServiceTaxOnRAF it settled. TBO fills the amounts
+ * only after a successful cancellation. One call per ChangeRequestId (one per
+ * ticket). TBO's samples show the reply with and without a Response wrapper.
+ */
+export async function getChangeRequestStatus(params: { ChangeRequestId: number; timeoutMs?: number }): Promise<any> {
+  const token = await getTBOToken();
+  return post("/GetChangeRequestStatus", {
+    EndUserIp: process.env.TBO_EndUserIp || "1.1.1.1",
+    TokenId: token,
+    ChangeRequestId: Number(params.ChangeRequestId),
+  }, false, FLIGHT_BOOKING_BASE, params.timeoutMs ?? 60_000);
 }
 
 export async function releasePNR(params: {
@@ -1542,13 +1569,13 @@ export async function releasePNR(params: {
   }, false, FLIGHT_BOOKING_BASE);
 }
 
-export async function getBookingDetails(params: { bookingId: string }) {
+export async function getBookingDetails(params: { bookingId: string; timeoutMs?: number }) {
   const token = await getTBOToken();
   return post("/GetBookingDetails", {
     EndUserIp: process.env.TBO_EndUserIp || "1.1.1.1",
     TokenId: token,
     BookingId: params.bookingId,
-  }, false, FLIGHT_BOOKING_BASE);
+  }, false, FLIGHT_BOOKING_BASE, params.timeoutMs ?? TIMEOUT);
 }
 
 export async function getBookingDetailsByPNR(params: {

@@ -421,6 +421,19 @@ export function customerFlightBooking(doc: any): AnyObj {
     });
   }
   for (const k of ["raw", "rawResponse", "bookingDetails"]) if (d[k] !== undefined) d[k] = stripFlightBookingFares(d[k]);
+  // A cancellation as the customer sees it, shown openly once settled: fare
+  // paid, airline cancellation charge, Plumtrips service fee (non-refundable),
+  // refund. Never TBO's raw per-ticket replies.
+  if (isObj(d.cancellation)) {
+    const c = d.cancellation as AnyObj;
+    d.cancellation = {
+      refundStatus: c.refundStatus,
+      ...(c.refundStatus === "SETTLED" ? {
+        farePaid: c.farePaid, airlineCharge: c.airlineCharge, serviceFee: c.serviceFee,
+        plumtripsFee: c.plumtripsFee, refundDue: c.refundDue, settledAt: c.settledAt, payoutMode: c.payoutMode,
+      } : {}),
+    };
+  }
   if (typeof d.totalFare === "number") {
     d.baseFare = round2(Math.max(0, d.totalFare - num(d.taxes) - num(d.extras)));
   }

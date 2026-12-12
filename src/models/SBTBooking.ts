@@ -117,6 +117,33 @@ export interface ISBTBooking extends Document {
   cancellationCharge?: number;
   refundedAmount?: number;
   changeRequestId?: string;
+  // Flight cancellation settled from TBO's own figures (services/sbtFlightCancel.ts).
+  // refundStatus PENDING until TBO completes every ticket's change request;
+  // cancellationCharge / refundedAmount are set only once SETTLED.
+  cancellation?: {
+    refundStatus?: "PENDING" | "SETTLED" | "REJECTED" | "NEEDS_OPS";
+    requestedAt?: Date;
+    settledAt?: Date;
+    lastCheckedAt?: Date;
+    checkCount?: number;
+    quotedCharge?: number | null; // GetCancellationCharges before the request (a quote, never settled on)
+    supplierCharge?: number; // Σ TBO CancellationCharge
+    serviceTaxOnRAF?: number; // Σ TBO ServiceTaxOnRAF
+    supplierRefunded?: number; // Σ TBO RefundedAmount (against our net — never shown to customers)
+    plumtripsFee?: number;
+    serviceFee?: number; // Plumtrips service fee, non-refundable = paid − net (our margin)
+    airlineCharge?: number; // paid − service fee − refund (what the airline / TBO kept)
+    farePaid?: number;
+    refundDue?: number; // what the customer gets back = TBO's RefundedAmount − Plumtrips fee
+    credited?: number; // business-wallet credit actually made
+    payoutMode?: "WALLET" | "MANUAL";
+    tickets?: Array<{
+      changeRequestId?: number; ticketId?: number; changeRequestStatus?: number;
+      cancellationCharge?: number; refundedAmount?: number; serviceTaxOnRAF?: number; creditNoteNo?: string;
+    }>;
+    note?: string;
+  };
+  cancelRules?: { fetchedAt?: Date; miniFareRules?: unknown; fareRules?: unknown };
   reissuedFromBookingId?: Schema.Types.ObjectId;
   isReissued?: boolean;
   originalPNR?: string;
@@ -272,6 +299,43 @@ const SBTBookingSchema = new Schema(
     cancellationCharge: { type: Number },
     refundedAmount: { type: Number },
     changeRequestId: { type: String },
+    cancellation: {
+      type: new Schema({
+        refundStatus: { type: String, enum: ["PENDING", "SETTLED", "REJECTED", "NEEDS_OPS"] },
+        requestedAt: { type: Date },
+        settledAt: { type: Date },
+        lastCheckedAt: { type: Date },
+        checkCount: { type: Number },
+        quotedCharge: { type: Number, default: undefined },
+        supplierCharge: { type: Number },
+        serviceTaxOnRAF: { type: Number },
+        supplierRefunded: { type: Number },
+        plumtripsFee: { type: Number },
+        serviceFee: { type: Number },
+        airlineCharge: { type: Number },
+        farePaid: { type: Number },
+        refundDue: { type: Number },
+        credited: { type: Number },
+        payoutMode: { type: String, enum: ["WALLET", "MANUAL"] },
+        tickets: [{
+          _id: false,
+          changeRequestId: Number, ticketId: Number, changeRequestStatus: Number,
+          cancellationCharge: Number, refundedAmount: Number, serviceTaxOnRAF: Number, creditNoteNo: String,
+        }],
+        note: { type: String },
+      }, { _id: false }),
+      default: undefined,
+    },
+    // Fare rules read from TBO GetBookingDetails for a booking saved without
+    // them (services/sbtFlightCancel.ts); fetchedAt also caches "none found".
+    cancelRules: {
+      type: new Schema({
+        fetchedAt: { type: Date },
+        miniFareRules: { type: Schema.Types.Mixed },
+        fareRules: { type: Schema.Types.Mixed },
+      }, { _id: false }),
+      default: undefined,
+    },
     reissuedFromBookingId: { type: Schema.Types.ObjectId, ref: "SBTBooking" },
     isReissued: { type: Boolean, default: false },
     originalPNR: { type: String, default: "" },

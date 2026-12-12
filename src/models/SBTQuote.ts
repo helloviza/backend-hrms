@@ -31,6 +31,9 @@ export interface ISBTQuote extends Document {
   isLCC?: boolean;
   // FLIGHT — TBO's SupplierReissueCharges on this quote (reissue fare difference).
   supplierReissueCharges?: number;
+  // FLIGHT — TBO's FareQuote MiniFareRules (cancellation / reissue bands), kept
+  // so the booking can carry them: TBO's Ticket reply has none.
+  miniFareRules?: unknown[];
   // FLIGHT — TBO's FareQuote Fare and FareBreakdown, untouched (pre-margin).
   netFare?: Record<string, unknown> | null;
   netFareBreakdown?: Array<Record<string, unknown>>;
@@ -75,6 +78,7 @@ const SBTQuoteSchema = new Schema<ISBTQuote>({
   isMultiCity: { type: Boolean },
   isLCC: { type: Boolean },
   supplierReissueCharges: { type: Number },
+  miniFareRules: { type: Schema.Types.Mixed, default: undefined },
   netFare: { type: Schema.Types.Mixed, default: undefined },
   netFareBreakdown: { type: Schema.Types.Mixed, default: undefined },
   gstAllowed: { type: Boolean },

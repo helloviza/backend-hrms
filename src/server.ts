@@ -1524,6 +1524,10 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
         const { startSbtCheckoutSweepCron } = await import("./jobs/sbt-checkout-sweep.js");
         startSbtCheckoutSweepCron();
 
+        // SBT flight cancellations: settle refunds from TBO's figures once TBO completes (every 15 min)
+        const { startSbtFlightCancelSweepCron } = await import("./jobs/sbt-flight-cancel-sweep.js");
+        startSbtFlightCancelSweepCron();
+
         // SBT → Manual Booking link backstop (every 10 min; no-op while the switch is off)
         const { startSbtManualLinkSweepCron } = await import("./jobs/sbt-manual-link-sweep.js");
         startSbtManualLinkSweepCron();
