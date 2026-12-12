@@ -46,6 +46,8 @@ export interface ISBTQuote extends Document {
   tds?: number;
   isPublishedFare?: boolean;
   cancelPolicies?: Array<Record<string, unknown>>;
+  // HOTEL — TBO's PreBook room IsRefundable: true / false, null when not stated.
+  isRefundable?: boolean | null;
   // The margin that priced this quote (services/sbtMargin.ts marginRecord):
   // percent, DEFAULT / OVERRIDE / OFF, the override row, the defaults version,
   // domestic or international (server-decided), and selling − the net it was
@@ -83,6 +85,7 @@ const SBTQuoteSchema = new Schema<ISBTQuote>({
   tds: { type: Number },
   isPublishedFare: { type: Boolean },
   cancelPolicies: { type: Schema.Types.Mixed, default: undefined },
+  isRefundable: { type: Boolean, default: undefined },
   marginPct: { type: Number },
   marginSource: { type: String, enum: ["DEFAULT", "OVERRIDE", "OFF"] },
   marginOverrideId: { type: String, default: undefined },

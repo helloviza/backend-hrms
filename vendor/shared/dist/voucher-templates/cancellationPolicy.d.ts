@@ -63,6 +63,14 @@ export declare function buildCancellationChips(policies: CancelPolicy[] | undefi
     currencyFallback?: string;
 }): CancellationChip[];
 /**
+ * Refundability as TBO's cancellation tiers state it — three states:
+ *   true  — some tier costs less than the full price (free, or a % below 100);
+ *   false — every tier charges 100% (TBO's way of saying non-refundable);
+ *   null  — no tier we can read, or only fixed-amount charges (whether a fixed
+ *           amount is the full price is not stated) — never guessed.
+ */
+export declare function cancelPoliciesRefundable(policies: CancelPolicy[] | undefined | null): boolean | null;
+/**
  * Compact one-liner for tight spaces (room cards, summary boxes).
  * Returns the first (most permissive) chip plus an isRefundable flag
  * based on whether any free tier exists.

@@ -250,6 +250,28 @@ export function buildCancellationChips(policies, opts) {
     return chips;
 }
 /**
+ * Refundability as TBO's cancellation tiers state it — three states:
+ *   true  — some tier costs less than the full price (free, or a % below 100);
+ *   false — every tier charges 100% (TBO's way of saying non-refundable);
+ *   null  — no tier we can read, or only fixed-amount charges (whether a fixed
+ *           amount is the full price is not stated) — never guessed.
+ */
+export function cancelPoliciesRefundable(policies) {
+    if (!Array.isArray(policies))
+        return null;
+    const tiers = policies.filter((p) => p && p.CancellationCharge !== undefined && p.CancellationCharge !== null && p.CancellationCharge !== "" &&
+        Number.isFinite(Number(p.CancellationCharge)));
+    if (tiers.length === 0)
+        return null;
+    if (tiers.some((p) => Number(p.CancellationCharge) === 0))
+        return true;
+    if (tiers.some((p) => isPercentageType(p.ChargeType) && Number(p.CancellationCharge) < 100))
+        return true;
+    if (tiers.every((p) => isPercentageType(p.ChargeType) && Number(p.CancellationCharge) >= 100))
+        return false;
+    return null;
+}
+/**
  * Compact one-liner for tight spaces (room cards, summary boxes).
  * Returns the first (most permissive) chip plus an isRefundable flag
  * based on whether any free tier exists.

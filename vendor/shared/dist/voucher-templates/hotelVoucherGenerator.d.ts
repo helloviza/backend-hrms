@@ -75,6 +75,12 @@ export interface HotelVoucherParams {
      * state (cancellation wording, fixed policy lines, ID labels, section names).
      */
     source?: "sbt" | "extracted";
+    /**
+     * SBT bookings: refundability of the booked rate, three-state — true / false
+     * from TBO's room data, null (or absent) when TBO did not state it. Only
+     * false prints "Non-refundable"; unknown never reads as refundable.
+     */
+    refundable?: boolean | null;
     /** Hotel phone as printed on the source voucher; rendered under the address. */
     hotelPhone?: string | null;
     /** Stay facts as stated on the source; each part prints only when present. */
@@ -122,7 +128,11 @@ export interface CancellationLine {
  * The Cancellation Policy section's lines — the one place they are worked
  * out. generateHotelVoucherHTML renders these, and the voucher page's Summary
  * shows the same lines (backend voucherDisplayDates), so the two can't differ.
- * null when the voucher prints no Cancellation Policy section at all.
+ * Every voucher now prints the section (the return type keeps null for callers).
  */
-export declare function cancellationPolicyLines(p: Pick<HotelVoucherParams, "cancelPolicies" | "checkOut" | "cancellationDeadline" | "source">): CancellationLine[] | null;
+export declare function cancellationPolicyLines(p: Pick<HotelVoucherParams, "cancelPolicies" | "checkOut" | "cancellationDeadline" | "source" | "refundable">): CancellationLine[] | null;
+/** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
+export declare const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
+/** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */
+export declare const HOTEL_POLICY_UNSTATED_TEXT = "Cancellation as per hotel policy";
 export declare function generateHotelVoucherHTML(params: HotelVoucherParams): Promise<string>;

@@ -130,14 +130,17 @@ describe("hotel template — cancellation wording by source", () => {
     expect(html).not.toContain("Minimum age");
   });
 
-  it("SBT keeps its existing fallback and min-age line", async () => {
+  // SBT: a tier that can never apply (after check-out) is no statement — no
+  // promise either way (was "Free cancellation available"), min-age line kept.
+  it("SBT with no usable tier prints no promise and keeps the min-age line", async () => {
     const params = {
       ...adaptHotel(hotel(), { createdAt: "2026-10-14T08:00:00Z" }),
       source: "sbt" as const,
       cancelPolicies: [{ FromDate: "01-01-2030 00:00:00", ChargeType: "Percentage", CancellationCharge: 100 }],
     };
     const html = await generateHotelVoucherHTML(params);
-    expect(html).toContain("Free cancellation available");
+    expect(html).toContain("Cancellation as per hotel policy");
+    expect(html).not.toMatch(/free cancellation/i);
     expect(html).toContain("Minimum age");
   });
 });

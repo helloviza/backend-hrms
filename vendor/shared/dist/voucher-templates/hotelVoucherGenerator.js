@@ -178,15 +178,25 @@ export function parseAdditionalConditions(raw) {
  * The Cancellation Policy section's lines — the one place they are worked
  * out. generateHotelVoucherHTML renders these, and the voucher page's Summary
  * shows the same lines (backend voucherDisplayDates), so the two can't differ.
- * null when the voucher prints no Cancellation Policy section at all.
+ * Every voucher now prints the section (the return type keeps null for callers).
  */
 export function cancellationPolicyLines(p) {
     const isExtracted = p.source === "extracted";
-    const cancelPolicies = p.cancelPolicies;
-    if (!(cancelPolicies.length > 0 || isExtracted))
-        return null;
+    const cancelPolicies = Array.isArray(p.cancelPolicies) ? p.cancelPolicies : [];
+    // Our own (SBT) booking: "Non-refundable" only when TBO said so; TBO's tiers
+    // when it gave them ("Free cancellation until <date>" only from a free tier
+    // with a dated end); otherwise no promise either way.
+    if (!isExtracted) {
+        if (p.refundable === false)
+            return [{ text: HOTEL_NON_REFUNDABLE_TEXT, tone: "danger", kind: "chip" }];
+        const sbtChips = buildCancellationChips(cancelPolicies, { checkOut: p.checkOut });
+        if (sbtChips.length > 0)
+            return sbtChips.map((c) => ({ text: c.label, tone: c.tone, kind: "chip" }));
+        return [{ text: HOTEL_POLICY_UNSTATED_TEXT, tone: "info", kind: "info" }];
+    }
+    // Extracted (/admin/vouchers): the document's own tiers and deadline.
     const chips = buildCancellationChips(cancelPolicies, { checkOut: p.checkOut });
-    const deadlineStated = isExtracted ? (p.cancellationDeadline?.stated || "").trim() : "";
+    const deadlineStated = (p.cancellationDeadline?.stated || "").trim();
     // A date-only deadline ends free cancellation at the start of that day; the
     // generic chip would print the second before ("until 20 Jun 2026 23:59").
     const chipLabel = (c) => deadlineStated && p.cancellationDeadline?.dateOnly && c.isFree && c.label.startsWith("Free cancellation until ")
@@ -196,19 +206,20 @@ export function cancellationPolicyLines(p) {
         return chips.map((c) => ({ text: chipLabel(c), tone: c.tone, kind: "chip" }));
     // Extracted vouchers always state their cancellation position; when the
     // document gave none, the honest line is "ask the supplier", never "free".
-    if (isExtracted) {
-        return [
-            {
-                text: deadlineStated
-                    ? `Cancellation deadline: ${deadlineStated}. Charges may apply after this, as per supplier policy.`
-                    : "As per supplier policy — contact support",
-                tone: "info",
-                kind: "info",
-            },
-        ];
-    }
-    return [{ text: "Free cancellation available", tone: "success", kind: "chip" }];
+    return [
+        {
+            text: deadlineStated
+                ? `Cancellation deadline: ${deadlineStated}. Charges may apply after this, as per supplier policy.`
+                : "As per supplier policy — contact support",
+            tone: "info",
+            kind: "info",
+        },
+    ];
 }
+/** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
+export const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
+/** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */
+export const HOTEL_POLICY_UNSTATED_TEXT = "Cancellation as per hotel policy";
 export async function generateHotelVoucherHTML(params) {
     // Defensive guard — protects against direct-URL bypass where a user could load
     // the voucher page before the booking has been reconciled with the hotel.
@@ -354,7 +365,7 @@ export async function generateHotelVoucherHTML(params) {
         : "";
     const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent((hotelName || "") + " " + (hotelAddress || ""))}`;
     const qrDataUrl = await generateQRDataUrl(mapsUrl);
-    const cancelLines = cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source });
+    const cancelLines = cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source, refundable: params.refundable });
     const cancelLineHtml = (l) => {
         const palette = TONE_PALETTE[l.tone];
         const icon = l.kind === "chip" ? `${chipIcon(l.tone)} ` : "";

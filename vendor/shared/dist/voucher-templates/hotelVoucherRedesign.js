@@ -470,7 +470,7 @@ export async function generateHotelVoucherRedesignHTML(params, opts = {}) {
     ].filter(Boolean);
     const infoRow = infoBoxes.length ? `<div class="row">${infoBoxes.join("")}</div>` : "";
     /* 8 — cancellation policy | as stated on your booking */
-    const cancelLines = (cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source }) ?? []).filter((l) => !mentionsSupplier(l.text));
+    const cancelLines = (cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source, refundable: params.refundable }) ?? []).filter((l) => !mentionsSupplier(l.text));
     const policyTexts = cancelLines.map((l) => l.text);
     const stated = notes.cancellation.filter((l) => !repeatsCancellationPolicy(l, policyTexts));
     const cancelBox = cancelLines.length

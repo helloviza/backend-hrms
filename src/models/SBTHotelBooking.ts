@@ -50,7 +50,12 @@ export interface ISBTHotelBooking extends Document {
   tds?: number;
   agentCommission?: number;
   currency: string;
-  isRefundable: boolean;
+  // Three-state: true / false as TBO stated it, null when it did not
+  // (services/sbtHotelRefund.ts). Read it through hotelBookingRefundable().
+  isRefundable: boolean | null;
+  // Set by /book since the refund-status fix: isRefundable was read from TBO's
+  // room data on the server. Older bookings hold the browser's guess instead.
+  refundableFromTbo?: boolean;
   cancelPolicies: unknown[];
   status: "CONFIRMED" | "CANCELLED" | "FAILED" | "PENDING" | "CANCEL_PENDING" | "HELD" | "EXPIRED" | "CLOSED" | "ORPHAN_CLEANED";
   isHeld?: boolean;
@@ -190,7 +195,8 @@ const SBTHotelBookingSchema = new Schema(
     tds: { type: Number, default: 0 },
     agentCommission: { type: Number, default: 0 },
     currency: { type: String, default: "INR" },
-    isRefundable: { type: Boolean, default: false },
+    isRefundable: { type: Boolean, default: null },
+    refundableFromTbo: { type: Boolean },
     cancelPolicies: { type: [Schema.Types.Mixed], default: [] },
     status: {
       type: String,

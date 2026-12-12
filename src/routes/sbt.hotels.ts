@@ -82,6 +82,7 @@ import {
   getCheckoutHandler,
 } from "../services/sbtFulfil.js";
 import { TBO_URLS } from "../config/tboUrls.js";
+import { hotelBookingRefundable, hotelCancelNow, tboRoomRefundable } from "../services/sbtHotelRefund.js";
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
 
 // TBO cert Item 31 — TBO recommends ≥120s before calling GetBookingDetail.
@@ -1023,6 +1024,8 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
         tds,
         isPublishedFare,
         cancelPolicies,
+        // TBO's own word on refundability (null = not stated); /book stamps it on the booking.
+        isRefundable,
         // Which margin priced it; the amount is selling − the room total it was applied to.
         ...marginRecord(prebookMargin, displayTotalFare - Number(prebookTotalFare || 0)),
       });
@@ -1553,7 +1556,13 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
           checkIn: "",
           checkOut: "",
           totalFare: 0,
-          isRefundable: req.body.isRefundable !== false,
+          // Refund status from TBO's PreBook room (the server quote) — never the
+          // browser's flag; unknown stays null (services/sbtHotelRefund.ts).
+          isRefundable: tboRoomRefundable({
+            IsRefundable: bookQuote.isRefundable,
+            CancelPolicies: bookQuote.cancelPolicies,
+          }),
+          refundableFromTbo: true,
           currency: "INR",
           guests: [],
           rooms: 1,
@@ -2737,7 +2746,8 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       cancellationPolicyText:
         typeof b.cancellationPolicyText === "string" ? b.cancellationPolicyText : null,
       currency: b.currency || "INR",
-      isRefundable: b.isRefundable ?? false,
+      // Only kept when /book left no server value (withServerPolicies); unknown stays null.
+      isRefundable: typeof b.isRefundable === "boolean" ? b.isRefundable : null,
       cancelPolicies: b.cancelPolicies || [],
       status: b.isHeld ? "HELD" : (b.status || "CONFIRMED"),
       failureReason: b.failureReason || "",
@@ -2776,6 +2786,8 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
     const withServerPolicies = (existing: any) => {
       const data: Record<string, unknown> = { ..._bookingData };
       if (Array.isArray(existing?.cancelPolicies) && existing.cancelPolicies.length) delete data.cancelPolicies;
+      // /book read the refund status from TBO; the browser's copy never replaces it.
+      if (existing?.refundableFromTbo === true) delete data.isRefundable;
       return data;
     };
     if (b_cref) {
@@ -2799,7 +2811,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       try {
         if (hasRealBookingId) {
           const existingById = await SBTHotelBooking.findOne({ bookingId: String(_bookingData.bookingId), ...ownScope })
-            .select("cancelPolicies").lean();
+            .select("cancelPolicies refundableFromTbo").lean();
           doc = await SBTHotelBooking.findOneAndUpdate(
             { bookingId: String(_bookingData.bookingId), ...ownScope },
             { $set: { ...(b_cref ? { clientReferenceId: b_cref } : {}), ...withServerPolicies(existingById) } },
@@ -3195,56 +3207,13 @@ router.get("/bookings/:id/cancel-preview", requireSBT, async (req: any, res: any
     const booking = await SBTHotelBooking.findOne({ _id: req.params.id, userId });
     if (!booking) return res.status(404).json({ error: "Booking not found" });
 
-    const today = new Date();
-    const totalFare = booking.totalFare || 0;
-    const policies = (booking.cancelPolicies || []) as any[];
-
-    let cancellationCharge = 0;
-    let chargePercent = 0;
-    let isFreeCancel = true;
-    let policyApplied = "Free cancellation";
-
-    // Find the latest policy whose FromDate is on or before today
-    const sortedPolicies = [...policies].sort(
-      (a, b) => (parseTBODate(b.FromDate)?.getTime() ?? 0) - (parseTBODate(a.FromDate)?.getTime() ?? 0)
-    );
-
-    let applicablePolicy: any = null;
-    for (const policy of sortedPolicies) {
-      const fd = parseTBODate(policy.FromDate);
-      if (fd !== null && fd <= today) {
-        applicablePolicy = policy;
-        break;
-      }
-    }
-
-    if (applicablePolicy) {
-      if (!applicablePolicy.CancellationCharge || applicablePolicy.CancellationCharge === 0) {
-        isFreeCancel = true;
-        cancellationCharge = 0;
-        policyApplied = "Free cancellation — no charges apply";
-      } else if (applicablePolicy.ChargeType === "Percentage") {
-        chargePercent = applicablePolicy.CancellationCharge;
-        cancellationCharge = Math.round((chargePercent / 100) * totalFare);
-        isFreeCancel = false;
-        policyApplied = `${chargePercent}% cancellation charge applies from ${(parseTBODate(applicablePolicy.FromDate) ?? new Date()).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}`;
-      } else {
-        // Fixed charge
-        cancellationCharge = applicablePolicy.CancellationCharge;
-        isFreeCancel = cancellationCharge === 0;
-        policyApplied = `Fixed charge of ₹${cancellationCharge.toLocaleString("en-IN")} applies`;
-      }
-    }
-
-    const refundAmount = Math.max(0, totalFare - cancellationCharge);
+    // The terms that apply now, from the booking's TBO tiers and refund status —
+    // the same rule as the voucher (services/sbtHotelRefund.ts). No tier covering
+    // now → "as per hotel policy", never "free"; no figure is guessed.
+    const terms = hotelCancelNow(booking.toObject());
 
     return res.json({
-      cancellationCharge,
-      refundAmount,
-      totalFare,
-      chargePercent,
-      isFreeCancel,
-      policyApplied,
+      ...terms,
       isHeld: booking.isHeld || false,
     });
   } catch (err: unknown) {
@@ -3494,7 +3463,7 @@ router.get("/bookings/:id/voucher-summary", requireAuth, async (req: any, res: a
         totalFare: booking.totalFare,
         displayAmount: booking.displayAmount,
         currency: booking.currency,
-        isRefundable: booking.isRefundable,
+        isRefundable: hotelBookingRefundable(booking),
         cancelPolicies: policiesWithoutAmounts(booking.cancelPolicies, Number(booking.netAmount) || Number(booking.totalFare) || 0),
         status: booking.status,
         paymentStatus: booking.paymentStatus,

@@ -18,6 +18,7 @@ import { applyMargin, applyMarginWithFloor } from "../utils/margin.js";
 import { pctForFlight, type RouteMargins } from "./sbtMargin.js";
 import { callerScope, loadScopedQuote, FARE_EXPIRED, type Refusal } from "./sbtPaymentGate.js";
 import { sbtLogger } from "../utils/logger.js";
+import { hotelBookingRefundable } from "./sbtHotelRefund.js";
 
 type AnyObj = Record<string, any>;
 
@@ -432,5 +433,8 @@ export function customerHotelBooking(doc: any): AnyObj {
   const d = toPlain(doc);
   const out: AnyObj = stripHotelCost({ ...d });
   if (Array.isArray(d.cancelPolicies)) out.cancelPolicies = policiesWithoutAmounts(d.cancelPolicies, num(d.netAmount) || num(d.totalFare));
+  // Refund status as TBO stated it (true / false / null) — older bookings' stored flag was a guess.
+  out.isRefundable = hotelBookingRefundable(d);
+  delete out.refundableFromTbo;
   return out;
 }

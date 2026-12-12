@@ -12,6 +12,8 @@
 // customer paths. totalFare / displayAmount are the customer-facing sell
 // price (what the traveller is charged) — NOT supplier cost.
 
+import { hotelBookingRefundable } from "../services/sbtHotelRefund.js";
+
 function reduceUser(doc: any): { userId: string; _user: { name: string; email: string } } {
   const pop = doc.userId && typeof doc.userId === "object" ? doc.userId : null;
   const userId = pop ? String(pop._id) : String(doc.userId || "");
@@ -86,7 +88,7 @@ export function toCustomerSafeHotel(doc: any) {
     mealType: doc.mealType,
     status: doc.status,
     paymentMode: doc.paymentMode,
-    isRefundable: doc.isRefundable,
+    isRefundable: hotelBookingRefundable(doc),
     // customer-facing sell price only — never netAmount/marginAmount/agentCommission/tds/recommendedSellingRate
     totalFare: doc.totalFare,
     displayAmount: doc.displayAmount,
