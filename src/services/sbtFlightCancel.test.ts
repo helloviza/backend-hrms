@@ -133,12 +133,13 @@ describe("serviceFeeOf — our margin, non-refundable", () => {
 });
 
 describe("flightCancelPreview — live charge, else fare rules, else no number", () => {
-  it("corporate fare ₹99: fare rule, + GST and fees, the service fee shown, never ₹3,000", async () => {
+  it("corporate fare ₹99: ₹99 + GST (₹116.82) deducted, the refund worked out from it, never ₹3,000", async () => {
     const p = await flightCancelPreview(booking(), { now: NOW, liveCharges: async () => ({ ok: false }), bookingDetails: null });
     expect(p).toMatchObject({
-      chargeSource: "FARE_RULES", farePaid: 10805, cancellationCharge: 99, serviceFee: 67.42, serviceFeeLabel: SERVICE_FEE_LABEL,
-      refundAmount: 10638.58, gstExtra: true,
+      chargeSource: "FARE_RULES", farePaid: 10805, airlineFee: 99, airlineFeeGst: 17.82, cancellationCharge: 116.82,
+      serviceFee: 67.42, serviceFeeLabel: SERVICE_FEE_LABEL, refundAmount: 10620.76, gstExtra: true,
     });
+    expect(p.policyText).toMatch(/final amount as confirmed by the airline/);
     expect(p.cancellationCharge).not.toBe(3000);
   });
 
@@ -155,7 +156,7 @@ describe("flightCancelPreview — live charge, else fare rules, else no number",
     let calls = 0;
     const details = async () => { calls++; return { Response: { FlightItinerary: { FareRules: STRUCTURED_99 } } }; };
     const p = await flightCancelPreview(booking({ raw: {} }), { now: NOW, liveCharges: null, bookingDetails: details });
-    expect(p).toMatchObject({ chargeSource: "FARE_RULES", cancellationCharge: 99 });
+    expect(p).toMatchObject({ chargeSource: "FARE_RULES", airlineFee: 99, cancellationCharge: 116.82 });
     expect(calls).toBe(1);
     // A booking that already carries fetched rules (even none) is not asked again within a day.
     const cached = booking({ raw: {}, cancelRules: { fetchedAt: new Date(NOW.getTime() - 3600_000), miniFareRules: [], fareRules: [] } });

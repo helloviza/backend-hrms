@@ -155,12 +155,12 @@ const cancel = (id: unknown) => asStaff(request(app).post(`/api/sbt/flights/book
 const crReply = (ticket: Record<string, unknown>) => ({ Response: { ResponseStatus: 1, TicketCRInfo: [{ TicketId: 9001, Status: 1, ...ticket }] } });
 
 describe("Cancel preview", () => {
-  it("corporate fare ₹99: the fare-rule band, + GST and fees — not ₹3,000", async () => {
+  it("corporate fare ₹99: the fare-rule band ₹99 + GST (₹116.82), the refund from it — not ₹3,000", async () => {
     const id = await walletBooking();
     const p = await preview(id);
     expect(p).toMatchObject({
-      canCancel: true, chargeSource: "FARE_RULES", farePaid: PAID, cancellationCharge: 99,
-      serviceFee: 67.42, serviceFeeLabel: "Plumtrips service fee (non-refundable)", refundAmount: 10638.58, gstExtra: true,
+      canCancel: true, chargeSource: "FARE_RULES", farePaid: PAID, airlineFee: 99, airlineFeeGst: 17.82, cancellationCharge: 116.82,
+      serviceFee: 67.42, serviceFeeLabel: "Plumtrips service fee (non-refundable)", refundAmount: 10620.76, gstExtra: true,
     });
     expect(p.policyText).not.toMatch(/approx/i);
     expect(tbo.getCancellationCharges).toHaveBeenCalledWith(expect.objectContaining({ BookingId: 91000099 }));
@@ -284,13 +284,13 @@ describe("Bookings saved without fare rules", () => {
   it("reads them once from TBO GetBookingDetails (read-only) and caches them on the booking", async () => {
     const id = await walletBooking({ raw: {}, cancelPolicies: [] });
     tbo.getBookingDetails.mockResolvedValue({ Response: { ResponseStatus: 1, FlightItinerary: { MiniFareRules: CORPORATE_99 } } });
-    expect(await preview(id)).toMatchObject({ chargeSource: "FARE_RULES", cancellationCharge: 99 });
+    expect(await preview(id)).toMatchObject({ chargeSource: "FARE_RULES", airlineFee: 99, cancellationCharge: 116.82 });
     expect(tbo.getBookingDetails).toHaveBeenCalledTimes(1);
     expect(tbo.getBookingDetails).toHaveBeenCalledWith(expect.objectContaining({ bookingId: "91000099" }));
     const b: any = await col("sbtbookings").findOne({ _id: id });
     expect(b.cancelRules.fetchedAt).toBeInstanceOf(Date);
     expect(b.cancelRules.miniFareRules).toEqual(CORPORATE_99);
-    expect(await preview(id)).toMatchObject({ chargeSource: "FARE_RULES", cancellationCharge: 99 });
+    expect(await preview(id)).toMatchObject({ chargeSource: "FARE_RULES", cancellationCharge: 116.82 });
     expect(tbo.getBookingDetails).toHaveBeenCalledTimes(1); // cached
     expect(tbo.cancelFlight).not.toHaveBeenCalled(); // a preview never cancels
   });

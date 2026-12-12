@@ -143,7 +143,7 @@ export interface ISBTBooking extends Document {
     }>;
     note?: string;
   };
-  cancelRules?: { fetchedAt?: Date; miniFareRules?: unknown; fareRules?: unknown };
+  cancelRules?: { fetchedAt?: Date; source?: string; miniFareRules?: unknown; fareRules?: unknown };
   reissuedFromBookingId?: Schema.Types.ObjectId;
   isReissued?: boolean;
   originalPNR?: string;
@@ -331,6 +331,8 @@ const SBTBookingSchema = new Schema(
     cancelRules: {
       type: new Schema({
         fetchedAt: { type: Date },
+        /** GET_BOOKING_DETAILS (preview read) or TBO_LOG (backfilled from the booking's own FareQuote / FareRule). */
+        source: { type: String },
         miniFareRules: { type: Schema.Types.Mixed },
         fareRules: { type: Schema.Types.Mixed },
       }, { _id: false }),

@@ -37,6 +37,8 @@ export const GST_EXTRA_TEXT = "+ GST and fees as applicable";
 export const NON_REFUNDABLE_TEXT =
   "This fare is non-refundable. Any refund of airline taxes is confirmed after cancellation.";
 export const SERVICE_FEE_LABEL = "Plumtrips service fee (non-refundable)";
+/** GST on an airline cancellation fee (TBO shows fare-rule fees "+ GST"). */
+export const AIRLINE_FEE_GST_RATE = 0.18;
 
 /** Plumtrips' own cancellation fee. 0 by decision (2026-12-13); kept as one
  *  place so a fee, once agreed, is shown and deducted alike. */
@@ -169,6 +171,81 @@ export function bandsFromFareRules(fareRules: unknown, type: "Cancellation" | "R
   return out;
 }
 
+/* Fare rules written out as an HTML or text table (FareRules[].FareRuleDetail,
+ * as TBO's booking page shows them): "3 hours and above: Adult INR 99.00",
+ * "0 to 3 hours: Non Refundable", "Within 24 Hrs 100%". A row is read only
+ * when it has both a time window and a fee, under a Cancellation (or Reissue)
+ * heading or naming one itself; anything else is left alone. */
+
+const HTML_ENTITIES: Record<string, string> = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'" };
+
+/** HTML → plain lines (one per table row / break / paragraph). */
+export function ruleTextLines(detail: unknown): string[] {
+  return String(detail ?? "")
+    .replace(/<\s*(br|\/tr|\/p|\/li|\/div|\/h\d|\/table)\b[^>]*>/gi, "\n")
+    .replace(/<\s*\/t[dh]\s*>/gi, " : ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&(nbsp|amp|lt|gt|quot|#39|apos);/gi, (_m, e) => HTML_ENTITIES[String(e).toLowerCase()] ?? " ")
+    .split(/\n|\r/)
+    .map((l) => l.replace(/\s+/g, " ").replace(/(\s*:\s*)+$/, "").replace(/^(\s*:\s*)+/, "").trim())
+    .filter(Boolean);
+}
+
+const UNIT = "(hours?|hrs?|days?|minutes?|mins?)";
+const toHours = (n: string, unit: string) => hoursOf(n, /^d/i.test(unit) ? "days" : /^m/i.test(unit) ? "minutes" : "hours");
+
+function windowOf(line: string): { fromH: number; toH: number | null; rest: string } | null {
+  let m = line.match(new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${UNIT}?\\s*(?:-|to|–)\\s*(\\d+(?:\\.\\d+)?)\\s*${UNIT}`, "i"));
+  if (m) {
+    const fromH = toHours(m[1], m[2] || m[4]) ?? 0;
+    return { fromH, toH: toHours(m[3], m[4]), rest: line.replace(m[0], " ") };
+  }
+  m = line.match(new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${UNIT}\\s*(?:and|&|or)\\s*(?:above|more|beyond|over)`, "i"))
+    ?? line.match(new RegExp(`(?:more than|above|over|beyond|after|prior to|before)\\s*(\\d+(?:\\.\\d+)?)\\s*${UNIT}`, "i"));
+  if (m) return { fromH: toHours(m[1], m[2]) ?? 0, toH: null, rest: line.replace(m[0], " ") };
+  m = line.match(new RegExp(`(?:within|less than|below|under|up\\s*to|upto)\\s*(\\d+(?:\\.\\d+)?)\\s*${UNIT}`, "i"));
+  if (m) return { fromH: 0, toH: toHours(m[1], m[2]), rest: line.replace(m[0], " ") };
+  return null;
+}
+
+const PAX_TYPE_OF: Record<string, PaxType> = { adult: 1, adt: 1, child: 2, chd: 2, infant: 3, inf: 3 };
+
+/** Bands from one FareRuleDetail text, of one Type. */
+export function bandsFromRuleText(detail: unknown, type: "Cancellation" | "Reissue", journey = ""): Band[] {
+  const want = isType(type);
+  const other = isType(type === "Reissue" ? "Cancellation" : "Reissue");
+  const out: Band[] = [];
+  let section: "want" | "other" | null = null;
+  for (const line of ruleTextLines(detail)) {
+    const names = want(line) ? "want" : other(line) ? "other" : null;
+    const w = windowOf(line);
+    if (!w) { if (names) section = names; continue; }
+    if ((names ?? section) !== "want") continue;
+    if (windowOf(w.rest)) continue; // two windows on one line: which fee is whose is a guess
+    const rest = w.rest.replace(/before departure|prior to departure|of departure|departure|cancell?ation|charges?|fees?|reissue|date change|:|\|/gi, " ").replace(/\s+/g, " ").trim();
+    const paxFees: Partial<Record<PaxType, Fee>> = {};
+    for (const p of rest.matchAll(/\b(adult|adt|child|chd|infant|inf)\b\s*[:\-]?\s*((?:INR|Rs\.?|₹)?\s*[\d,]+(?:\.\d+)?\s*%?|non[\s-]*refundable|not allowed|nil|free)/gi)) {
+      paxFees[PAX_TYPE_OF[p[1].toLowerCase()]] = parseFeeDetail(p[2].replace(/Rs\.?|₹/i, "INR"));
+    }
+    const fee = Object.keys(paxFees).length ? (paxFees[1] ?? { kind: "unknown" } as Fee) : parseFeeDetail(rest.replace(/Rs\.?|₹/i, "INR"));
+    if (fee.kind === "unknown" && !Object.keys(paxFees).length) continue;
+    out.push({
+      journey, fromH: w.fromH, toH: w.toH, fee, ...(Object.keys(paxFees).length ? { paxFees } : {}),
+      text: rest, window: windowText(w.fromH, w.toH),
+    });
+  }
+  return out;
+}
+
+/** Text-table bands from a FareRules[] list (one journey per entry). */
+export function bandsFromFareRuleTexts(fareRules: unknown, type: "Cancellation" | "Reissue"): Band[] {
+  const out: Band[] = [];
+  for (const fr of (Array.isArray(fareRules) ? fareRules : []) as AnyObj[]) {
+    out.push(...bandsFromRuleText(fr?.FareRuleDetail, type, [fr?.Origin, fr?.Destination].filter(Boolean).join("-")));
+  }
+  return out;
+}
+
 function itineraryOf(raw: AnyObj): AnyObj {
   return raw?.Response?.Response?.FlightItinerary ?? raw?.Response?.FlightItinerary ?? raw?.FlightItinerary ?? {};
 }
@@ -184,8 +261,14 @@ export function bookingBands(booking: AnyObj, type: "Cancellation" | "Reissue"):
     () => bandsFor(fi?.MiniFareRules, type),
     () => bandsFromFareRules(booking?.cancelPolicies, type),
     () => bandsFromFareRules(fi?.FareRules, type),
-    () => bandsFor(booking?.cancelRules?.miniFareRules, type),
+    // Kept rules: the FareRule reply's (per passenger type, what TBO's booking
+    // page shows) before the FareQuote's flat list.
     () => bandsFromFareRules(booking?.cancelRules?.fareRules, type),
+    () => bandsFor(booking?.cancelRules?.miniFareRules, type),
+    // The same rules written as a text / HTML table (FareRuleDetail).
+    () => bandsFromFareRuleTexts(booking?.cancelPolicies, type),
+    () => bandsFromFareRuleTexts(fi?.FareRules, type),
+    () => bandsFromFareRuleTexts(booking?.cancelRules?.fareRules, type),
   ];
   for (const s of sources) {
     const b = s();
@@ -300,6 +383,9 @@ export function bookingNonRefundable(booking: AnyObj): boolean {
   const rules: AnyObj[] = (booking?.cancelPolicies?.length ? booking.cancelPolicies : null)
     ?? itineraryOf(raw)?.FareRules
     ?? [];
+  // A rule table with time windows ("0 to 3 hours: Non Refundable") says it per
+  // window — estimateFromBands reads that; only free text speaks for the fare.
+  if (bandsFromFareRuleTexts(rules, "Cancellation").length) return false;
   const text = rules.map((r) => String(r?.FareRuleDetail ?? "")).join(" ").toUpperCase();
   return text.includes("NON REFUNDABLE") || text.includes("NON-REFUNDABLE") || text.includes("NO REFUND");
 }
@@ -337,8 +423,13 @@ export async function withFetchedRules(booking: AnyObj, details: BookingDetails 
     const fi = itineraryOf(r);
     const cancelRules = {
       fetchedAt: now,
+      source: "GET_BOOKING_DETAILS",
       miniFareRules: Array.isArray(fi?.MiniFareRules) ? fi.MiniFareRules : [],
-      fareRules: Array.isArray(fi?.FareRules) ? fi.FareRules.filter((x: AnyObj) => x?.MiniFarRules || x?.MiniFareRules) : [],
+      // Structured rules, or the same written out as text (an all-blank HTML
+      // shell, as some LCC replies carry, is not kept).
+      fareRules: Array.isArray(fi?.FareRules)
+        ? fi.FareRules.filter((x: AnyObj) => x?.MiniFarRules || x?.MiniFareRules || ruleTextLines(x?.FareRuleDetail).length)
+        : [],
     };
     if (booking?._id) await SBTBooking.updateOne({ _id: booking._id }, { $set: { cancelRules } });
     return { ...booking, cancelRules };
@@ -356,7 +447,9 @@ export interface CancelPreview {
   chargeSource: ChargeSource;
   isRefundable: boolean | null;
   farePaid: number;
-  cancellationCharge: number | null; // airline charge, null = not known
+  cancellationCharge: number | null; // airline charge deducted (incl. GST for a fare-rule fee), null = not known
+  airlineFee?: number; // fare-rule fee before GST (FARE_RULES only)
+  airlineFeeGst?: number; // GST on it
   serviceFee: number; // Plumtrips service fee (non-refundable)
   serviceFeeLabel: string;
   plumtripsFee: number; // Plumtrips cancellation fee (0)
@@ -420,12 +513,16 @@ export async function flightCancelPreview(
     };
   }
   if (est.kind === "AMOUNT") {
-    const charge = round2(Math.min(est.charge, refundable));
+    // The fare rule's fee is before GST (TBO: "+ GST/RAF"): the refund is worked
+    // out from the fee with GST added.
+    const airlineFee = est.charge;
+    const airlineFeeGst = round2(airlineFee * AIRLINE_FEE_GST_RATE);
+    const charge = round2(Math.min(airlineFee + airlineFeeGst, refundable));
     return {
       ...base, chargeSource: "FARE_RULES", isRefundable: true,
-      cancellationCharge: charge, refundAmount: round2(Math.max(0, refundable - charge)),
+      cancellationCharge: charge, airlineFee, airlineFeeGst, refundAmount: round2(Math.max(0, refundable - charge)),
       gstExtra: true, estimated: true,
-      policyText: `As per the airline fare rule (${est.lines.map((l) => l.window).join("; ")}): ${est.lines.map((l) => l.text).join(" + ")}. Exact refund confirmed after cancellation.`,
+      policyText: `As per the airline fare rule (${est.lines.map((l) => l.window).join("; ")}): ${est.lines.map((l) => l.text).join(" + ")} + GST. Estimated refund; final amount as confirmed by the airline.`,
       ruleText: est.lines.map((l) => `${l.journey ? `${l.journey}: ` : ""}${l.window}: ${l.text}`).join("; "),
     };
   }
