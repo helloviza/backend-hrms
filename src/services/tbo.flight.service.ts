@@ -1051,6 +1051,67 @@ function sanitizeSeatDynamic(seats: any[]): any[] {
   return result;
 }
 
+type OwnFlight = { airlineCode: string; flightNumbers: string[]; origin: string; destination: string };
+const up = (v: unknown) => String(v ?? "").trim().toUpperCase();
+
+/** The flight a Ticket call books, from what the request knows about it. */
+export function ownFlightOf(params: {
+  Segments?: unknown;
+  legFlight?: { airlineCode?: string; flightNumber?: string; origin?: string; destination?: string };
+  airlineCode?: string;
+}): OwnFlight | null {
+  const segs = (Array.isArray(params.Segments) ? (params.Segments as any[]).flat() : []).filter(Boolean) as any[];
+  if (segs.length) {
+    const first = segs[0];
+    const last = segs[segs.length - 1];
+    const flightNumbers = segs.map((s) => up(s?.Airline?.FlightNumber ?? s?.FlightNumber)).filter(Boolean);
+    const origin = up(first?.Origin?.Airport?.AirportCode ?? first?.Origin);
+    const destination = up(last?.Destination?.Airport?.AirportCode ?? last?.Destination);
+    if (flightNumbers.length && origin && destination) {
+      return { airlineCode: up(first?.Airline?.AirlineCode ?? first?.AirlineCode), flightNumbers, origin, destination };
+    }
+  }
+  const lf = params.legFlight;
+  if (lf && (lf.flightNumber || (lf.origin && lf.destination))) {
+    return {
+      airlineCode: up(lf.airlineCode || params.airlineCode),
+      flightNumbers: lf.flightNumber ? [up(lf.flightNumber)] : [],
+      origin: up(lf.origin), destination: up(lf.destination),
+    };
+  }
+  return null;
+}
+
+/**
+ * The entry a "NoMeal" placeholder is built from: one of this flight's own
+ * (by flight number, else by route), or one built from the flight itself —
+ * never another flight's entry. Every multi-leg checkout leg knows its flight
+ * (legFlight). Only when nothing identifies the flight (a special return: one
+ * Ticket for both directions; older direct calls) is the first entry used, as
+ * before.
+ */
+export function noMealRefFor(rawMeals: any[], own: OwnFlight | null): any | null {
+  const meals = (Array.isArray(rawMeals) ? rawMeals : []).filter((m) => m && typeof m === "object");
+  if (!meals.length) return null;
+  if (own) {
+    const byNo = own.flightNumbers.length
+      ? meals.find((m) => own.flightNumbers.includes(up(m.FlightNumber)))
+      : undefined;
+    if (byNo) return byNo;
+    const byRoute = meals.find((m) => (up(m.Origin) && up(m.Origin) === own.origin) || (up(m.Destination) && up(m.Destination) === own.destination));
+    if (byRoute && !(own.flightNumbers.length && up(byRoute.FlightNumber) && !own.flightNumbers.includes(up(byRoute.FlightNumber)))) {
+      return byRoute;
+    }
+    // Ours is not in the list: build it from the flight itself.
+    if (own.flightNumbers.length && own.origin && own.destination) {
+      return { AirlineCode: own.airlineCode || meals[0].AirlineCode, FlightNumber: own.flightNumbers[0],
+        WayType: meals[0].WayType, Origin: own.origin, Destination: own.destination };
+    }
+    return null;
+  }
+  return meals[0];
+}
+
 function buildNoMealPlaceholder(ref: any): object {
   return {
     AirlineCode: ref?.AirlineCode || "",
@@ -1119,6 +1180,8 @@ export async function ticketLCC(params: {
   };
   isCorporate?: boolean;
   corporatePAN?: string;
+  /** This leg's own flight (multi-leg checkout, services/sbtLegAddOns.ts). Never sent to TBO. */
+  legFlight?: { airlineCode?: string; flightNumber?: string; origin?: string; destination?: string };
 }) {
   assertSupplierWriteAllowed("ticketLCC"); // services/houseSbt.ts — never inside a test booking
   // IsGSTMandatory is the stored FareQuote's (routes/sbt.flights.ts →
@@ -1150,6 +1213,10 @@ export async function ticketLCC(params: {
       )
     )
   );
+
+  // The flight this Ticket books: its quoted segments, else the checkout's leg
+  // identity (services/sbtLegAddOns.ts); null when neither says.
+  const ownFlight = ownFlightOf(params);
 
   // Sanitize passengers for TBO: ensure correct types, formats, and all required fields.
   // ContactNo: a non-lead passenger without a number travels on the lead's.
@@ -1241,7 +1308,10 @@ export async function ticketLCC(params: {
       m.Code && !MEAL_PLACEHOLDERS.includes(m.Code.toLowerCase()) && m.AirlineCode && m.FlightNumber
       && (bookedFlightNumbers.length === 0 || bookedFlightNumbers.includes(m.FlightNumber))
     );
-    const mealRef = rawMeals[0];
+    // "NoMeal" placeholder: for THIS ticket's own flight, never simply the first
+    // entry — a round trip's return used to get the outbound's ("Invalid Meal
+    // Data", then the retry found the TraceId expired; incident 2026-12-12).
+    const mealRef = noMealRefFor(rawMeals, ownFlight);
     pax.MealDynamic = validMeals.length > 0
       ? validMeals
       : mealRef ? [buildNoMealPlaceholder(mealRef)] : [];

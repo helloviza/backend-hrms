@@ -683,3 +683,128 @@ describe("special return, one-way and multi-city keep their path", () => {
     expect(r.body.result.tripType).toBeUndefined();
   });
 });
+
+/* ═════════════════════ each leg sends TBO only its own add-ons ═════════════════════
+ * Incident 2026-12-12 (checkout 6b1d2b7b…c727): both legs were sent both
+ * directions' meals; the return's ticket carried the outbound's "NoMeal" →
+ * TBO "Invalid Meal Data" → the retry found the TraceId expired. Pages before
+ * the fix still send that shape, so the server sorts the add-ons per leg. */
+
+describe("each leg sends TBO only its own add-ons", () => {
+  // DEL→BOM is AI 2709 (outbound), BOM→DEL is AI 2617 (return) — obSave / ibSave.
+  const nm = (fn: string, o: string, d: string, code = "NoMeal", price = 0) =>
+    ({ Code: code, Description: 2, AirlineCode: "AI", FlightNumber: fn, WayType: 2, Quantity: 1, Price: price, Currency: "INR", Origin: o, Destination: d });
+  const OB_NOMEAL = nm("2709", "DEL", "BOM");
+  const IB_NOMEAL = nm("2617", "BOM", "DEL");
+  // Fictional passenger.
+  const traveller = (extra: Record<string, unknown> = {}) => [{
+    Title: "Mr", FirstName: "Kabir", LastName: "Sandbox", PaxType: 1, IsLeadPax: true, Gender: 1, ContactNo: "9000000001", ...extra,
+  }];
+  /** A split round trip with its own passenger list per direction. */
+  async function trip(w: Who, ob: Air, ib: Air, obPax: unknown[], ibPax: unknown[]) {
+    const q1 = await quote(w, "OB", ob);
+    const q2 = await quote(w, "IB", ib);
+    return as(request(app).post("/api/sbt/flights/checkout"), w).send({
+      kind: ob === "LCC" ? "FLIGHT_LCC" : "FLIGHT_GDS", mode: "official", quoteIds: [q1, q2],
+      request: {
+        TraceId: "T1", ResultIndex: "OB", Passengers: obPax, isLCC: ob === "LCC",
+        isReturn: true, returnResultIndex: "IB", returnTraceId: "T1", returnPassengers: ibPax,
+        returnIsLCC: ib === "LCC", returnAirlineCode: "AI", returnOriginCode: "BOM", returnDestinationCode: "DEL",
+      },
+      save: { ...obSave({ passengers: [{ firstName: "Kabir", lastName: "Sandbox", paxType: "adult", isLead: true }] }), returnLeg: ibSave },
+    });
+  }
+  const ticketCall = (ri: string) => tbo.ticketLCC.mock.calls.map((c: any) => c[0]).find((p: any) => p.ResultIndex === ri);
+  const meals = (p: any) => (p?.Passengers?.[0]?.MealDynamic || []).map((m: any) => `${m.FlightNumber}:${m.Code}`);
+
+  it("no-meal LCC/LCC, the incident's shape (both meals on both legs): each Ticket carries only its own NoMeal", async () => {
+    const both = traveller({ MealDynamic: [OB_NOMEAL, IB_NOMEAL] });
+    const r = await trip(WHO.employee, "LCC", "LCC", both, both);
+    await expectBothLegs(r);
+    const ob = ticketCall("OB");
+    const ib = ticketCall("IB");
+    expect(meals(ob)).toEqual(["2709:NoMeal"]);
+    expect(meals(ib)).toEqual(["2617:NoMeal"]);
+    // Each leg tells ticketLCC its own flight (its NoMeal placeholder is built from it).
+    expect(ob.legFlight).toMatchObject({ flightNumber: "2709", origin: "DEL", destination: "BOM" });
+    expect(ib.legFlight).toMatchObject({ flightNumber: "2617", origin: "BOM", destination: "DEL" });
+    // …and the real placeholder rule, given exactly what leg 2 was sent, picks leg 2's flight.
+    const { noMealRefFor, ownFlightOf } = await vi.importActual<any>("../services/tbo.flight.service.js");
+    expect(noMealRefFor(ib.Passengers[0].MealDynamic, ownFlightOf(ib)).FlightNumber).toBe("2617");
+    expect(await used(CUST_WS)).toBe(18000);
+  });
+
+  it("no-meal LCC/LCC, the fixed page's shape (own list per leg): unchanged — own NoMeal each", async () => {
+    const r = await trip(WHO.employee, "LCC", "LCC",
+      traveller({ MealDynamic: [OB_NOMEAL] }), traveller({ MealDynamic: [IB_NOMEAL] }));
+    await expectBothLegs(r);
+    expect(meals(ticketCall("OB"))).toEqual(["2709:NoMeal"]);
+    expect(meals(ticketCall("IB"))).toEqual(["2617:NoMeal"]);
+  });
+
+  it("a paid meal on both legs: each Ticket carries its own meal; charged once each; each booking records its own", async () => {
+    // TBO offers VGML ₹300 on DEL→BOM and ₹250 on BOM→DEL.
+    tbo.getSSR.mockImplementation(async (b: any) => ({ Response: { ResponseStatus: 1, MealDynamic: [[
+      b.ResultIndex === "IB" ? nm("2617", "BOM", "DEL", "VGML", 250) : nm("2709", "DEL", "BOM", "VGML", 300),
+    ]] } }));
+    const both = traveller({ MealDynamic: [nm("2709", "DEL", "BOM", "VGML", 300), nm("2617", "BOM", "DEL", "VGML", 250)] });
+    const r = await trip(WHO.employee, "LCC", "LCC", both, both);
+    const [obB, ibB] = await expectBothLegs(r, [12300, 6250]);
+    expect(meals(ticketCall("OB"))).toEqual(["2709:VGML"]);
+    expect(meals(ticketCall("IB"))).toEqual(["2617:VGML"]);
+    expect([obB.extras, ibB.extras]).toEqual([300, 250]);
+    expect(await used(CUST_WS)).toBe(18550);
+  });
+
+  it("LCC/GDS: the LCC outbound carries only its own NoMeal; the GDS return Book carries no add-ons", async () => {
+    const both = traveller({ MealDynamic: [OB_NOMEAL, IB_NOMEAL] });
+    const r = await trip(WHO.employee, "LCC", "GDS", both, both);
+    await expectBothLegs(r);
+    expect(meals(ticketCall("OB"))).toEqual(["2709:NoMeal"]);
+    const book = tbo.bookFlight.mock.calls.map((c: any) => c[0]).find((p: any) => p.ResultIndex === "IB");
+    expect(book.Passengers[0].MealDynamic).toBeUndefined();
+    expect(tbo.ticketLCC).toHaveBeenCalledTimes(1);
+  });
+
+  it("GDS/LCC: the GDS outbound Book carries no add-ons; the LCC return carries only its own NoMeal", async () => {
+    const both = traveller({ MealDynamic: [OB_NOMEAL, IB_NOMEAL] });
+    const r = await trip(WHO.employee, "GDS", "LCC", both, both);
+    await expectBothLegs(r);
+    const book = tbo.bookFlight.mock.calls.map((c: any) => c[0]).find((p: any) => p.ResultIndex === "OB");
+    expect(book.Passengers[0].MealDynamic).toBeUndefined();
+    expect(meals(ticketCall("IB"))).toEqual(["2617:NoMeal"]);
+    expect(ticketCall("IB").legFlight).toMatchObject({ flightNumber: "2617", origin: "BOM", destination: "DEL" });
+  });
+
+  it("a paid seat for the GDS return, sent on the LCC outbound's list, is still refused before money", async () => {
+    const both = traveller({ SeatDynamic: [seat("20C", 300, "BOM", "DEL")] });
+    const r = await trip(WHO.employee, "LCC", "GDS", both, both);
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("ADDONS_NOT_BOOKABLE");
+    expect(supplierWrites()).toBe(0);
+    expect(await used(CUST_WS)).toBe(0);
+  });
+
+  it("multi-city: the first flight's seat (sent on every leg by older pages) goes only to the first leg; charged once", async () => {
+    const q1 = await quote(WHO.employee, "OB", "LCC");
+    const q2 = await quote(WHO.employee, "IB", "LCC");
+    const withSeat = traveller({ SeatDynamic: [seat("12A", 500, "DEL", "BOM")], MealDynamic: [OB_NOMEAL] });
+    const r = await as(request(app).post("/api/sbt/flights/checkout"), WHO.employee).send({
+      kind: "FLIGHT_MULTI", mode: "official", quoteIds: [q1, q2],
+      request: { legs: [
+        { isLCC: true, request: { TraceId: "T1", ResultIndex: "OB", Passengers: withSeat } },
+        { isLCC: true, request: { TraceId: "T1", ResultIndex: "IB", Passengers: withSeat } },
+      ] },
+      save: { common: { passengers: obSave().passengers }, legs: [obSave(), { ...obSave(), ...ibSave }] },
+    });
+    expect(r.body.status).toBe("TICKETED");
+    const l1 = ticketCall("OB");
+    const l2 = ticketCall("IB");
+    expect(l1.Passengers[0].SeatDynamic[0].SegmentSeat[0].RowSeats[0].Seats[0].Code).toBe("12A");
+    expect(meals(l1)).toEqual(["2709:NoMeal"]);
+    expect(l2.Passengers[0].SeatDynamic).toBeUndefined();
+    expect(l2.Passengers[0].MealDynamic).toBeUndefined();
+    expect(l2.legFlight).toMatchObject({ flightNumber: "2617", origin: "BOM", destination: "DEL" });
+    expect(await used(CUST_WS)).toBe(18500);
+  });
+});

@@ -43,6 +43,7 @@ import { requestBookingRefusal, markRequestBooked, requestIdOfSave } from "./sbt
 import { isHouseTestCheckout, runInTestContext } from "./houseSbt.js";
 import { resolveCheckoutBillTo } from "./sbtInvoiceTo.js";
 import { billingModeOfWorkspace } from "./sbtWalletMode.js";
+import { hasPricedAddOns, legFlightOfSave, ownLegAddOns, type LegFlight } from "./sbtLegAddOns.js";
 import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 
@@ -673,19 +674,42 @@ export function splitReturnAsLegs(kind: string, request: AnyObj, save: AnyObj, q
     : typeof request.returnIsLCC === "boolean" ? request.returnIsLCC
     : obIsLCC && request.isReturnGDS !== true;
 
-  const ob: AnyObj = { ...request, isLCC: obIsLCC };
+  // Booking details: the outbound's are the save itself; the return's ride in
+  // save.returnLeg (older pages sent none — the route is then the reverse).
+  const { returnLeg, ...common } = (save || {}) as AnyObj;
+  const ibSave: AnyObj = returnLeg && typeof returnLeg === "object"
+    ? returnLeg
+    : { origin: common.destination, destination: common.origin };
+
+  // Each leg's own flight, and only its own add-ons: pages before 2026-12-12
+  // sent both directions' seats / meals / bags on both legs, and TBO refuses
+  // another flight's entry (sbtLegAddOns.ts).
+  const legFlights: LegFlight[] = [
+    legFlightOfSave(common, { airlineCode: request.airlineCode, origin: request.originCode, destination: request.destinationCode }),
+    legFlightOfSave(ibSave, {
+      airlineCode: request.returnAirlineCode, flightNumber: request.returnFlightNumber,
+      origin: request.returnOriginCode, destination: request.returnDestinationCode,
+    }),
+  ];
+  const obOwn = ownLegAddOns(request.Passengers, legFlights, 0);
+  const ibPassengers = Array.isArray(request.returnPassengers) && request.returnPassengers.length
+    ? request.returnPassengers : request.Passengers;
+  const ibOwn = ownLegAddOns(ibPassengers, legFlights, 1);
+  // Paid add-ons for a GDS direction can't be booked (the GDS Book carries none).
+  const gdsLegAddOns = (!obIsLCC && hasPricedAddOns(obOwn)) || (!ibIsLCC && hasPricedAddOns(ibOwn));
+
+  const ob: AnyObj = { ...request, isLCC: obIsLCC, legFlight: legFlights[0] };
   for (const k of RETURN_KEYS) delete ob[k];
-  if (!obIsLCC) ob.Passengers = withoutSsr(ob.Passengers);
+  ob.Passengers = obIsLCC ? obOwn : withoutSsr(obOwn);
 
   const ib: AnyObj = {};
   for (const k of SHARED_KEYS) if (request[k] !== undefined) ib[k] = request[k];
-  const ibPassengers = Array.isArray(request.returnPassengers) && request.returnPassengers.length
-    ? request.returnPassengers : request.Passengers;
   Object.assign(ib, {
     TraceId: request.returnTraceId || request.TraceId,
     ResultIndex: String(request.returnResultIndex),
-    Passengers: ibIsLCC ? ibPassengers : withoutSsr(ibPassengers),
+    Passengers: ibIsLCC ? ibOwn : withoutSsr(ibOwn),
     isLCC: ibIsLCC,
+    legFlight: legFlights[1],
     ...(request.returnIsNDC === true ? { isNDC: true } : {}),
     ...(request.returnAirlineCode ? { airlineCode: request.returnAirlineCode } : {}),
     ...(request.returnOriginCode ? { originCode: request.returnOriginCode } : {}),
@@ -698,17 +722,35 @@ export function splitReturnAsLegs(kind: string, request: AnyObj, save: AnyObj, q
     ...(!ibIsLCC ? { isPassportFullDetailRequired: request.returnIsPassportFullDetailRequired === true } : {}),
   });
 
-  // Booking details: the outbound's are the save itself; the return's ride in
-  // save.returnLeg (older pages sent none — the route is then the reverse).
-  const { returnLeg, ...common } = (save || {}) as AnyObj;
-  const ibSave: AnyObj = returnLeg && typeof returnLeg === "object"
-    ? returnLeg
-    : { origin: common.destination, destination: common.origin };
-
   return {
     kind: "FLIGHT_MULTI" as const,
     request: { tripType: "RETURN", legs: [{ request: ob, isLCC: obIsLCC }, { request: ib, isLCC: ibIsLCC }] },
     save: { common, legs: [{ isLCC: obIsLCC }, { ...ibSave, isLCC: ibIsLCC }] },
+    gdsLegAddOns,
+  };
+}
+
+/**
+ * Multi-city: each leg keeps only its own flight's add-ons and learns its own
+ * flight (legFlight, for ticketLCC's "NoMeal" placeholder). Pages before
+ * 2026-12-12 sent the first flight's seat on every leg. Legs are identified by
+ * their booking details (save.legs[i]); unknown routes leave the legs as sent.
+ */
+export function scopeMultiCityAddOns(request: AnyObj, save: AnyObj): AnyObj {
+  const legs: AnyObj[] = Array.isArray(request?.legs) ? request.legs : [];
+  const saves: AnyObj[] = Array.isArray(save?.legs) ? save.legs : [];
+  if (!legs.length) return request;
+  const legFlights = legs.map((_l, i) => legFlightOfSave(saves[i]));
+  return {
+    ...request,
+    legs: legs.map((l, i) => ({
+      ...l,
+      request: {
+        ...(l?.request || {}),
+        Passengers: ownLegAddOns(l?.request?.Passengers, legFlights, i),
+        ...(legFlights[i].origin ? { legFlight: legFlights[i] } : {}),
+      },
+    })),
   };
 }
 
@@ -821,11 +863,16 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
           }
         }
         const legs = splitReturnAsLegs(kind, request, save, quotedReturnIsLCC);
+        if (legs.gdsLegAddOns) {
+          return res.status(400).json({ error: GDS_ADDONS_MESSAGE, code: "ADDONS_NOT_BOOKABLE" });
+        }
         kind = legs.kind;
         request = legs.request;
         save = legs.save;
       } else if (kind === "FLIGHT_MULTI" && request.tripType === "RETURN" && !isReturnTrip(kind, request)) {
         return res.status(400).json({ error: "A round trip has exactly two flights", code: "BAD_RETURN" });
+      } else if (product === "FLIGHT" && kind === "FLIGHT_MULTI" && request.tripType !== "RETURN") {
+        request = scopeMultiCityAddOns(request, save);
       }
       // Passenger details: checked here, before any wallet debit or Razorpay
       // order — and for TEST bookings too, whose simulated supplier never would.
