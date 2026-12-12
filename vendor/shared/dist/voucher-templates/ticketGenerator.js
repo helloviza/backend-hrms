@@ -402,7 +402,9 @@ export async function generateTicketHTML(b, offers = [], returnBooking, logoUrl 
     const demoFooterDisclaimerHtml = isDemo
         ? `<div style="text-align:center;margin:24px 40px;padding:12px 16px;background:#FFF4E5;border:1px solid #D06549;color:#7A3A1E;font-size:11px;font-style:italic;">This document is a sample generated for demonstration purposes only. No booking has been made and no service has been confirmed with any airline, hotel, or supplier.</div>`
         : "";
-    const isNonRefundable = b.isLCC;
+    // Refund status from the booked fare (three-state), never from isLCC: a
+    // low-cost carrier's corporate fare is refundable (2026-12-12, OFWG7B).
+    const isNonRefundable = b.refundable === false;
     const destCity = b.destination.city || cityName(b.destination.code);
     const originCity = b.origin.city || cityName(b.origin.code);
     const leadPax = b.passengers?.find(p => p.isLead) || b.passengers?.[0];
@@ -443,7 +445,9 @@ export async function generateTicketHTML(b, offers = [], returnBooking, logoUrl 
         "Valid government-issued photo ID is mandatory for all passengers",
         isNonRefundable
             ? "This booking is non-refundable. Date/time changes may incur penalties as per airline policy"
-            : "Cancellation and change fees apply as per fare rules. Contact support for assistance",
+            : b.refundable === true
+                ? "Refundable (cancellation charges as per fare rules). Contact support for assistance"
+                : "Cancellation and change fees apply as per fare rules. Contact support for assistance",
         "Check-in baggage allowance as selected during booking. Excess baggage charged separately",
         "PlumTrips acts as a booking agent. Flight operations are the responsibility of the airline",
     ];
@@ -634,4 +638,20 @@ ${demoFooterDisclaimerHtml}
 ${returnPageHtml}
 </body>
 </html>`;
+}
+/* ── refund status (both templates) ── */
+export const REFUNDABLE_TEXT = "Refundable (cancellation charges as per fare rules)";
+export const NON_REFUNDABLE_TEXT = "Non-refundable";
+/**
+ * The trip's refund status: one status when every leg states the same, else
+ * "mixed" (each leg is listed on its own), or null when no leg states one
+ * (the ticket then claims neither).
+ */
+export function tripRefundStatus(legs) {
+    const known = legs.map((l) => l.refundable).filter((v) => typeof v === "boolean");
+    if (!known.length)
+        return null;
+    if (known.length === legs.length && known.every((v) => v === known[0]))
+        return known[0] ? "refundable" : "non-refundable";
+    return "mixed";
 }

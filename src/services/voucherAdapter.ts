@@ -452,8 +452,12 @@ function buildBookingFromSegment(
     extras: 0,
     totalFare: 0,
     currency: "INR",
-    // isLCC drives the "Non-Refundable" badge + policy wording in the template.
-    isLCC: !!v?.policies?.is_non_refundable,
+    // Not stated on an extracted voucher; refund status travels in `refundable`.
+    isLCC: false,
+    // A document stating non-refundable → false. is_non_refundable false only
+    // means the document did not say so — not that it said "refundable" — so
+    // it stays unknown (null): the ticket claims neither.
+    refundable: v?.policies?.is_non_refundable === true ? false : null,
     createdAt: shared.createdAt, // Guard (e): required string
     // Demo Platform — forwarded onto BOTH outbound + return bookings via the
     // shared `buildBookingFromSegment` helper, so the watermark renders on every

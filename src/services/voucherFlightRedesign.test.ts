@@ -1,8 +1,7 @@
 // The redesigned flight e-ticket (docs/design/voucher-flight-mockup.webp), as
 // /admin/vouchers renders it: adaptFlight → generateTicketRedesignHTML.
 // Route wiring + offers from the database: routes/vouchers.displayPrice.test.ts.
-// The SBT pages keep generateTicketHTML byte for byte: the frontend snapshot
-// test (tests/voucher-templates-snapshot.test.ts) is unchanged.
+// SBT e-tickets use this same template too (services/sbtTicket.ts, 2026-12-12).
 //
 // Same page model as the hotel redesign: ONE continuous flow on A4 portrait,
 // no forced page breaks; extra legs follow as compact sections.

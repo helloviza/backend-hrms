@@ -1,6 +1,8 @@
 /* ── Redesigned flight e-ticket (docs/design/voucher-flight-mockup.webp) ────
-   Used ONLY by /admin/vouchers renders (routes/vouchers.ts). The SBT pages
-   keep generateTicketHTML, byte for byte.
+   The one flight e-ticket design: /admin/vouchers renders (routes/vouchers.ts)
+   and every SBT e-ticket — one-way, round trip, multi-city — built by the
+   server from the saved bookings (services/sbtTicket.ts). Refund status comes
+   from TicketBooking.refundable (the booked fare), never from isLCC.
 
    Input: the same bookings adaptFlight builds for generateTicketHTML (the
    first leg + the legs after it), the client price, and the active offer.
@@ -28,7 +30,7 @@ import { mentionsSupplier } from "./supplierLines.js";
 import { LABEL_FLIGHT_CONTINUED, PHOTO_FLIGHT, PLUMTRIPS_LOGO_WHITE } from "./brandAssets.js";
 import { voucherDay, voucherWeekday } from "./hotelVoucherGenerator.js";
 import { NAVY, ORANGE, brandImg, chargesCard, confirmedPill, demoDisclaimer, esc, flowDocument, headerBand, headerTitle, heroGreeting, icon, offerStrip, } from "./hotelVoucherRedesign.js";
-import { CABIN_MAP } from "./ticketGenerator.js";
+import { CABIN_MAP, NON_REFUNDABLE_TEXT, REFUNDABLE_TEXT, tripRefundStatus } from "./ticketGenerator.js";
 const INK = "#0B2545";
 const MUTED = "#5B6B7F";
 const LINE = "#E3E8EF";
@@ -318,20 +320,39 @@ export async function generateTicketRedesignHTML(first, later, opts = {}) {
     const pnr = await pnrBox(first);
     const flightRow = card1 || pnr ? `<div class="row" style="align-items:stretch;">${card1}${pnr}</div>` : "";
     const manifestTitle = (b) => `Passenger Manifest & Baggage Allowance${multi && route(b) ? ` · ${route(b)}` : ""}`;
-    const laterLegs = legs.slice(1).map((leg, i) => {
+    const laterLegs = await Promise.all(legs.slice(1).map(async (leg, i) => {
         const label = stated(leg.legLabel) ?? "Onward";
         const card = flightCard(leg, `Leg ${i + 2} of ${legs.length} · ${label}`);
+        // A leg booked under its own PNR (a split round trip, multi-city) shows it
+        // beside its own flight, exactly like the first leg.
+        const ownPnr = stated(leg.pnr) && stated(leg.pnr) !== stated(first.pnr) ? await pnrBox(leg) : "";
+        const row = card && ownPnr
+            ? `<div class="row" style="align-items:stretch;${NO_SPLIT}">${card}${ownPnr}</div>`
+            : card ? `<div style="${NO_SPLIT}">${card}</div>` : ownPnr;
         return `<div data-block="leg">
-      ${card ? `<div style="${NO_SPLIT}">${card}</div>` : ""}
+      ${row}
       ${manifest(leg, manifestTitle(leg))}
     </div>`;
-    });
-    const nonRefundable = legs.some((l) => l.isLCC === true);
+    }));
+    // Refund status from the booked fare (TicketBooking.refundable), never from
+    // isLCC: unknown → no claim either way.
+    const refund = tripRefundStatus(legs);
+    const refundPill = refund === "refundable"
+        ? `<div style="margin-left:auto;background:#DCFCE7;color:#166534;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:800;letter-spacing:0.6px;text-transform:uppercase;" data-block="refundable">Refundable</div>`
+        : refund === "non-refundable"
+            ? `<div style="margin-left:auto;background:#FEE2E2;color:#B91C1C;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:800;letter-spacing:0.6px;text-transform:uppercase;" data-block="non-refundable">Non-refundable</div>`
+            : "";
+    const refundText = (v) => (v ? REFUNDABLE_TEXT : NON_REFUNDABLE_TEXT);
+    const refundLines = refund === "refundable" || refund === "non-refundable"
+        ? [refundText(refund === "refundable")]
+        : refund === "mixed"
+            ? legs.filter((l) => typeof l.refundable === "boolean").map((l) => `${route(l) || stated(l.pnr) || "Flight"}: ${refundText(l.refundable === true)}`)
+            : [];
     const important = `<div class="card" style="padding:10px 16px;background:#EEF4FA;border-color:#D5E3F1;" data-block="travel-info">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;">${icon("info", 20, NAVY)}<div style="font-size:15px;font-weight:800;color:${INK};">Important Travel Information</div>
-        ${nonRefundable ? `<div style="margin-left:auto;background:#FEE2E2;color:#B91C1C;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:800;letter-spacing:0.6px;text-transform:uppercase;" data-block="non-refundable">Non-refundable</div>` : ""}
+        ${refundPill}
       </div>
-      <ul class="plain">${IMPORTANT_TRAVEL_INFORMATION.map((t) => `<li><span class="dot"></span><span>${esc(t)}</span></li>`).join("")}</ul>
+      <ul class="plain">${refundLines.map((t) => `<li data-block="refund-status"><span class="dot"></span><span style="font-weight:700;">${esc(t)}</span></li>`).join("")}${IMPORTANT_TRAVEL_INFORMATION.map((t) => `<li><span class="dot"></span><span>${esc(t)}</span></li>`).join("")}</ul>
     </div>`;
     const generated = `<div style="display:flex;align-items:center;justify-content:center;gap:7px;font-size:12px;color:${MUTED};${NO_SPLIT}" data-block="generated">${icon("calendar", 15, MUTED)}<span>Generated via PlumTrips &nbsp;&bull;&nbsp; ${esc(now.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }))}</span></div>`;
     const status = (first.status || "CONFIRMED").trim() || "CONFIRMED";

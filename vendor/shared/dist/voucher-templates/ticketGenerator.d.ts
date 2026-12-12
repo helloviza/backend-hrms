@@ -85,7 +85,15 @@ export interface TicketBooking {
     extras: number;
     totalFare: number;
     currency: string;
+    /** Low-cost carrier. Says nothing about refunds — see `refundable`. */
     isLCC: boolean;
+    /**
+     * Whether the BOOKED fare is refundable, as the supplier stated it (TBO
+     * IsRefundable / NonRefundable, saved on the booking): true → "Refundable
+     * (cancellation charges as per fare rules)", false → "Non-refundable",
+     * absent / null → unknown, and the ticket claims neither.
+     */
+    refundable?: boolean | null;
     bookedAt?: string;
     createdAt: string;
     isDemo?: boolean;
@@ -118,3 +126,11 @@ export declare function generateReturnPageHTML(rb: TicketBooking, logoUrl?: stri
  * pages never pass it, so their ticket is byte-identical to before.
  */
 export declare function generateTicketHTML(b: TicketBooking, offers?: OfferItem[], returnBooking?: TicketBooking | TicketBooking[], logoUrl?: string, showPrintButton?: boolean, displayPrice?: VoucherPrice | null): Promise<string>;
+export declare const REFUNDABLE_TEXT = "Refundable (cancellation charges as per fare rules)";
+export declare const NON_REFUNDABLE_TEXT = "Non-refundable";
+/**
+ * The trip's refund status: one status when every leg states the same, else
+ * "mixed" (each leg is listed on its own), or null when no leg states one
+ * (the ticket then claims neither).
+ */
+export declare function tripRefundStatus(legs: ReadonlyArray<Pick<TicketBooking, "refundable">>): "refundable" | "non-refundable" | "mixed" | null;

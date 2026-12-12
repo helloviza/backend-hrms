@@ -60,6 +60,8 @@ import { consolidateCertificationLogs } from "../services/tbo.log.consolidator.j
 import { getCompanySettings } from "../utils/companySettings.js";
 import { maybeRouteToDemoSimulator } from "../utils/demoSimulator.js";
 import { isHouseSbtMember, ownTestBookingsClause } from "../services/houseSbt.js";
+import { bookedFareRefundable, sbtTicketHTML } from "../services/sbtTicket.js";
+import { activeVoucherOffer } from "../services/voucherOffers.js";
 import {
   callerScope,
   sbtBookerGuards,
@@ -2038,12 +2040,10 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
           ?? raw?.Response?.FlightItinerary?.FareRules
           ?? [];
       })(),
-      isRefundable: (() => {
-        const raw = saveRaw as any;
-        const v = raw?.Response?.Response?.FlightItinerary?.IsRefundable
-          ?? raw?.Response?.FlightItinerary?.IsRefundable;
-        return v != null ? Boolean(v) : undefined;
-      })(),
+      // The booked fare's refund status as TBO stated it: IsRefundable, else
+      // the itinerary's NonRefundable (the Ticket reply carries only that one);
+      // neither → unset (unknown). services/sbtTicket.ts.
+      isRefundable: bookedFareRefundable(saveRaw),
     });
 
     // Official (business wallet) spend is reserved by the payment gate before TBO
@@ -2340,6 +2340,38 @@ router.get("/bookings/:id", requireSBT, async (req: any, res: any) => {
   } catch (err: any) {
     sbtLogger.error("Booking detail failed", { userId: req.user?.id, bookingId: req.params.id, error: err.message });
     res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/sbt/flights/bookings/:id/ticket — the e-ticket (shared v3 design)
+// for the booking's whole trip: a round trip / multi-city leg brings every leg
+// of its trip, one document. Same visibility as GET /bookings (a workspace
+// leader sees the company's bookings, anyone else their own; demo / test rules
+// as the list). Selling prices only. Returns { html }.
+router.get("/bookings/:id/ticket", requireSBT, async (req: any, res: any) => {
+  try {
+    const rawId = req.user?._id ?? req.user?.id ?? req.user?.sub;
+    if (!rawId) return res.status(401).json({ error: "Not authenticated" });
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) return res.status(404).json({ error: "Booking not found" });
+    const isWL = (req.user?.roles || [])
+      .map((r: string) => String(r).toUpperCase().replace(/[\s_-]/g, ""))
+      .includes("WORKSPACELEADER") || req.user?.customerMemberRole === "WORKSPACE_LEADER";
+    const demoClause = { ...(req.user?.isDemoUser ? { isDemo: true } : { isDemo: { $ne: true } }), ...ownTestBookingsClause(rawId) };
+    const owner = isWL
+      ? { customerId: (req as any).workspace?.customerId || req.user?.customerId }
+      : { userId: mongoose.Types.ObjectId.isValid(rawId) ? new mongoose.Types.ObjectId(rawId) : rawId };
+    if (isWL && !owner.customerId) return res.status(404).json({ error: "Booking not found" });
+    const scope = { ...owner, ...demoClause };
+    const doc: any = await SBTBooking.findOne({ _id: req.params.id, ...scope }).lean();
+    if (!doc) return res.status(404).json({ error: "Booking not found" });
+    const legs: any[] = doc.multiCityGroupId
+      ? await SBTBooking.find({ multiCityGroupId: doc.multiCityGroupId, ...scope }).lean()
+      : [doc];
+    const html = await sbtTicketHTML(legs.length ? legs : [doc], { offer: await activeVoucherOffer("flight") });
+    res.json({ ok: true, html });
+  } catch (err: any) {
+    sbtLogger.error("E-ticket failed", { userId: req.user?.id, bookingId: req.params.id, error: err.message });
+    res.status(500).json({ error: "Could not generate the e-ticket. Please try again." });
   }
 });
 
