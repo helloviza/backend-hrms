@@ -485,6 +485,10 @@ async function searchOneWayLegs(payloads: OneWayPayload[]): Promise<OneWayLeg[]>
   return legResults;
 }
 
+/** Shown by a page from before a deploy it needs (it displays `error`). */
+export const APP_UPDATED_MESSAGE =
+  "Plumbox has been updated. Please reload this page (press F5 or Ctrl+R) and search again.";
+
 /** Results shaped [[outbound…], [return…]] — TBO's split (domestic) return. */
 const isSplitReturnResults = (results: unknown) =>
   Array.isArray(results) && results.length >= 2 && Array.isArray(results[0]) && Array.isArray(results[1]);
@@ -629,6 +633,15 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
     // still answer with split lists, the return list is replaced by its own
     // one-way search. Response: Results [[outbound], [return]], TraceId (the
     // outbound's) and ReturnTraceId (the return's).
+    const domesticReturn = () => !isInternationalRoute([rest.origin, rest.destination])
+      || (String(rest.originCountry || "").toUpperCase() === "IN" && String(rest.destCountry || "").toUpperCase() === "IN");
+    // Backstop for tabs opened before the two-search round trip: such a page
+    // still searches a domestic round trip in one go (one TraceId) and would
+    // only be refused at Payment Mode (RETURN_SEARCH_OUTDATED). Tell it now.
+    if (jt === 2 && req.body?.splitReturn !== true && rest.returnDate && tboSearchPayload.SearchType == null && domesticReturn()) {
+      sbtLogger.warn("[sbt-search] outdated page: round trip without splitReturn", { userId: req.user?.id });
+      return res.status(409).json({ error: APP_UPDATED_MESSAGE, message: APP_UPDATED_MESSAGE, code: "APP_UPDATED" });
+    }
     if (jt === 2 && req.body?.splitReturn === true && rest.returnDate && tboSearchPayload.SearchType == null) {
       const routeMargins = await flightRouteMargins(req.workspaceObjectId);
       const leg = (origin: string, destination: string, departDate: string): OneWayPayload => ({
@@ -638,9 +651,7 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
       });
       const outboundLeg = leg(rest.origin, rest.destination, rest.departDate);
       const returnLeg = leg(rest.destination, rest.origin, rest.returnDate);
-      const domestic = !isInternationalRoute([rest.origin, rest.destination])
-        || (String(rest.originCountry || "").toUpperCase() === "IN" && String(rest.destCountry || "").toUpperCase() === "IN");
-      if (domestic) {
+      if (domesticReturn()) {
         const [ob, ib] = await searchOneWayLegs([outboundLeg, returnLeg]);
         if (!ob.traceId && !ib.traceId) {
           sbtLogger.error("Round-trip one-way searches failed", { obError: ob.error, ibError: ib.error });

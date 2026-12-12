@@ -865,11 +865,25 @@ describe("round trip = two one-way searches, two TraceIds", () => {
     }
   });
 
-  it("an older page (no splitReturn) keeps the one JourneyType 2 search", async () => {
-    const r = await search({ origin: "DEL", destination: "BOM", JourneyType: 2 });
+  it("a page from before the update (no splitReturn) is told to reload at search time, before any TBO call", async () => {
+    const r = await search({ origin: "DEL", destination: "BOM", JourneyType: 2, originCountry: "IN", destCountry: "IN" });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe("APP_UPDATED");
+    expect(r.body.error).toMatch(/Plumbox has been updated\. Please reload/);
+    expect(calls()).toEqual([]);
+  });
+
+  it("an older page's international return still searches (one combined fare, one TraceId)", async () => {
+    split = false;
+    const r = await search({ origin: "DEL", destination: "DXB", JourneyType: 2, originCountry: "IN", destCountry: "AE" });
     expect(r.status).toBe(200);
-    expect(calls()).toEqual(["DEL-BOM 2027-01-10 JT2"]);
-    expect(r.body.Response.ReturnTraceId).toBeUndefined();
+    expect(calls()).toEqual(["DEL-DXB 2027-01-10 JT2"]);
+  });
+
+  it("Special Return (JourneyType 5) is unchanged: one search, one ticket", async () => {
+    const r = await search({ origin: "DEL", destination: "BOM", JourneyType: 5, originCountry: "IN", destCountry: "IN" });
+    expect(r.status).toBe(200);
+    expect(calls()).toEqual(["DEL-BOM 2027-01-10 JT5"]);
   });
 
   it("international return (one combined fare) keeps JourneyType 2: one ticket, one TraceId", async () => {
