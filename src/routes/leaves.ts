@@ -21,6 +21,7 @@ import { executeLeaveAccrual } from "../workers/leaveAccrual.worker.js";
 import { activeUserFilter } from "../utils/userActiveStatus.js";
 import { isPlatformStaff } from "../middleware/requirePlatformAdmin.js";
 import { isCustomerRoleCaller, refuseCustomerRole, STAFF_ONLY_BODY } from "../middleware/hrAccess.js";
+import { isInReportingLine, reportingLineUserIds } from "../services/leaveReportingLine.js";
 
 const r = Router();
 
@@ -65,6 +66,24 @@ function hasRole(req: Request, ...roles: string[]): boolean {
     return required.has(u) || u === "SUPERADMIN";
   });
 }
+
+/**
+ * May the caller approve / reject / cancel someone else's leave?
+ * HR / admin (and SUPERADMIN, via hasRole): anyone in the workspace.
+ * MANAGER: only people in their reporting line, i.e. direct reports and
+ * their reports at any depth (services/leaveReportingLine.ts), the same set
+ * GET /team lists. Anyone else: no.
+ */
+async function mayActOnOthersLeave(req: Request, leaveOwnerUserId: unknown): Promise<boolean> {
+  if (hasRole(req, "HR", "ADMIN")) return true;
+  if (!hasRole(req, "MANAGER")) return false;
+  return isInReportingLine(String((req as any).user.sub), leaveOwnerUserId);
+}
+
+const NOT_IN_LINE_BODY = {
+  error: "You can only act on leave for people in your reporting line.",
+  code: "NOT_IN_REPORTING_LINE",
+} as const;
 
 function computeDays(from: Date, to: Date, dayLength?: string): number {
   const diffMs = to.getTime() - from.getTime();
@@ -203,6 +222,8 @@ r.post(
       const approverId = (req as any).user.sub;
       const lr = await scopedFindById(Leave, req.params.id, (req as any).workspaceObjectId);
       if (!lr) return res.status(404).json({ error: "Leave request not found" });
+      if (!(await mayActOnOthersLeave(req, lr.userId)))
+        return res.status(403).json(NOT_IN_LINE_BODY);
       if (lr.status !== "PENDING")
         return res.status(400).json({ error: "Only PENDING leaves can be approved" });
 
@@ -272,6 +293,8 @@ r.post(
       const approverId = (req as any).user.sub;
       const lr = await scopedFindById(Leave, req.params.id, (req as any).workspaceObjectId);
       if (!lr) return res.status(404).json({ error: "Leave request not found" });
+      if (!(await mayActOnOthersLeave(req, lr.userId)))
+        return res.status(403).json(NOT_IN_LINE_BODY);
       if (lr.status !== "PENDING")
         return res.status(400).json({ error: "Only PENDING leaves can be rejected" });
 
@@ -325,7 +348,8 @@ r.post(
       if (!lr) return res.status(404).json({ error: "Leave request not found" });
 
       const isOwner = String(lr.userId) === userId;
-      const isAdmin = hasRole(req, "MANAGER", "HR", "ADMIN");
+      // HR / admin: anyone; a manager: only their reporting line.
+      const isAdmin = !isOwner && (await mayActOnOthersLeave(req, lr.userId));
 
       // Owner can cancel PENDING; admin can cancel PENDING or APPROVED
       if (isOwner && lr.status !== "PENDING") {
@@ -337,7 +361,9 @@ r.post(
         return res.status(403).json(STAFF_ONLY_BODY);
       }
       if (!isOwner && !isAdmin) {
-        return res.status(403).json({ error: "Not authorized to cancel this leave." });
+        return res.status(403).json(
+          hasRole(req, "MANAGER") ? NOT_IN_LINE_BODY : { error: "Not authorized to cancel this leave." },
+        );
       }
       if (!["PENDING", "APPROVED"].includes(lr.status as string)) {
         return res.status(400).json({
@@ -511,16 +537,9 @@ r.get(
         );
       }
 
-      // Manager: find employees where this user is the manager
-      const myEmployee = await Employee.findOne({ ownerId: userId });
-      if (myEmployee) {
-        const directReports = await Employee.find({
-          managerId: myEmployee._id,
-        }).select("ownerId");
-        teamUserIds = directReports
-          .map((e) => String(e.ownerId))
-          .filter(Boolean);
-      }
+      // Manager: everyone in their reporting line (direct + indirect), the
+      // same set approve / reject / cancel accept.
+      teamUserIds = [...(await reportingLineUserIds(String(userId)))];
 
       if (teamUserIds.length === 0) {
         return res.json([]);
@@ -529,6 +548,7 @@ r.get(
       const items = await Leave.find({
         userId: { $in: teamUserIds },
         status: "PENDING",
+        workspaceId: (req as any).workspaceObjectId,
       })
         .populate("userId", "firstName lastName email name")
         .sort({ createdAt: -1 });
