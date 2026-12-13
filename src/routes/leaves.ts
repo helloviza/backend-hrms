@@ -20,6 +20,7 @@ import {
 import { executeLeaveAccrual } from "../workers/leaveAccrual.worker.js";
 import { activeUserFilter } from "../utils/userActiveStatus.js";
 import { isPlatformStaff } from "../middleware/requirePlatformAdmin.js";
+import { refuseCustomerRole } from "../middleware/hrAccess.js";
 
 const r = Router();
 
@@ -529,8 +530,10 @@ r.get(
 );
 
 // ───────────────── TEAM LEAVE CALENDAR ─────────────────
+// Staff only: a customer-role login (travel client) gets 403.
 r.get(
   "/calendar",
+  refuseCustomerRole,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const userId = (req as any).user.sub;

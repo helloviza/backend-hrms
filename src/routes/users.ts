@@ -31,6 +31,7 @@ import { syncMembershipFromUser } from "../services/workspaceMembership.service.
 import { renameUser } from "../services/personNames.js";
 import { personName } from "../services/actorNames.js";
 import { ONBOARDED_WITHOUT_ACCESS_FILTER } from "../services/pendingAccess.js";
+import { canSeeSensitivePeopleData, refuseCustomerRole } from "../middleware/hrAccess.js";
 
 const r = Router();
 
@@ -98,6 +99,10 @@ async function tryDeleteOldAvatar(oldKey?: string) {
  * GET /api/users
  * List workspace-scoped users (for payroll, salary structure, etc.)
  *
+ * Customer-role logins: 403 (every caller is a staff page: pickers, CRM,
+ * tasks, salary structure). `ctc` only for HR / admin
+ * (middleware/hrAccess.ts canSeeSensitivePeopleData).
+ *
  * SUPERADMIN: may not have workspaceId in JWT. Resolves from
  * query param, x-workspace-id header, or falls back to the
  * first active workspace in the DB.
@@ -106,6 +111,7 @@ r.get(
   "/",
   requireAuth,
   requireWorkspace,
+  refuseCustomerRole,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       let workspaceId: mongoose.Types.ObjectId | null = req.workspaceObjectId || null;
@@ -152,8 +158,13 @@ r.get(
 
       const lim = Math.min(1000, Math.max(1, parseInt(limit, 10) || 500));
 
+      const withPay = await canSeeSensitivePeopleData(req);
       const users = await User.find(filter)
-        .select("_id name firstName lastName email employeeCode designation department status dateOfJoining ctc workspaceId")
+        .select(
+          withPay
+            ? "_id name firstName lastName email employeeCode designation department status dateOfJoining ctc workspaceId"
+            : "_id name firstName lastName email employeeCode designation department status dateOfJoining workspaceId",
+        )
         .limit(lim)
         .sort({ name: 1 })
         .lean();

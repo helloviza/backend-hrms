@@ -24,6 +24,7 @@ import {
   REIMBURSEMENT_HEADS,
 } from "../services/payroll.statutory.js";
 import EmployeeDeclaration from "../models/EmployeeDeclaration.js";
+import { requireHrAdminRole } from "../middleware/hrAccess.js";
 
 const r = Router();
 
@@ -617,9 +618,12 @@ r.post(
   }
 );
 
-/* ─── GET / — List all payroll runs ─── */
+/* ─── GET / — List all payroll runs ───
+ * HR / admin only: a run carries the company's gross, net, TDS and headcount.
+ * (Was open to every member of a payroll-enabled workspace.) */
 r.get(
   "/",
+  requireHrAdminRole,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const workspaceId = req.workspaceId;
@@ -640,9 +644,10 @@ r.get(
   }
 );
 
-/* ─── GET /:runId — Get run details ─── */
+/* ─── GET /:runId — Get run details (HR / admin only, as above) ─── */
 r.get(
   "/:runId",
+  requireHrAdminRole,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { runId } = req.params;

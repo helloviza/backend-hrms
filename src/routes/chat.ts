@@ -16,6 +16,7 @@ import {
 } from "../services/chatSSE.js";
 import logger from "../utils/logger.js";
 import { activeUserFilter } from "../utils/userActiveStatus.js";
+import { callerInHouseWorkspace, isCustomerRoleCaller, STAFF_ONLY_BODY } from "../middleware/hrAccess.js";
 
 const router = Router();
 
@@ -321,14 +322,23 @@ router.post(
 );
 
 // ─── GET /users ───────────────────────────────────────────────────────────────
-// All workspace users for the People tab, with online presence
+// All workspace users for the People tab, with online presence.
+// A customer-role login (travel client) gets name, email and avatar of its own
+// company's users only — no role, no last-seen — and nothing at all inside the
+// Plumtrips HOUSE workspace (middleware/hrAccess.ts).
 router.get("/users", requireAuth, requireWorkspace, async (req: Request, res: Response) => {
   const userId = String((req as any).user._id || (req as any).user.id);
   const wsId = String((req as any).workspaceObjectId);
+  const customerCaller = isCustomerRoleCaller(req);
+  if (customerCaller && callerInHouseWorkspace(req)) {
+    return res.status(403).json({ ok: false, ...STAFF_ONLY_BODY });
+  }
 
   const users = await User.find(
     { workspaceId: wsId, _id: { $ne: userId }, ...activeUserFilter() },
-    "name firstName lastName avatarUrl email hrmsAccessRole lastSeenAt"
+    customerCaller
+      ? "name firstName lastName avatarUrl email"
+      : "name firstName lastName avatarUrl email hrmsAccessRole lastSeenAt"
   ).lean();
 
   const enriched = (users as any[]).map((u) => ({

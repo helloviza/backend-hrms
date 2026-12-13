@@ -40,6 +40,12 @@ import { collectPendingWork, summarizePendingWork } from "../services/pendingWor
 import { syncMembershipFromUser } from "../services/workspaceMembership.service.js";
 import { actorName } from "../services/actorNames.js";
 import logger from "../utils/logger.js";
+import {
+  EMPLOYEE_DIRECTORY_FIELDS,
+  canSeeSensitivePeopleData,
+  pickFields,
+  refuseCustomerRole,
+} from "../middleware/hrAccess.js";
 
 const router = Router();
 
@@ -264,9 +270,15 @@ const REPORTING_LEVELS = [
  * GET /api/employees
  * List HRMS employees with search, filtering, and pagination.
  * Query params: search, department, designation, status (active|inactive|all), page, limit
+ *
+ * Customer-role logins: 403. HR / admin (admin-ish role or a `people` WRITE
+ * grant): the full record, as before. Every other staff member: the directory
+ * fields only (middleware/hrAccess.ts) — never pay, bank, ID numbers or
+ * personal details of colleagues.
  */
-router.get("/", requireAuth, requireWorkspace, async (req: any, res, next) => {
+router.get("/", requireAuth, requireWorkspace, refuseCustomerRole, async (req: any, res, next) => {
   try {
+    const fullRecord = await canSeeSensitivePeopleData(req);
     const search = String(req.query.search || "").trim();
     const department = String(req.query.department || "").trim();
     const designation = String(req.query.designation || "").trim();
@@ -481,7 +493,9 @@ router.get("/", requireAuth, requireWorkspace, async (req: any, res, next) => {
     });
 
     return res.json({
-      employees: flattened,
+      employees: fullRecord
+        ? flattened
+        : flattened.map((e: any) => pickFields(e, EMPLOYEE_DIRECTORY_FIELDS)),
       total,
       page,
       limit,
