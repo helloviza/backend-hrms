@@ -174,6 +174,13 @@ const noSupplierOrGatewayCalls = () => {
   expect(rzp.fetchRazorpayPayment).not.toHaveBeenCalled();
 };
 
+/** The TraceId's Search just ran: checkout refuses a TBO session over 12 min
+ *  old, and only a Search records when one started (services/sbtSessionAge.ts). */
+async function searched(...traceIds: string[]) {
+  const { recordSupplierSearch } = await import("../services/sbtSessionAge.js");
+  await recordSupplierSearch("FLIGHT", traceIds, new Date());
+}
+
 describe("old direct routes refuse customers", () => {
   for (const [path, body] of DIRECT_ROUTES) {
     it(`customer → 403 CHECKOUT_REQUIRED on ${path.replace(String(HELD_HOTEL), ":id")}`, async () => {
@@ -246,6 +253,7 @@ describe("Plumtrips staff only", () => {
 
 describe("checkout is unaffected for customers", () => {
   it("a customer's wallet checkout still tickets through the in-process handler", async () => {
+    await searched("T1");
     const fq = await as(request(app).post("/api/sbt/flights/farequote"), CUSTOMER, String(WS)).send({ TraceId: "T1", ResultIndex: "RI-1" });
     await as(request(app).post("/api/sbt/flights/ssr"), CUSTOMER, String(WS)).send({ TraceId: "T1", ResultIndex: "RI-1" });
     const q = fq.body.Response.Results.quoteId as string;
@@ -267,6 +275,7 @@ describe("checkout is unaffected for customers", () => {
   });
 
   it("a customer's card checkout still opens a Razorpay order", async () => {
+    await searched("T1");
     const fq = await as(request(app).post("/api/sbt/flights/farequote"), CUSTOMER, String(WS)).send({ TraceId: "T1", ResultIndex: "RI-1" });
     const q = fq.body.Response.Results.quoteId as string;
     const c = await as(request(app).post("/api/sbt/flights/checkout"), CUSTOMER, String(WS)).send({

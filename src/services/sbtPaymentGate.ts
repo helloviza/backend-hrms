@@ -332,8 +332,9 @@ export interface FlightPrice {
   ok: true; amount: number; base: number; addOn: number; quoteIds: string[]; resultIndexes: string[];
   isMultiCity: boolean;
   addOnBreakdown: { seat: number; meal: number; baggage: number };
-  // One entry per quote (leg): what it covers and its selling fare.
-  legs: Array<{ resultIndexes: string[]; sellingFare: number }>;
+  // One entry per quote (leg): what it covers, its selling fare, and its TBO
+  // session (search time + TraceIds) for the checkout's expiry check.
+  legs: Array<{ resultIndexes: string[]; sellingFare: number; searchedAt?: Date | null; traceIds?: string[] }>;
   // The margin the quotes recorded (null for a quote taken before margins were recorded).
   margin: PaymentMargin | null;
 }
@@ -390,7 +391,7 @@ export async function priceFlight(
   let fare = 0;
   let isMultiCity = false;
   const resultIndexes = new Set<string>();
-  const legs: Array<{ resultIndexes: string[]; sellingFare: number }> = [];
+  const legs: FlightPrice["legs"] = [];
   const margins: Array<QuoteMargin | null> = [];
   for (const id of ids) {
     const q = await loadScopedQuote(scope, id, "FLIGHT");
@@ -398,7 +399,10 @@ export async function priceFlight(
     fare += Number(q.sellingFare);
     margins.push(quoteMargin(q));
     if (q.isMultiCity === true) isMultiCity = true;
-    legs.push({ resultIndexes: ((q.resultIndexes || []) as string[]).map(String), sellingFare: Number(q.sellingFare) });
+    legs.push({
+      resultIndexes: ((q.resultIndexes || []) as string[]).map(String), sellingFare: Number(q.sellingFare),
+      searchedAt: q.searchedAt ? new Date(q.searchedAt) : null, traceIds: ((q.traceIds || []) as string[]).map(String),
+    });
     for (const ri of (q.resultIndexes || []) as string[]) if (ri) resultIndexes.add(String(ri));
   }
   const base = Math.ceil(fare);
@@ -414,11 +418,14 @@ export async function priceFlight(
 export async function priceHotelQuote(
   scope: { userId: string; workspaceId: string },
   quoteId: unknown,
-): Promise<{ ok: true; amount: number; bookingCode: string; quoteId: string; margin: PaymentMargin | null } | Refusal> {
+): Promise<{ ok: true; amount: number; bookingCode: string; quoteId: string; margin: PaymentMargin | null; searchedAt: Date | null } | Refusal> {
   const q = await loadScopedQuote(scope, quoteId, "HOTEL");
   const amount = Math.round(Number(q?.serverDisplayFare) || 0);
   if (!q || !(amount > 0)) return FARE_EXPIRED;
-  return { ok: true, amount, bookingCode: String(q.sourceRef), quoteId: String(quoteId), margin: paymentMargin([quoteMargin(q)]) };
+  return {
+    ok: true, amount, bookingCode: String(q.sourceRef), quoteId: String(quoteId), margin: paymentMargin([quoteMargin(q)]),
+    searchedAt: q.searchedAt ? new Date(q.searchedAt) : null,
+  };
 }
 
 /** The latest scoped hotel quote for a BookingCode (hold → voucher pricing). */

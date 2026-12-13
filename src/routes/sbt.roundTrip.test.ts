@@ -198,8 +198,16 @@ beforeEach(async () => {
 type Air = "LCC" | "GDS";
 /** Return flights (ResultIndex IB) come from their own one-way search: T2. */
 const traceOf = (ri: string) => (ri === "IB" ? "T2" : "T1");
+/** The TraceId's Search just ran: checkout refuses a TBO session over 12 min
+ *  old, and only a Search records when one started (services/sbtSessionAge.ts). */
+async function searched(...traceIds: string[]) {
+  const { recordSupplierSearch } = await import("../services/sbtSessionAge.js");
+  await recordSupplierSearch("FLIGHT", traceIds, new Date());
+}
+
 async function quote(w: Who, ri: string, air: Air) {
   lccByRi[ri] = air === "LCC";
+  await searched(traceOf(ri));
   const fq = await as(request(app).post("/api/sbt/flights/farequote"), w).send({ TraceId: traceOf(ri), ResultIndex: ri });
   expect(fq.status).toBe(200);
   await as(request(app).post("/api/sbt/flights/ssr"), w).send({ TraceId: traceOf(ri), ResultIndex: ri });

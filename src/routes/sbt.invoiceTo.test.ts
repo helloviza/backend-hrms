@@ -123,7 +123,7 @@ let quoteSeq = 0;
 async function quote() {
   quoteSeq += 1;
   const quoteId = `q-${quoteSeq}`;
-  await col("sbtquotes").insertOne({ quoteId, product: "HOTEL", userId: String(BOOKER), workspaceId: String(WS), serverDisplayFare: 31860, sourceRef: `BC-${quoteSeq}`, createdAt: new Date() } as any);
+  await col("sbtquotes").insertOne({ quoteId, product: "HOTEL", userId: String(BOOKER), workspaceId: String(WS), serverDisplayFare: 31860, sourceRef: `BC-${quoteSeq}`, searchedAt: new Date(), createdAt: new Date() } as any);
   return { quoteId, bookingCode: `BC-${quoteSeq}` };
 }
 async function checkout(mode: "official" | "personal", invoiceTo?: unknown) {

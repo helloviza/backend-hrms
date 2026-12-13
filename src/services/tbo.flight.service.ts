@@ -1,5 +1,6 @@
 import { getTBOToken, getTokenAcquiredAt, clearTBOToken } from "./tbo.auth.service.js";
 import { assertSupplierWriteAllowed } from "./houseSbt.js";
+import { recordFlightSearch } from "./sbtSessionAge.js";
 import { logTBOCall } from "../utils/tboFileLogger.js";
 import { writeFile, mkdir } from "fs/promises";
 import path from "path";
@@ -274,7 +275,12 @@ export async function searchFlights(params: {
   if (tboRequestBody.SearchType) {
     console.log('[TBO RAW SEARCH BODY]', JSON.stringify(tboRequestBody, null, 2));
   }
-  return post("/Search", tboRequestBody);
+  // The TraceId's session starts at this Search: stamped before the call, so
+  // the recorded time is never later than TBO's (services/sbtSessionAge.ts).
+  const searchedAt = new Date();
+  const result = await post("/Search", tboRequestBody);
+  await recordFlightSearch(result, searchedAt);
+  return result;
 }
 
 export async function searchMultiCity(params: {
@@ -300,7 +306,8 @@ export async function searchMultiCity(params: {
     PreferredArrivalTime: `${seg.departDate}T00:00:00`,
   }));
 
-  return post("/Search", {
+  const searchedAt = new Date();
+  const result = await post("/Search", {
     EndUserIp: endUserIp,
     TokenId: token,
     AdultCount: String(params.adults ?? 1),
@@ -313,6 +320,8 @@ export async function searchMultiCity(params: {
     Segments,
     Sources: null,
   });
+  await recordFlightSearch(result, searchedAt);
+  return result;
 }
 
 export async function getFareQuote(params: {

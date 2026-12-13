@@ -250,7 +250,15 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals());
 
 /* ── helpers ── */
+/** The TraceId's Search just ran: checkout refuses a TBO session over 12 min
+ *  old, and only a Search records when one started (services/sbtSessionAge.ts). */
+async function searched(...traceIds: string[]) {
+  const { recordSupplierSearch } = await import("../services/sbtSessionAge.js");
+  await recordSupplierSearch("FLIGHT", traceIds, new Date());
+}
+
 async function quote(ri = "RI-1", userId = BOOKER, ws = String(WS)) {
+  await searched("T1");
   const fq = await as(request(app).post("/api/sbt/flights/farequote"), userId, ws).send({ TraceId: "T1", ResultIndex: ri, originCountry: "IN", destCountry: "IN" });
   expect(fq.status).toBe(200);
   return fq;
@@ -316,6 +324,7 @@ describe("flight customer responses carry selling prices only", () => {
   it("/farequote refuses when the quote cannot be stored (the net would be lost)", async () => {
     const SBTQuote = mongoose.model("SBTQuote");
     const spy = vi.spyOn(SBTQuote, "create").mockRejectedValueOnce(new Error("db down") as never);
+    await searched("T1");
     const r = await as(request(app).post("/api/sbt/flights/farequote")).send({ TraceId: "T1", ResultIndex: "RI-1" });
     spy.mockRestore();
     expect(r.status).toBe(503);

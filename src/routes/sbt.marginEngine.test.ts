@@ -278,6 +278,13 @@ const WS2_DOM = 10780;
 
 /* ═════════════════════════ flights ═════════════════════════ */
 
+/** The TraceId's Search just ran: checkout refuses a TBO session over 12 min
+ *  old, and only a Search records when one started (services/sbtSessionAge.ts). */
+async function searched(...traceIds: string[]) {
+  const { recordSupplierSearch } = await import("../services/sbtSessionAge.js");
+  await recordSupplierSearch("FLIGHT", traceIds, new Date());
+}
+
 describe("flight pricing paths use the caller's company margin, by the route's own airports", () => {
   it("/search: per company and per result; the browser's 'IN'/'IN' is ignored", async () => {
     const a = await as(request(app).post("/api/sbt/flights/search")).send({ JourneyType: 1, origin: "DEL", destination: "X", ...LYING });
@@ -321,6 +328,7 @@ describe("flight pricing paths use the caller's company margin, by the route's o
   });
 
   it("/farequote records the margin that priced the quote: percent, source, override, defaults version", async () => {
+    await searched("T1");
     const d = await as(request(app).post("/api/sbt/flights/farequote")).send({ TraceId: "T1", ResultIndex: "RI-D", ...LYING });
     expect(d.status).toBe(200);
     expect(d.body.Response.Results.Fare.PublishedFare).toBe(WS_DOM);
@@ -329,6 +337,7 @@ describe("flight pricing paths use the caller's company margin, by the route's o
       sellingFare: WS_DOM, marginPct: 5, marginSource: "OVERRIDE", marginOverrideId: overrideId,
       marginVersion: 3, isInternational: false, marginAmount: WS_DOM - 9800,
     });
+    await searched("T1");
     const i = await as(request(app).post("/api/sbt/flights/farequote")).send({ TraceId: "T1", ResultIndex: "RI-I", ...LYING });
     const qi: any = await col("sbtquotes").findOne({ quoteId: i.body.quoteId });
     expect(qi).toMatchObject({ sellingFare: ALL_INTL, marginPct: 12, marginSource: "DEFAULT", isInternational: true, marginAmount: 2400 });
@@ -340,6 +349,7 @@ describe("flight pricing paths use the caller's company margin, by the route's o
     invalidateMarginCache();
     const s = await as(request(app).post("/api/sbt/flights/search")).send({ JourneyType: 1 });
     expect(s.body.Response.Results[0].map(pubOf)).toEqual([9800, 20000]);
+    await searched("T1");
     const d = await as(request(app).post("/api/sbt/flights/farequote")).send({ TraceId: "T1", ResultIndex: "RI-D" });
     expect(await col("sbtquotes").findOne({ quoteId: d.body.quoteId })).toMatchObject({ sellingFare: 9800, marginPct: 0, marginSource: "OFF" });
   });
@@ -375,6 +385,7 @@ describe("flight checkout: the recorded margin travels to the booking; add-ons a
     passengers: [{ firstName: "Asha", lastName: "Rao", paxType: "adult", isLead: true }],
   };
   async function bookLcc(seat: boolean) {
+    await searched("T1");
     const fq = await as(request(app).post("/api/sbt/flights/farequote")).send({ TraceId: "T1", ResultIndex: "RI-D" });
     await as(request(app).post("/api/sbt/flights/ssr")).send({ TraceId: "T1", ResultIndex: "RI-D" });
     const r = await as(request(app).post("/api/sbt/flights/checkout")).send({
@@ -415,6 +426,7 @@ describe("flight checkout: the recorded margin travels to the booking; add-ons a
   });
 
   it("reissue: the margin applies to the fare difference; the airline's change fee passes through at cost", async () => {
+    await searched("T1");
     const fq = await as(request(app).post("/api/sbt/flights/farequote")).send({ TraceId: "T1", ResultIndex: "RI-R" });
     expect(fq.status).toBe(200);
     const scopeReq = { user: { _id: String(BOOKER), id: String(BOOKER) }, workspaceObjectId: WS, workspaceId: String(WS) };

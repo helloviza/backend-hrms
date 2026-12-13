@@ -37,7 +37,6 @@ import {
   getCachedCountryList,
   validatePaxRooms,
   hotelNameIndex,
-  HOTEL_SESSION_TTL_MS,
   PRIORITY_COUNTRY_CODES,
 } from "../services/tbo.hotel.shared.js";
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
@@ -84,6 +83,7 @@ import {
 import { TBO_URLS } from "../config/tboUrls.js";
 import { hotelBookingRefundable, hotelCancelNow, tboRoomRefundable } from "../services/sbtHotelRefund.js";
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
+import { recordSupplierSearch, searchedAtOf, hotelBookingCodeOpen, forgetHotelBookingCode } from "../services/sbtSessionAge.js";
 
 // TBO cert Item 31 — TBO recommends ≥120s before calling GetBookingDetail.
 const DEFERRED_STATUS_CHECK_DELAY_MS = 120_000;
@@ -314,23 +314,20 @@ async function requireHotelAccess(req: any, res: any, next: any) {
 // HOTEL_SESSION_TTL_MS now live in services/tbo.hotel.shared.ts.
 
 const searchCache = new Map<string, { data: unknown; ts: number }>();
-// bookingCodeTimestamps maps each TBO BookingCode → search timestamp for session-age validation
-const bookingCodeTimestamps = new Map<string, number>();
 
-function validateBookingCodeAge(bookingCode: string): boolean {
-  const ts = bookingCodeTimestamps.get(bookingCode);
-  if (!ts) return false;
-  if (Date.now() - ts > HOTEL_SESSION_TTL_MS) {
-    bookingCodeTimestamps.delete(bookingCode);
-    bookingCodeInternational.delete(bookingCode);
-    return false;
-  }
-  return true;
+// BookingCode session age (40 min, TBO Op Rule 7): when each BookingCode's
+// search ran is stored in Mongo (services/sbtSessionAge.ts), not in memory, so
+// an App Runner restart or a second instance does not lose it (2026-12-14).
+// Checked at /prebook, validate-before-payment and /book (backstop); the
+// checkout handler checks the quote's copy before any money moves.
+function validateBookingCodeAge(bookingCode: string): Promise<boolean> {
+  return hotelBookingCodeOpen(bookingCode);
 }
 
 // Domestic / international of each BookingCode as /search or /rooms classified
 // it on the server (hotel / city master), so /prebook prices the room the way
-// it was shown. Same lifetime and instance affinity as bookingCodeTimestamps.
+// it was shown. In memory, per instance (bookingCodeIsInternational falls back
+// to the hotel / city master on a miss).
 const bookingCodeInternational = new Map<string, boolean>();
 // The same per hotel code, from city searches (a hotel the master does not
 // know is classified by the searched city) — read by /rooms.
@@ -865,17 +862,20 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
     // this — it never proceeds to prebook on its own endpoint.
     searchCache.set(result.searchId, { data: result.hotels, ts: result.searchTs });
     if (hotelCodeInternational.size > 50_000) hotelCodeInternational.clear();
+    const searchedCodes: string[] = [];
     for (const h of result.hotels as any[]) {
       if (typeof h?._isInternational === "boolean" && h?.HotelCode) hotelCodeInternational.set(String(h.HotelCode), h._isInternational);
       if (Array.isArray(h?.Rooms)) {
         for (const r of h.Rooms) {
           if (r?.BookingCode) {
-            bookingCodeTimestamps.set(r.BookingCode, result.searchTs);
+            searchedCodes.push(r.BookingCode);
             if (typeof h._isInternational === "boolean") bookingCodeInternational.set(r.BookingCode, h._isInternational);
           }
         }
       }
     }
+    // Before replying, so a /prebook straight after (any instance) finds it.
+    await recordSupplierSearch("HOTEL", searchedCodes, new Date(result.searchTs || Date.now()));
 
     // Rooms from an allow-list: selling total + per-night selling rate, no net,
     // DayRates, RSP or commission (services/sbtQuote.ts customerRoom). Each
@@ -910,7 +910,7 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
     const { BookingCode, searchPrice } = req.body;
     if (!BookingCode) return res.status(400).json({ error: "BookingCode required" });
 
-    if (!validateBookingCodeAge(BookingCode)) {
+    if (!(await validateBookingCodeAge(BookingCode))) {
       return res.status(410).json({
         code: "SESSION_EXPIRED_RESEARCH_REQUIRED",
         message: "Your search session has expired. Please search again to continue.",
@@ -1009,6 +1009,7 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
     // The quote is the ONLY place the net lives: /book, validate-before-payment and
     // bookings/save read NetAmount, the RSP floor, commission and TDS from it.
     const prebookQuoteId = randomUUID();
+    const prebookSearchedAt = await searchedAtOf("HOTEL", BookingCode);
     try {
       await SBTQuote.create({
         quoteId: prebookQuoteId,
@@ -1018,6 +1019,8 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
         sourceRef: BookingCode,
         workspaceId: callerScope(req).workspaceId,
         userId: callerScope(req).userId,
+        // When this BookingCode's search ran: checkout refuses past 40 min.
+        ...(prebookSearchedAt ? { searchedAt: prebookSearchedAt } : {}),
         netAmount,
         ...(typeof recommendedSellingRate === "number" ? { recommendedSellingRate } : {}),
         agentCommission,
@@ -1079,8 +1082,8 @@ router.post("/validate-before-payment", requireSBT, requireHotelAccess, ...sbtBo
       corporatePAN,
     } = req.body;
 
-    // Session check — same guard as /book (validateBookingCodeAge uses in-memory map)
-    if (BookingCode && !validateBookingCodeAge(BookingCode)) {
+    // Session check — same guard as /book (validateBookingCodeAge reads Mongo)
+    if (BookingCode && !(await validateBookingCodeAge(BookingCode))) {
       return res.status(400).json({
         valid: false,
         errors: [{ field: "session", code: "SESSION_EXPIRED", message: "Your search session has expired. Please search again to continue." }],
@@ -1207,7 +1210,8 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
 
     if (!BookingCode) return res.status(400).json({ error: "BookingCode required" });
 
-    if (!validateBookingCodeAge(BookingCode)) {
+    // Backstop: checkout already checked the quote's search time before money.
+    if (!(await validateBookingCodeAge(BookingCode))) {
       return res.status(410).json({
         code: "SESSION_EXPIRED_RESEARCH_REQUIRED",
         message: "Your search session has expired. Please search again to continue.",
@@ -1701,7 +1705,7 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
       // terminate every concurrent user's 40-min session window (CROSS-011).
       searchCache.clear();
       if (BookingCode) {
-        bookingCodeTimestamps.delete(BookingCode);
+        await forgetHotelBookingCode(BookingCode);
       }
 
       // TBO textual cancellation policy from Book response (spec line 2425). Used by the
@@ -3625,12 +3629,14 @@ router.post("/rooms", requireAuth, requireSBT, requireHotelAccess, async (req: a
     // /search): rooms from the same allow-list, selling only.
     const roomsIntl = await bookingCodeIsInternational("", hotelCode);
     const roomsTs = Date.now();
+    const roomCodes: string[] = [];
     for (const r of match.Rooms as any[]) {
       if (r?.BookingCode) {
-        bookingCodeTimestamps.set(r.BookingCode, roomsTs);
+        roomCodes.push(r.BookingCode);
         bookingCodeInternational.set(r.BookingCode, roomsIntl);
       }
     }
+    await recordSupplierSearch("HOTEL", roomCodes, new Date(roomsTs));
     const roomsMargin = await resolveMargin(req.workspaceObjectId, "hotel", roomsIntl);
     res.json({ ok: true, rooms: (match.Rooms as any[]).map((room: any) => customerRoom(room, roomsMargin.pct)) });
   } catch (err: unknown) {

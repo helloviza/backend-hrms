@@ -1,0 +1,139 @@
+/**
+ * TBO search-session age (2026-12-14). Never take money for a booking whose
+ * TBO session has expired, or is about to.
+ *
+ * - Flights: a TraceId lives ~15 min from its Search. Checkout refuses past
+ *   FLIGHT_SESSION_TTL_MS (12 min), leaving room for payment and Book/Ticket.
+ * - Hotels: a BookingCode is good for 40 min from the search that returned it
+ *   (TBO Op Rule 7, HOTEL_SESSION_TTL_MS).
+ *
+ * When a session started is stored in Mongo (models/SBTSupplierSearch.ts) at
+ * Search, copied onto the quote (SBTQuote.searchedAt) at FareQuote / PreBook,
+ * and checked by the checkout handler (services/sbtFulfil.ts) before any wallet
+ * reservation or Razorpay order. Mongo, not memory, so a restart or a second
+ * App Runner instance sees the same time. A session we have no time for is
+ * treated as expired: refusing costs a new search, guessing could cost money.
+ */
+import mongoose from "mongoose";
+import SBTSupplierSearch from "../models/SBTSupplierSearch.js";
+import { HOTEL_SESSION_TTL_MS } from "./tbo.hotel.shared.js";
+import { sbtLogger } from "../utils/logger.js";
+
+export const FLIGHT_SESSION_TTL_MS = 12 * 60 * 1000;
+export { HOTEL_SESSION_TTL_MS };
+
+type Product = "FLIGHT" | "HOTEL";
+
+/** One document holds at most this many keys (a city search can return thousands of rooms). */
+const KEYS_PER_DOC = 1000;
+
+export const FLIGHT_SESSION_EXPIRED = {
+  ok: false as const,
+  status: 410,
+  code: "FARE_EXPIRED",
+  error: "Fares have expired. Please search again; nothing has been charged.",
+};
+export const HOTEL_SESSION_EXPIRED = {
+  ok: false as const,
+  status: 410,
+  code: "FARE_EXPIRED",
+  error: "Your search session has expired. Please search again; nothing has been charged.",
+};
+
+const dbReady = () => mongoose.connection.readyState === 1;
+
+/** Record that a search started a session at `searchedAt`. Best effort: a
+ *  failure is logged, and the session then counts as expired at checkout. */
+export async function recordSupplierSearch(product: Product, keys: unknown[], searchedAt: Date): Promise<void> {
+  const unique = [...new Set(keys.filter(Boolean).map(String))];
+  if (!unique.length || !dbReady()) return;
+  const docs = [];
+  for (let i = 0; i < unique.length; i += KEYS_PER_DOC) {
+    docs.push({ product, keys: unique.slice(i, i + KEYS_PER_DOC), searchedAt });
+  }
+  try {
+    await SBTSupplierSearch.insertMany(docs, { ordered: false });
+  } catch (err: any) {
+    sbtLogger.error("[sbt-session] search time not stored; checkout will ask for a new search", {
+      product, keys: unique.length, err: err?.message,
+    });
+  }
+}
+
+/** A flight Search reply: its TraceId (and a split return's ReturnTraceId). */
+export async function recordFlightSearch(result: any, searchedAt: Date): Promise<void> {
+  const r = result?.Response;
+  await recordSupplierSearch("FLIGHT", [r?.TraceId, r?.ReturnTraceId], searchedAt);
+}
+
+/** When the latest search returning this key started, or null if none is known. */
+export async function searchedAtOf(product: Product, key: unknown): Promise<Date | null> {
+  if (!key || !dbReady()) return null;
+  const row = (await SBTSupplierSearch.findOne({ product, keys: String(key) })
+    .sort({ searchedAt: -1 })
+    .select("searchedAt")
+    .lean()) as { searchedAt?: Date } | null;
+  return row?.searchedAt ? new Date(row.searchedAt) : null;
+}
+
+/** The latest known search time over several keys (a quote holds request and reply TraceIds). */
+export async function searchedAtOfAny(product: Product, keys: unknown[]): Promise<Date | null> {
+  let best: Date | null = null;
+  for (const k of [...new Set(keys.filter(Boolean).map(String))]) {
+    const t = await searchedAtOf(product, k);
+    if (t && (!best || t > best)) best = t;
+  }
+  return best;
+}
+
+/** No known start, or older than the TTL. */
+export function sessionExpired(searchedAt: Date | string | null | undefined, ttlMs: number, now = Date.now()): boolean {
+  if (!searchedAt) return true;
+  const t = new Date(searchedAt).getTime();
+  if (!Number.isFinite(t)) return true;
+  return now - t > ttlMs;
+}
+
+/** How long ago the session started, for the browser's timer (skew-free). */
+export function sessionAgeMs(searchedAt: Date | null | undefined, now = Date.now()): number | null {
+  if (!searchedAt) return null;
+  return Math.max(0, now - new Date(searchedAt).getTime());
+}
+
+/** After a successful hotel Book: the BookingCode is spent. */
+export async function forgetHotelBookingCode(bookingCode: unknown): Promise<void> {
+  if (!bookingCode || !dbReady()) return;
+  try {
+    await SBTSupplierSearch.updateMany({ product: "HOTEL", keys: String(bookingCode) }, { $pull: { keys: String(bookingCode) } });
+  } catch (err: any) {
+    sbtLogger.warn("[sbt-session] booked BookingCode not cleared", { err: err?.message });
+  }
+}
+
+/** /prebook, validate and /book: is this BookingCode's session still open? */
+export async function hotelBookingCodeOpen(bookingCode: unknown, now = Date.now()): Promise<boolean> {
+  return !sessionExpired(await searchedAtOf("HOTEL", bookingCode), HOTEL_SESSION_TTL_MS, now);
+}
+
+/** Checkout, flights: every leg's quote must still be inside its TraceId's
+ *  session. Each leg carries its own TraceId (a round trip has two). */
+export async function flightLegsExpired(
+  legs: Array<{ searchedAt?: Date | string | null; traceIds?: string[] }>,
+  now = Date.now(),
+): Promise<boolean> {
+  if (!legs.length) return true;
+  for (const leg of legs) {
+    const at = leg.searchedAt || (await searchedAtOfAny("FLIGHT", leg.traceIds || []));
+    if (sessionExpired(at, FLIGHT_SESSION_TTL_MS, now)) return true;
+  }
+  return false;
+}
+
+/** Checkout, hotels: the quote's search time, else the BookingCode's. */
+export async function hotelQuoteExpired(
+  q: { searchedAt?: Date | string | null; bookingCode?: string },
+  now = Date.now(),
+): Promise<boolean> {
+  const at = q.searchedAt || (await searchedAtOf("HOTEL", q.bookingCode));
+  return sessionExpired(at, HOTEL_SESSION_TTL_MS, now);
+}

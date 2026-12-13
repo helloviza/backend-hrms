@@ -46,6 +46,7 @@ import { billingModeOfWorkspace } from "./sbtWalletMode.js";
 import { hasPricedAddOns, legFlightOfSave, ownLegAddOns, type LegFlight } from "./sbtLegAddOns.js";
 import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
+import { flightLegsExpired, hotelQuoteExpired, FLIGHT_SESSION_EXPIRED, HOTEL_SESSION_EXPIRED } from "./sbtSessionAge.js";
 
 type AnyObj = Record<string, any>;
 type Handler = (req: any, res: any) => unknown;
@@ -921,6 +922,15 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
         if (!ris.length || ris.some((ri) => !ri || !p.resultIndexes.includes(ri))) {
           return res.status(410).json({ error: "Fare expired, please search again", code: "FARE_EXPIRED" });
         }
+        // TBO session: every leg's TraceId must be under 12 min from its Search
+        // (a round trip has two). Refused here, before any wallet reservation
+        // or Razorpay order (services/sbtSessionAge.ts).
+        if (await flightLegsExpired(p.legs)) {
+          sbtLogger.warn("[sbt-fulfil] checkout refused: TBO flight session expired", {
+            kind, legs: p.legs.length, userId: scope.userId, workspaceId: scope.workspaceId,
+          });
+          return send(res, FLIGHT_SESSION_EXPIRED);
+        }
         if (kind === "FLIGHT_MULTI" && (request.legs || []).length !== (b.quoteIds || []).length) {
           return res.status(400).json({ error: "Every leg needs its own fare quote", code: "LEG_NOT_QUOTED" });
         }
@@ -963,6 +973,15 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
         if (isRefusal(p)) return send(res, p);
         if (String(request.BookingCode || "") !== p.bookingCode) {
           return res.status(410).json({ error: "Fare expired, please search again", code: "FARE_EXPIRED" });
+        }
+        // TBO session: 40 min from the search that returned this BookingCode
+        // (read from Mongo, so restarts and other instances agree). Before money;
+        // /book keeps its own check as a backstop.
+        if (await hotelQuoteExpired({ searchedAt: p.searchedAt, bookingCode: p.bookingCode })) {
+          sbtLogger.warn("[sbt-fulfil] checkout refused: TBO hotel session expired", {
+            userId: scope.userId, workspaceId: scope.workspaceId,
+          });
+          return send(res, HOTEL_SESSION_EXPIRED);
         }
         row = {
           product, ...scope, quoteIds: [p.quoteId], bookingCode: p.bookingCode, amount: p.amount, baseAmount: p.amount,

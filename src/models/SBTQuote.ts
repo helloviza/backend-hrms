@@ -61,6 +61,11 @@ export interface ISBTQuote extends Document {
   marginVersion?: number;
   isInternational?: boolean;
   marginAmount?: number;
+  // When the TBO search session behind this quote started (flight: the
+  // TraceId's Search; hotel: the search that returned the BookingCode).
+  // Checkout refuses an expired session before money moves (services/sbtSessionAge.ts).
+  // Absent on quotes taken before 2026-12-14, or when the search time was not stored.
+  searchedAt?: Date;
   createdAt: Date;
 }
 
@@ -96,6 +101,7 @@ const SBTQuoteSchema = new Schema<ISBTQuote>({
   marginVersion: { type: Number },
   isInternational: { type: Boolean },
   marginAmount: { type: Number },
+  searchedAt: { type: Date },
   // TTL: rows self-expire 60 min after creation. This exceeds the
   // quote→pay→book window with margin; tunable if that window ever grows.
   createdAt: { type: Date, default: Date.now, expires: 3600 },

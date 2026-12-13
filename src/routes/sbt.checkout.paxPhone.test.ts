@@ -166,7 +166,15 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+/** The TraceId's Search just ran: checkout refuses a TBO session over 12 min
+ *  old, and only a Search records when one started (services/sbtSessionAge.ts). */
+async function searched(...traceIds: string[]) {
+  const { recordSupplierSearch } = await import("../services/sbtSessionAge.js");
+  await recordSupplierSearch("FLIGHT", traceIds, new Date());
+}
+
 async function quote(userId = BOOKER, ws?: string, roles?: string[]) {
+  await searched("T1");
   const fq = await as(request(app).post("/api/sbt/flights/farequote"), userId, ws, roles).send({ TraceId: "T1", ResultIndex: "RI-1" });
   await as(request(app).post("/api/sbt/flights/ssr"), userId, ws, roles).send({ TraceId: "T1", ResultIndex: "RI-1" });
   return fq.body.Response.Results.quoteId as string;

@@ -154,7 +154,15 @@ beforeEach(async () => {
   rzp.refundRazorpayPayment.mockImplementation(async (_p: string, amt: number) => ({ id: `rfnd_${++seq}`, amount: amt }));
 });
 
+/** The TraceId's Search just ran: checkout refuses a TBO session over 12 min
+ *  old, and only a Search records when one started (services/sbtSessionAge.ts). */
+async function searched(...traceIds: string[]) {
+  const { recordSupplierSearch } = await import("../services/sbtSessionAge.js");
+  await recordSupplierSearch("FLIGHT", traceIds, new Date());
+}
+
 async function quote(ri = "RI-1", userId = BOOKER, ws?: string) {
+  await searched("T1");
   const fq = await as(request(app).post("/api/sbt/flights/farequote"), userId, ws).send({ TraceId: "T1", ResultIndex: ri });
   await as(request(app).post("/api/sbt/flights/ssr"), userId, ws).send({ TraceId: "T1", ResultIndex: ri });
   return fq.body.Response.Results.quoteId as string;

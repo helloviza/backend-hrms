@@ -114,6 +114,7 @@ import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
 import { personName } from "../services/actorNames.js";
 import { tboCancelGuard, confirmExternalRefund, externalRefundCalc, ALREADY_CANCELLED_TEXT, PARTLY_CANCELLED_TEXT } from "../services/sbtFlightTboSync.js";
 import SBTFlightRefund from "../models/SBTFlightRefund.js";
+import { searchedAtOfAny, sessionAgeMs } from "../services/sbtSessionAge.js";
 
 const router = express.Router();
 
@@ -829,6 +830,7 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
     const marginPct = margin.pct;
     const rawFare = fareResults?.Fare;
     let fqQuoteId: string | undefined;
+    let fqSearchedAt: Date | null = null;
     if (rawFare) {
       fqQuoteId = randomUUID();
       const netPublished = Number(rawFare.PublishedFare) || 0;
@@ -840,6 +842,8 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
         const fqIsMultiCity =
           req.body?.isMultiCity === true || (await isMultiCityTrace([req.body?.TraceId]));
         if (fqIsMultiCity) await rememberMultiCityTraces([result?.Response?.TraceId]);
+        // When this TraceId's Search ran: checkout refuses past 12 min.
+        fqSearchedAt = await searchedAtOfAny("FLIGHT", [req.body?.TraceId, result?.Response?.TraceId]);
         await SBTQuote.create({
           quoteId: fqQuoteId,
           product: "FLIGHT",
@@ -868,6 +872,7 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
           ...(typeof fareResults?.IsGSTMandatory === "boolean" ? { isGstMandatory: fareResults.IsGSTMandatory } : {}),
           // LCC (ticket-lcc) or GDS (Book → Ticket): a round trip's return leg is booked by this.
           ...(typeof fareResults?.IsLCC === "boolean" ? { isLCC: fareResults.IsLCC } : {}),
+          ...(fqSearchedAt ? { searchedAt: fqSearchedAt } : {}),
         });
       } catch (qErr: any) {
         // Booking needs this quote (the net lives only here): no quote, no fare.
@@ -891,6 +896,9 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
       ismealmandatory: fareResults?.ismealmandatory || false,
       corporateBookingAllowed,
       quoteId: fqQuoteId,
+      // How long ago this TraceId's Search ran (ms, null if unknown): the page
+      // starts its session timer from the Search, not from this FareQuote.
+      sessionAgeMs: sessionAgeMs(fqSearchedAt),
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
