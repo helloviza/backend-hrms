@@ -20,12 +20,22 @@ import {
 import { executeLeaveAccrual } from "../workers/leaveAccrual.worker.js";
 import { activeUserFilter } from "../utils/userActiveStatus.js";
 import { isPlatformStaff } from "../middleware/requirePlatformAdmin.js";
-import { refuseCustomerRole } from "../middleware/hrAccess.js";
+import { isCustomerRoleCaller, refuseCustomerRole, STAFF_ONLY_BODY } from "../middleware/hrAccess.js";
 
 const r = Router();
 
 r.use(requireAuth);
 r.use(requireWorkspace);
+
+// Who reads what (security fix 2026-12-13):
+//   • Every logged-in user, client logins included, may read and act on their
+//     OWN leave: /balance, /mine, /my, /apply, cancelling their own request
+//     (My Space calls /balance for every role).
+//   • Anyone else's leave (team approvals, approve / reject, cancelling
+//     someone else's, the calendar, every /admin route) is staff-only: a
+//     customer-role login (travel client) gets 403 before the existing
+//     MANAGER / HR / ADMIN checks run.
+r.use("/admin", refuseCustomerRole);
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -176,6 +186,7 @@ r.post(
 // ───────────────── APPROVE ─────────────────
 r.post(
   "/:id/approve",
+  refuseCustomerRole,
   audit("leave-approve"),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -244,6 +255,7 @@ r.post(
 // ───────────────── REJECT ─────────────────
 r.post(
   "/:id/reject",
+  refuseCustomerRole,
   audit("leave-reject"),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -320,6 +332,9 @@ r.post(
         return res.status(400).json({
           error: "You can only cancel your own PENDING leave requests.",
         });
+      }
+      if (!isOwner && isCustomerRoleCaller(req)) {
+        return res.status(403).json(STAFF_ONLY_BODY);
       }
       if (!isOwner && !isAdmin) {
         return res.status(403).json({ error: "Not authorized to cancel this leave." });
@@ -475,6 +490,7 @@ r.get(
 // ───────────────── TEAM APPROVALS ─────────────────
 r.get(
   "/team",
+  refuseCustomerRole,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const userId = (req as any).user.sub;
