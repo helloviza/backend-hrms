@@ -428,12 +428,26 @@ export function customerFlightBooking(doc: any): AnyObj {
     const c = d.cancellation as AnyObj;
     d.cancellation = {
       refundStatus: c.refundStatus,
+      // EXTERNAL: cancelled with the airline outside Plumbox (services/sbtFlightTboSync.ts).
+      ...(c.source ? { source: c.source } : {}),
       ...(c.refundStatus === "SETTLED" ? {
         farePaid: c.farePaid, airlineCharge: c.airlineCharge, serviceFee: c.serviceFee,
         plumtripsFee: c.plumtripsFee, refundDue: c.refundDue, settledAt: c.settledAt, payoutMode: c.payoutMode,
       } : {}),
     };
   }
+  // Passengers / legs cancelled with the airline outside Plumbox, and each one's refund state.
+  if (isObj(d.externalCancellation)) {
+    const x = d.externalCancellation as AnyObj;
+    d.externalCancellation = {
+      state: x.state,
+      units: (Array.isArray(x.units) ? x.units : []).map((u: AnyObj) => ({
+        label: u.label, kind: u.kind, refundStatus: u.refundStatus,
+        ...(u.refundDue != null && u.refundStatus !== "AWAITING_SUPPLIER" ? { refundDue: u.refundDue } : {}),
+      })),
+    };
+  }
+  delete d.tboSync;
   if (typeof d.totalFare === "number") {
     d.baseFare = round2(Math.max(0, d.totalFare - num(d.taxes) - num(d.extras)));
   }

@@ -1,0 +1,10 @@
+{
+  // The production build (package.json "build", run by App Runner): the server
+  // only. Test files are left out: they are never run from dist, and type
+  // checking 669 of them pushed tsc to ~4.9 GB, at the edge of the build's heap
+  // cap (an out-of-memory build seen 2026-12-13). Tests are type checked by
+  // `pnpm typecheck` (tsconfig.json, everything). rootDir is set in
+  // tsconfig.json, so dist paths do not change.
+  "extends": "./tsconfig.json",
+  "exclude": ["dist", "node_modules", "src/tests", "src/**/*.test.ts"]
+}

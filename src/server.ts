@@ -1528,6 +1528,11 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
         const { startSbtFlightCancelSweepCron } = await import("./jobs/sbt-flight-cancel-sweep.js");
         startSbtFlightCancelSweepCron();
 
+        // SBT flight bookings vs TBO: cancellations made outside Plumbox (TBO portal / airline),
+        // GetBookingDetails only, never refunded on detection (every 30 min; 4 h / 24 h per booking)
+        const { startSbtFlightTboSyncCron } = await import("./jobs/sbt-flight-tbo-sync.js");
+        startSbtFlightTboSyncCron();
+
         // SBT → Manual Booking link backstop (every 10 min; no-op while the switch is off)
         const { startSbtManualLinkSweepCron } = await import("./jobs/sbt-manual-link-sweep.js");
         startSbtManualLinkSweepCron();

@@ -121,7 +121,12 @@ export interface ISBTBooking extends Document {
   // refundStatus PENDING until TBO completes every ticket's change request;
   // cancellationCharge / refundedAmount are set only once SETTLED.
   cancellation?: {
-    refundStatus?: "PENDING" | "SETTLED" | "REJECTED" | "NEEDS_OPS";
+    /** AWAITING_SUPPLIER: cancelled outside Plumbox (source EXTERNAL) — nothing
+     *  credited until TBO's refund to us is confirmed (services/sbtFlightTboSync.ts). */
+    refundStatus?: "PENDING" | "SETTLED" | "REJECTED" | "NEEDS_OPS" | "AWAITING_SUPPLIER";
+    /** PLUMBOX (our SendChangeRequest; absent on older rows) or EXTERNAL (TBO portal / airline). */
+    source?: "PLUMBOX" | "EXTERNAL";
+    detectedAt?: Date;
     requestedAt?: Date;
     settledAt?: Date;
     lastCheckedAt?: Date;
@@ -144,6 +149,20 @@ export interface ISBTBooking extends Document {
     note?: string;
   };
   cancelRules?: { fetchedAt?: Date; source?: string; miniFareRules?: unknown; fareRules?: unknown };
+  /** Passengers / legs TBO shows cancelled while the rest of the booking stands
+   *  (services/sbtFlightTboSync.ts). A whole-booking cancellation sets status
+   *  CANCELLED + cancellation.source EXTERNAL instead. */
+  externalCancellation?: {
+    state: "PARTIAL";
+    detectedAt?: Date;
+    lastChangedAt?: Date;
+    units?: Array<{ unitKey: string; kind: "PASSENGER" | "SEGMENT"; label?: string; refundStatus?: string; refundDue?: number }>;
+  };
+  /** TBO GetBookingDetails status sync schedule (jobs/sbt-flight-tbo-sync.ts). */
+  tboSync?: {
+    lastCheckedAt?: Date; nextCheckAt?: Date; errorCount?: number; lastError?: string;
+    lastState?: "NONE" | "PARTIAL" | "FULL" | "UNREADABLE"; done?: boolean;
+  };
   reissuedFromBookingId?: Schema.Types.ObjectId;
   isReissued?: boolean;
   originalPNR?: string;
@@ -301,7 +320,9 @@ const SBTBookingSchema = new Schema(
     changeRequestId: { type: String },
     cancellation: {
       type: new Schema({
-        refundStatus: { type: String, enum: ["PENDING", "SETTLED", "REJECTED", "NEEDS_OPS"] },
+        refundStatus: { type: String, enum: ["PENDING", "SETTLED", "REJECTED", "NEEDS_OPS", "AWAITING_SUPPLIER"] },
+        source: { type: String, enum: ["PLUMBOX", "EXTERNAL"] },
+        detectedAt: { type: Date },
         requestedAt: { type: Date },
         settledAt: { type: Date },
         lastCheckedAt: { type: Date },
@@ -323,6 +344,29 @@ const SBTBookingSchema = new Schema(
           cancellationCharge: Number, refundedAmount: Number, serviceTaxOnRAF: Number, creditNoteNo: String,
         }],
         note: { type: String },
+      }, { _id: false }),
+      default: undefined,
+    },
+    externalCancellation: {
+      type: new Schema({
+        state: { type: String, enum: ["PARTIAL"] },
+        detectedAt: { type: Date },
+        lastChangedAt: { type: Date },
+        units: [{
+          _id: false, unitKey: String, kind: { type: String, enum: ["PASSENGER", "SEGMENT"] },
+          label: String, refundStatus: String, refundDue: Number,
+        }],
+      }, { _id: false }),
+      default: undefined,
+    },
+    tboSync: {
+      type: new Schema({
+        lastCheckedAt: { type: Date },
+        nextCheckAt: { type: Date },
+        errorCount: { type: Number },
+        lastError: { type: String },
+        lastState: { type: String, enum: ["NONE", "PARTIAL", "FULL", "UNREADABLE"] },
+        done: { type: Boolean },
       }, { _id: false }),
       default: undefined,
     },
@@ -373,6 +417,7 @@ SBTBookingSchema.index({ workspaceId: 1, userId: 1, status: 1 });
 SBTBookingSchema.index({ userId: 1, createdAt: -1 });
 SBTBookingSchema.index({ pnr: 1 });
 SBTBookingSchema.index({ bookingId: 1 });
+SBTBookingSchema.index({ status: 1, "tboSync.nextCheckAt": 1 });
 
 /* ── Sync to TravelBooking on save ── */
 function mapStatus(s: string): "CONFIRMED" | "CANCELLED" | "PENDING" | "FAILED" {

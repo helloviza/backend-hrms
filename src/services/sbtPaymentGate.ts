@@ -595,12 +595,16 @@ export async function creditOfficial(
  * booking's server-set share.
  * opts.maxAmount: credit no more than this — a flight cancellation credits the
  * refund TBO settled (services/sbtFlightCancel.ts), not the whole fare.
+ * opts.unitKey: one passenger / leg of a flight booking cancelled on its own
+ * (models/SBTFlightRefund.ts) — its own once-only ledger key
+ * "cancel:<booking>:<unit>". Without it the key is "cancel:<booking>": one
+ * whole-booking credit, whichever path (Plumbox Cancel or the TBO sync) gets there.
  */
 export async function creditCancelledBooking(
   product: Product,
   booking: AnyObj,
   actorUserId?: string,
-  opts: { maxAmount?: number } = {},
+  opts: { maxAmount?: number; unitKey?: string } = {},
 ): Promise<{ credited: number; paymentRowId?: string }> {
   const id = String(booking?._id ?? "");
   const wsId = String(booking?.workspaceId ?? "");
@@ -620,7 +624,7 @@ export async function creditCancelledBooking(
   const amount = Math.round(Math.min(remaining, shared ? Number(booking.totalFare) || 0 : remaining, cap) * 100) / 100;
   if (!(amount > 0)) return { credited: 0, paymentRowId: String(row._id) };
   const ok = await creditOfficial(row.workspaceId, amount, row.monthKey, {
-    key: `cancel:${id}`, reason: "CANCELLATION", paymentId: String(row._id), bookingDocId: id, product, actorUserId,
+    key: opts.unitKey && opts.unitKey !== "ALL" ? `cancel:${id}:${opts.unitKey}` : `cancel:${id}`, reason: "CANCELLATION", paymentId: String(row._id), bookingDocId: id, product, actorUserId,
   });
   return { credited: ok ? amount : 0, paymentRowId: String(row._id) };
 }

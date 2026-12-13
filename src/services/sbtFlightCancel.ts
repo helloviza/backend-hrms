@@ -22,10 +22,10 @@
 // business-wallet booking is credited; any other gets an ops alert with the
 // exact amount for a manual payout (no automatic gateway refund).
 import SBTBooking from "../models/SBTBooking.js";
-import SBTPayment from "../models/SBTPayment.js";
+import SBTFlightRefund from "../models/SBTFlightRefund.js";
 import { sbtLogger } from "../utils/logger.js";
 import { getBookingDetails, getCancellationCharges, getChangeRequestStatus } from "./tbo.flight.service.js";
-import { creditCancelledBooking } from "./sbtPaymentGate.js";
+import { alertOpsFor, payRefund, refundsDecidedElsewhere } from "./sbtFlightRefundLedger.js";
 import { airportZone } from "./voucherAdapter.js";
 import { localToUtcMs } from "../data/airportTimezones.js";
 
@@ -259,7 +259,7 @@ export function structuredFareRules(reply: unknown): AnyObj[] {
     }));
 }
 
-function itineraryOf(raw: AnyObj): AnyObj {
+export function itineraryOf(raw: AnyObj): AnyObj {
   return raw?.Response?.Response?.FlightItinerary ?? raw?.Response?.FlightItinerary ?? raw?.FlightItinerary ?? {};
 }
 
@@ -616,23 +616,6 @@ function sums(tickets: TicketSettlement[]) {
   return { supplierCharge: s("cancellationCharge"), serviceTaxOnRAF: s("serviceTaxOnRAF"), supplierRefunded: s("refundedAmount") };
 }
 
-/** Ops email (services/sbtFulfil.ts alertOps), from the booking's payment row when there is one. */
-async function alertOpsFor(doc: AnyObj, subject: string, lines: string[]): Promise<void> {
-  try {
-    const row = (await SBTPayment.findOne({
-      product: "FLIGHT",
-      $or: [{ bookingDocIds: String(doc._id) }, ...(doc.bookingId ? [{ tboBookingId: String(doc.bookingId) }] : [])],
-    }).sort({ createdAt: -1 }).lean()) as AnyObj | null;
-    const { alertOps } = await import("./sbtFulfil.js");
-    await alertOps(row ?? {
-      _id: doc._id, product: "FLIGHT", mode: doc.paymentMode === "official" ? "OFFICIAL" : "UNKNOWN",
-      amount: doc.totalFare, workspaceId: doc.workspaceId, userId: doc.userId, isTest: doc.isTest === true,
-    }, subject, [`PNR ${doc.pnr || "—"} · booking ${String(doc._id)} · TBO BookingId ${doc.bookingId || "—"}`, ...lines]);
-  } catch (err: any) {
-    sbtLogger.error("[CancelFlight] ops alert failed", { bookingId: doc?._id, error: err?.message });
-  }
-}
-
 /**
  * Settle a cancellation TBO has completed: claim it once (PENDING → SETTLED),
  * record the figures, then give the refund back. A business-wallet booking is
@@ -649,7 +632,12 @@ export async function applySettlement(
   const fee = plumtripsCancellationFee(doc);
   const paid = Number(doc.totalFare) || 0;
   const serviceFee = serviceFeeOf(doc);
-  const { refund: refundDue, airlineCharge } = settlementFigures({ paid, serviceFee, supplierRefunded, fee });
+  // Other passengers / legs whose refund was already decided (cancelled outside
+  // Plumbox and refunded on their own) come off what this one can give back.
+  const prior = await refundsDecidedElsewhere(doc._id, "ALL");
+  const figures = settlementFigures({ paid, serviceFee, supplierRefunded, fee });
+  const refundDue = round2(Math.max(0, Math.min(figures.refund, paid - serviceFee - fee - prior)));
+  const airlineCharge = prior > 0 ? round2(Math.max(0, paid - serviceFee - fee - prior - refundDue)) : figures.airlineCharge;
   const claimed = (await SBTBooking.findOneAndUpdate(
     { _id: doc._id, "cancellation.refundStatus": "PENDING" },
     { $set: {
@@ -671,20 +659,46 @@ export async function applySettlement(
   ).lean()) as AnyObj | null;
   if (!claimed) return { settled: false }; // settled already (another caller)
 
+  // The one refund record for the whole booking (models/SBTFlightRefund.ts).
+  // If one exists already, this booking was refunded as a cancellation made
+  // outside Plumbox: nothing is credited twice — ops check it.
+  const now = new Date();
+  let recordId: unknown;
+  try {
+    const rec = await SBTFlightRefund.create({
+      bookingDocId: doc._id, unitKey: "ALL", kind: "BOOKING", source: "PLUMBOX", status: "NEEDS_OPS",
+      detectedVia: "PLUMBOX_CANCEL", detectedAt: now, confirmedAt: now, confirmedBy: "PLUMBOX_SETTLEMENT",
+      supplierCharge, supplierRefunded, refundDue, note: "paying out",
+      changeRequestIds: tickets.map((t) => Number(t.changeRequestId)).filter((n) => n > 0),
+    });
+    recordId = rec._id;
+  } catch (err: any) {
+    if (err?.code !== 11000) throw err;
+    const note = "already refunded as a cancellation made outside Plumbox — nothing credited again";
+    await SBTBooking.updateOne({ _id: doc._id }, { $set: { "cancellation.refundStatus": "NEEDS_OPS", "cancellation.note": note } });
+    await alertOpsFor(claimed, "Flight cancellation — refund already recorded, NOT credited again", [
+      `TBO settled our cancellation (refunded us ₹${supplierRefunded}), but this booking already has a refund record.`,
+      "Check the booking's refunds before paying anything.",
+    ]);
+    return { settled: true, refundDue, credited: 0 };
+  }
+
   let credited = 0;
   let payoutMode: "WALLET" | "MANUAL" = "MANUAL";
   try {
-    if (claimed.workspaceId && refundDue > 0) {
-      const r = await creditCancelledBooking("FLIGHT", claimed, actorUserId, { maxAmount: refundDue });
-      if (r.paymentRowId) { payoutMode = "WALLET"; credited = r.credited; }
-    }
+    ({ payoutMode, credited } = await payRefund(claimed, "ALL", refundDue, actorUserId));
   } catch (err: any) {
     sbtLogger.error("[CancelFlight] wallet credit failed — needs ops", { bookingId: doc._id, refundDue, error: err?.message });
     await SBTBooking.updateOne({ _id: doc._id }, { $set: { "cancellation.refundStatus": "NEEDS_OPS", "cancellation.note": "wallet credit failed" } });
+    await SBTFlightRefund.updateOne({ _id: recordId }, { $set: { note: "wallet credit failed" } });
     await alertOpsFor(claimed, "Flight cancellation — wallet credit FAILED", [`Refund due ₹${refundDue}. Credit it by hand.`]);
     return { settled: true, refundDue, credited: 0 };
   }
   await SBTBooking.updateOne({ _id: doc._id }, { $set: { "cancellation.credited": credited, "cancellation.payoutMode": payoutMode } });
+  await SBTFlightRefund.updateOne({ _id: recordId }, {
+    $set: { status: refundDue > 0 ? (payoutMode === "WALLET" ? "CREDITED" : "MANUAL_DUE") : "NO_REFUND", credited, payoutMode },
+    $unset: { note: 1 },
+  });
   if (payoutMode === "MANUAL" && refundDue > 0) {
     sbtLogger.warn("[CancelFlight] refund due — manual payout", { bookingId: doc._id, refundDue });
     await alertOpsFor(claimed, `Flight cancellation — refund ₹${refundDue} to pay by hand`, [

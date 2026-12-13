@@ -112,6 +112,8 @@ import {
 } from "../services/sbtFulfil.js";
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
 import { personName } from "../services/actorNames.js";
+import { tboCancelGuard, confirmExternalRefund, externalRefundCalc, ALREADY_CANCELLED_TEXT, PARTLY_CANCELLED_TEXT } from "../services/sbtFlightTboSync.js";
+import SBTFlightRefund from "../models/SBTFlightRefund.js";
 
 const router = express.Router();
 
@@ -2433,6 +2435,11 @@ router.get("/bookings/:id/cancel-preview", requireAuth, requireSBT, async (req: 
     const booking = await SBTBooking.findOne({ _id: req.params.id, userId }).lean();
     if (!booking) return res.status(404).json({ error: "Booking not found" });
     if (booking.status === "CANCELLED") return res.status(400).json({ error: "Already cancelled" });
+    // A passenger / leg already cancelled with the airline outside Plumbox:
+    // the rest is not cancelled online (services/sbtFlightTboSync.ts).
+    if ((booking as any).externalCancellation?.state === "PARTIAL") {
+      return res.json({ canCancel: false, reason: PARTLY_CANCELLED_TEXT });
+    }
 
     // Departure read in its airport's own time zone (services/sbtFlightCancel.ts).
     const hoursLeft = hoursBeforeDeparture(booking.departureTime, (booking as any).origin, new Date());
@@ -2484,6 +2491,23 @@ router.post("/bookings/:id/cancel", requireSBT, async (req: any, res: any) => {
             .split(",")
             .map((t: string) => Number(t.trim()))
             .filter((n: number) => Number.isFinite(n) && n > 0);
+
+    // Already cancelled at TBO (TBO portal, or the passenger with the airline)?
+    // Then no change request and nothing credited: the booking is marked
+    // cancelled outside Plumbox and its refund waits for TBO's confirmation
+    // (services/sbtFlightTboSync.ts). A passenger / leg cancelled there stops
+    // the online cancel of the rest — ops handle it.
+    if (doc.pnr && doc.bookingId && doc.ticketingStatus === "TICKETED") {
+      const guardResult = await tboCancelGuard(doc.toObject());
+      if (guardResult.proceed === false) {
+        const guard = guardResult as Extract<typeof guardResult, { proceed: false }>;
+        const fresh = await SBTBooking.findById(doc._id).lean();
+        if (guard.state === "FULL") {
+          return res.json({ ok: true, alreadyCancelled: true, message: ALREADY_CANCELLED_TEXT, booking: customerFlightBooking(fresh ?? doc) });
+        }
+        return res.status(409).json({ error: guard.message, code: "PARTLY_CANCELLED_WITH_AIRLINE", booking: customerFlightBooking(fresh ?? doc) });
+      }
+    }
 
     // Call TBO SendChangeRequest if the booking has a real PNR and was ticketed
     if (doc.pnr && doc.bookingId && doc.ticketingStatus === "TICKETED") {
@@ -2624,6 +2648,94 @@ router.post("/bookings/:id/cancel", requireSBT, async (req: any, res: any) => {
     res.json({ ok: true, booking: customerFlightBooking(fresh ?? doc) });
   } catch (err: any) {
     sbtLogger.error("Booking cancel failed", { userId: req.user?.id, bookingId: req.params.id, error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── Cancellations made outside Plumbox: refund records (ops) ────────────────
+// services/sbtFlightTboSync.ts. Plumtrips staff only (another company's
+// bookings) — requirePlatformAdmin, same as the Ops screen's route guard.
+// Screen: frontend pages/admin/AdminFlightRefunds.tsx.
+
+const refundRow = (r: any, d: any) => ({
+  _id: String(r._id), unitKey: r.unitKey, kind: r.kind, label: r.label, status: r.status, source: r.source,
+  detectedVia: r.detectedVia, detectedAt: r.detectedAt, supplierCharge: r.supplierCharge ?? null,
+  supplierRefunded: r.supplierRefunded ?? null, refundDue: r.refundDue ?? null, credited: r.credited ?? null,
+  payoutMode: r.payoutMode ?? null, creditNoteNo: r.creditNoteNo ?? null, opsNote: r.opsNote ?? null,
+  confirmedBy: r.confirmedBy ?? null, confirmedByName: r.confirmedByName ?? null, confirmedAt: r.confirmedAt ?? null,
+  changeRequestIds: r.changeRequestIds ?? [],
+  booking: d ? {
+    _id: String(d._id), pnr: d.pnr ?? null, tboBookingId: d.bookingId ?? null, totalFare: d.totalFare ?? null,
+    paidBy: d.paymentMode === "official" ? "WALLET" : "CARD", status: d.status,
+    route: [d.origin?.code, d.destination?.code].filter(Boolean).join("-") || null, departureTime: d.departureTime ?? null,
+  } : null,
+});
+
+// GET /api/sbt/flights/admin/flight-refunds?view=pending|done
+router.get("/admin/flight-refunds", requirePlatformAdmin, async (req: any, res: any) => {
+  try {
+    const done = String(req.query.view || "pending") === "done";
+    const rows = await SBTFlightRefund.find(done ? { status: { $ne: "AWAITING_SUPPLIER" } } : { status: "AWAITING_SUPPLIER" })
+      .sort(done ? { confirmedAt: -1, updatedAt: -1 } : { detectedAt: 1 }).limit(200).lean();
+    const ids = [...new Set(rows.map((r: any) => String(r.bookingDocId)))];
+    const docs = await SBTBooking.find({ _id: { $in: ids } })
+      .select("pnr bookingId totalFare paymentMode departureTime status origin destination").lean();
+    const byId = new Map(docs.map((d: any) => [String(d._id), d]));
+    res.json({ ok: true, refunds: rows.map((r: any) => refundRow(r, byId.get(String(r.bookingDocId)))) });
+  } catch (err: any) {
+    sbtLogger.error("Flight refund list failed", { error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const readAmount = (v: unknown) => (v == null || v === "" ? NaN : Number(v));
+
+// POST /api/sbt/flights/admin/flight-refunds/:id/preview { supplierRefunded }
+// What the customer would get — the same calculation the confirmation uses.
+router.post("/admin/flight-refunds/:id/preview", requirePlatformAdmin, async (req: any, res: any) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) return res.status(404).json({ error: "Refund record not found" });
+    const amount = readAmount(req.body?.supplierRefunded);
+    if (!Number.isFinite(amount) || amount < 0) return res.status(400).json({ error: "Enter the amount TBO refunded us (₹0 or more)" });
+    const rec = await SBTFlightRefund.findById(req.params.id).lean();
+    if (!rec) return res.status(404).json({ error: "Refund record not found" });
+    const doc = await SBTBooking.findById((rec as any).bookingDocId).lean();
+    if (!doc) return res.status(404).json({ error: "Booking not found" });
+    res.json({ ok: true, awaiting: (rec as any).status === "AWAITING_SUPPLIER", ...(await externalRefundCalc(rec, doc, amount)) });
+  } catch (err: any) {
+    sbtLogger.error("Flight refund preview failed", { refundId: req.params.id, error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/sbt/flights/admin/flight-refunds/:id/confirm
+// { supplierRefunded, supplierCharge?, creditNoteNo?, note? } — what TBO
+// refunded us for this cancelled booking / passenger / leg. Refunds the
+// customer once (business wallet credit, else an ops email with the amount to
+// pay by hand). Records who confirmed and when.
+router.post("/admin/flight-refunds/:id/confirm", requirePlatformAdmin, async (req: any, res: any) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) return res.status(404).json({ error: "Refund record not found" });
+    const b = req.body || {};
+    const amount = readAmount(b.supplierRefunded);
+    if (!Number.isFinite(amount) || amount < 0) {
+      return res.status(400).json({ error: "supplierRefunded (what TBO refunded us, ₹0 or more) is required" });
+    }
+    const actorId = String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? "");
+    const actorDoc = actorId && mongoose.Types.ObjectId.isValid(actorId) ? await User.findById(actorId).lean() : null;
+    const actorName = personName(actorDoc ?? req.user) || String((actorDoc as any)?.email ?? req.user?.email ?? "") || "Plumtrips staff";
+    const r = await confirmExternalRefund(req.params.id, {
+      supplierRefunded: amount,
+      ...(b.supplierCharge != null && b.supplierCharge !== "" ? { supplierCharge: Number(b.supplierCharge) } : {}),
+      ...(b.creditNoteNo ? { creditNoteNo: String(b.creditNoteNo).slice(0, 100) } : {}),
+      ...(b.note ? { opsNote: String(b.note) } : {}),
+    }, "OPS", actorId, { name: actorName });
+    if (!r.ok && !r.status) return res.status(409).json({ error: r.reason });
+    const rec = await SBTFlightRefund.findById(req.params.id).lean();
+    const doc = rec ? await SBTBooking.findById((rec as any).bookingDocId).lean() : null;
+    res.json({ ...r, refund: rec ? refundRow(rec, doc) : null });
+  } catch (err: any) {
+    sbtLogger.error("Flight refund confirm failed", { refundId: req.params.id, error: err.message });
     res.status(500).json({ error: err.message });
   }
 });
