@@ -1,5 +1,5 @@
 import type { OfferItem } from "./ticketGenerator.js";
-import { parseTBODate, isCancelDateValid as _isCancelDateValid, type CancellationTone } from "./cancellationPolicy.js";
+import { parseTBODate, isCancelDateValid as _isCancelDateValid, HOTEL_NON_REFUNDABLE_TEXT, HOTEL_POLICY_UNSTATED_TEXT, type CancellationTone } from "./cancellationPolicy.js";
 import { type VoucherPrice } from "./displayPrice.js";
 export declare const parseCancelDate: typeof parseTBODate;
 export declare const isCancelDateValid: typeof _isCancelDateValid;
@@ -131,8 +131,5 @@ export interface CancellationLine {
  * Every voucher now prints the section (the return type keeps null for callers).
  */
 export declare function cancellationPolicyLines(p: Pick<HotelVoucherParams, "cancelPolicies" | "checkOut" | "cancellationDeadline" | "source" | "refundable">): CancellationLine[] | null;
-/** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
-export declare const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
-/** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */
-export declare const HOTEL_POLICY_UNSTATED_TEXT = "Cancellation as per hotel policy";
+export { HOTEL_NON_REFUNDABLE_TEXT, HOTEL_POLICY_UNSTATED_TEXT };
 export declare function generateHotelVoucherHTML(params: HotelVoucherParams): Promise<string>;

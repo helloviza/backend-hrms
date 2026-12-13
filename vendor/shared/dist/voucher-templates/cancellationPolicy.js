@@ -271,6 +271,65 @@ export function cancelPoliciesRefundable(policies) {
         return false;
     return null;
 }
+/* ── One TBO room's refund status — the rule the browser and the server share ──
+   Used by the room cards (Detail), the Review page, and the backend's /book and
+   voucher (apps/backend/src/services/sbtHotelRefund.ts re-exports it). */
+/** TBO's tiers as CancelPolicy[]: GetBookingDetail names the charge "Charge". */
+export function tboCancelPolicies(list) {
+    if (!Array.isArray(list))
+        return [];
+    return list
+        .filter((p) => !!p && typeof p === "object")
+        .map((p) => ({ ...p, CancellationCharge: p.CancellationCharge ?? p.Charge }));
+}
+/**
+ * One TBO room (search Rooms[] / PreBook Rooms[] / GetBookingDetail
+ * HotelRoomsDetails[]): its own IsRefundable first, then its tiers.
+ * true / false only when TBO's data says so; null = not stated.
+ */
+export function tboRoomRefundable(room) {
+    if (!room || typeof room !== "object")
+        return null;
+    if (typeof room.IsRefundable === "boolean")
+        return room.IsRefundable;
+    // TBO's own fields only — never a lower-case flag a browser could have set.
+    return cancelPoliciesRefundable(tboCancelPolicies(room.CancelPolicies ?? room.CancellationPolicies));
+}
+/** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
+export const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
+/** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */
+export const HOTEL_POLICY_UNSTATED_TEXT = "Cancellation as per hotel policy";
+/** Pre-booking room tag: TBO said the rate is non-refundable. */
+export const HOTEL_RATE_NON_REFUNDABLE_TEXT = "Non-refundable rate";
+/** Pre-booking room tag: TBO said refundable, without a dated free window ahead. */
+export const HOTEL_RATE_REFUNDABLE_TEXT = "Refundable";
+/**
+ * The pre-booking room tag (room cards, Review). Three states, from TBO only:
+ *   false → "Non-refundable rate";
+ *   true  → "Free cancellation until <date>" when a free tier ends at a dated
+ *           next tier still ahead of `now` (same date wording as the chips),
+ *           else "Refundable";
+ *   null / not stated → "Cancellation as per hotel policy" — never either promise.
+ */
+export function hotelRefundTag(refundable, policies, opts) {
+    if (refundable === false)
+        return { status: "non-refundable", label: HOTEL_RATE_NON_REFUNDABLE_TEXT, tone: "danger" };
+    if (refundable !== true)
+        return { status: "unknown", label: HOTEL_POLICY_UNSTATED_TEXT, tone: "info" };
+    const now = opts?.now ?? new Date();
+    const tiers = getEffectiveCancelPolicies(tboCancelPolicies(policies), opts?.checkOut)
+        .map((p) => ({ from: parseTBODate(p.FromDate || ""), charge: Number(p.CancellationCharge) }))
+        .filter((t) => t.from !== null && Number.isFinite(t.charge));
+    for (let i = 0; i < tiers.length - 1; i++) {
+        if (tiers[i].charge !== 0)
+            continue;
+        const until = new Date(tiers[i + 1].from.getTime() - 1000);
+        if (until.getTime() > now.getTime()) {
+            return { status: "free-until", label: `Free cancellation until ${formatDateTime(until)}`, tone: "success" };
+        }
+    }
+    return { status: "refundable", label: HOTEL_RATE_REFUNDABLE_TEXT, tone: "success" };
+}
 /**
  * Compact one-liner for tight spaces (room cards, summary boxes).
  * Returns the first (most permissive) chip plus an isRefundable flag

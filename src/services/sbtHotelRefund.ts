@@ -11,27 +11,18 @@
    worked out from the TBO data they already hold — no data change.
    ────────────────────────────────────────────────────────────────────────── */
 
-import { cancelPoliciesRefundable, type CancelPolicy } from "@plumtrips/shared/voucher-templates/cancellationPolicy";
+import {
+  cancelPoliciesRefundable,
+  tboCancelPolicies as asCancelPolicies,
+  tboRoomRefundable,
+  type CancelPolicy,
+} from "@plumtrips/shared/voucher-templates/cancellationPolicy";
 
 type AnyObj = Record<string, any>;
 
-/** TBO's policy tiers as our CancelPolicy shape: GetBookingDetail names the charge "Charge". */
-function asCancelPolicies(list: unknown): CancelPolicy[] {
-  if (!Array.isArray(list)) return [];
-  return list
-    .filter((p): p is AnyObj => !!p && typeof p === "object")
-    .map((p) => ({
-      ...p,
-      CancellationCharge: p.CancellationCharge ?? p.Charge,
-    })) as CancelPolicy[];
-}
-
-/** One TBO room (PreBook Rooms[] / GetBookingDetail HotelRoomsDetails[] or Rooms[]): its own word first, then its tiers. */
-export function tboRoomRefundable(room: AnyObj | null | undefined): boolean | null {
-  if (!room || typeof room !== "object") return null;
-  if (typeof room.IsRefundable === "boolean") return room.IsRefundable;
-  return cancelPoliciesRefundable(asCancelPolicies(room.CancelPolicies ?? room.CancellationPolicies));
-}
+/** One TBO room's refund status. The rule lives in the shared package so the
+ *  browser's room tags (Detail, Review) use the very same one. */
+export { tboRoomRefundable };
 
 function detailRooms(detail: unknown): AnyObj[] {
   if (!detail || typeof detail !== "object") return [];

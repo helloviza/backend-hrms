@@ -10,7 +10,7 @@
    ────────────────────────────────────────────────────────────────────────── */
 import QRCode from "qrcode";
 import { chipIcon, iconArrowRight, iconCheck, iconPin, iconPrinter, iconWarning } from "./icons.js";
-import { buildCancellationChips, TONE_PALETTE, parseTBODate, formatDateShort, isCancelDateValid as _isCancelDateValid, } from "./cancellationPolicy.js";
+import { buildCancellationChips, TONE_PALETTE, parseTBODate, formatDateShort, isCancelDateValid as _isCancelDateValid, HOTEL_NON_REFUNDABLE_TEXT, HOTEL_POLICY_UNSTATED_TEXT, } from "./cancellationPolicy.js";
 import { PRICE_BLOCK_TITLE, formatDisplayPrice, gstPriceLines, isGstDisplayPrice, } from "./displayPrice.js";
 async function generateQRDataUrl(text) {
     try {
@@ -216,10 +216,9 @@ export function cancellationPolicyLines(p) {
         },
     ];
 }
-/** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
-export const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
-/** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */
-export const HOTEL_POLICY_UNSTATED_TEXT = "Cancellation as per hotel policy";
+// Refund wording lives with the refund rule (cancellationPolicy.ts); re-exported
+// here so existing imports keep working.
+export { HOTEL_NON_REFUNDABLE_TEXT, HOTEL_POLICY_UNSTATED_TEXT };
 export async function generateHotelVoucherHTML(params) {
     // Defensive guard — protects against direct-URL bypass where a user could load
     // the voucher page before the booking has been reconciled with the hotel.

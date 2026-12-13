@@ -70,6 +70,39 @@ export declare function buildCancellationChips(policies: CancelPolicy[] | undefi
  *           amount is the full price is not stated) — never guessed.
  */
 export declare function cancelPoliciesRefundable(policies: CancelPolicy[] | undefined | null): boolean | null;
+/** TBO's tiers as CancelPolicy[]: GetBookingDetail names the charge "Charge". */
+export declare function tboCancelPolicies(list: unknown): CancelPolicy[];
+/**
+ * One TBO room (search Rooms[] / PreBook Rooms[] / GetBookingDetail
+ * HotelRoomsDetails[]): its own IsRefundable first, then its tiers.
+ * true / false only when TBO's data says so; null = not stated.
+ */
+export declare function tboRoomRefundable(room: Record<string, any> | null | undefined): boolean | null;
+/** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
+export declare const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
+/** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */
+export declare const HOTEL_POLICY_UNSTATED_TEXT = "Cancellation as per hotel policy";
+/** Pre-booking room tag: TBO said the rate is non-refundable. */
+export declare const HOTEL_RATE_NON_REFUNDABLE_TEXT = "Non-refundable rate";
+/** Pre-booking room tag: TBO said refundable, without a dated free window ahead. */
+export declare const HOTEL_RATE_REFUNDABLE_TEXT = "Refundable";
+export interface HotelRefundTag {
+    status: "free-until" | "refundable" | "non-refundable" | "unknown";
+    label: string;
+    tone: CancellationTone;
+}
+/**
+ * The pre-booking room tag (room cards, Review). Three states, from TBO only:
+ *   false → "Non-refundable rate";
+ *   true  → "Free cancellation until <date>" when a free tier ends at a dated
+ *           next tier still ahead of `now` (same date wording as the chips),
+ *           else "Refundable";
+ *   null / not stated → "Cancellation as per hotel policy" — never either promise.
+ */
+export declare function hotelRefundTag(refundable: boolean | null | undefined, policies?: CancelPolicy[] | null, opts?: {
+    checkOut?: string;
+    now?: Date;
+}): HotelRefundTag;
 /**
  * Compact one-liner for tight spaces (room cards, summary boxes).
  * Returns the first (most permissive) chip plus an isRefundable flag
