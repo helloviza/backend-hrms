@@ -18,6 +18,8 @@ import { allowedModuleKeysFor } from '../utils/featureToModules.js'
 import { syncMembershipFromUser } from '../services/workspaceMembership.service.js'
 import { endUserSessions } from '../services/sessionRevocation.js'
 import SbtRealBookingsAudit from '../models/SbtRealBookingsAudit.js'
+import { hasReportingLine } from '../services/leaveReportingLine.js'
+import { isCustomerUser } from '../middleware/requireWorkspace.js'
 
 // The login a UserPermission row belongs to, for the role / SBT sync writes:
 // by its userId (and workspace), never by bare email — duplicate-email User
@@ -198,6 +200,11 @@ router.get('/my-access', requireAuth, async (req: any, res: any) => {
       return res.json(doc)
     }
 
+    // hasReports: someone is in this user's reporting line (direct or
+    // indirect). The frontend shows Team Approvals for it, MANAGER role or
+    // not. Staff only: a customer-role login never gets it.
+    const hasReports = isCustomerUser(req.user) ? false : await hasReportingLine(userId)
+
     // Derive grantedModules from modules object for STAFF users so that
     // nav sections appear even when the DB doc's grantedModules array is empty.
     if (perm.universe === 'STAFF') {
@@ -213,10 +220,10 @@ router.get('/my-access', requireAuth, async (req: any, res: any) => {
         if (hasAny) derived.add(group)
       }
 
-      return res.json({ ...perm, grantedModules: Array.from(derived) })
+      return res.json({ ...perm, grantedModules: Array.from(derived), hasReports })
     }
 
-    return res.json(perm)
+    return res.json({ ...perm, hasReports })
   } catch (err: any) {
     logger.error('[PERMISSION] my-access error', { error: err.message })
     return res.status(500).json({ success: false, message: 'Error fetching access' })

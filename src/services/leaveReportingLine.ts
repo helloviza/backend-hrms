@@ -38,6 +38,20 @@ export async function reportingLineUserIds(managerUserId: string): Promise<Set<s
   return line;
 }
 
+/**
+ * Does this user have anyone in their reporting line? Any indirect report
+ * implies a direct one, so one direct report is enough. Read by
+ * GET /api/permissions/my-access (`hasReports`) so the frontend can show
+ * Team Approvals to a team leader without the MANAGER role.
+ */
+export async function hasReportingLine(userId: string): Promise<boolean> {
+  if (!userId) return false;
+  const me: any = await Employee.findOne({ ownerId: userId }).select("_id").lean();
+  if (!me) return false;
+  const report = await Employee.exists({ managerId: me._id, ownerId: { $nin: [null, userId] } });
+  return !!report;
+}
+
 /** Is this leave owner somewhere in the manager's reporting line? */
 export async function isInReportingLine(managerUserId: string, leaveOwnerUserId: unknown): Promise<boolean> {
   if (!leaveOwnerUserId) return false;

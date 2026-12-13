@@ -68,7 +68,9 @@ const { default: User } = await import("../models/User.js");
 const { default: Employee } = await import("../models/Employee.js");
 const { default: Leave } = await import("../models/LeaveRequest.js");
 const { default: leavesRouter } = await import("./leaves.js");
-const { reportingLineUserIds } = await import("../services/leaveReportingLine.js");
+const { reportingLineUserIds, hasReportingLine } = await import("../services/leaveReportingLine.js");
+const { default: permissionsRouter } = await import("./permissions.js");
+const { UserPermission } = await import("../models/UserPermission.js");
 
 let mongod: MongoMemoryServer;
 const oid = (s: string) => new mongoose.Types.ObjectId(s);
@@ -79,6 +81,7 @@ const as = (c: Who) => {
   const a = express();
   a.use(express.json());
   a.use("/api/leaves", leavesRouter);
+  a.use("/api/permissions", permissionsRouter);
   return request(a);
 };
 async function pendingLeave(owner: Who) {
@@ -202,6 +205,29 @@ describe("approve / reject / cancel", () => {
   });
 });
 
+describe("my-access hasReports (opens Team Approvals in the app)", () => {
+  it("is true for anyone with people below them, MANAGER role or not, and false otherwise", async () => {
+    expect(await hasReportingLine(ids.eva)).toBe(true);
+    expect(await hasReportingLine(ids.ian)).toBe(false);
+    expect(await hasReportingLine(ids.hr)).toBe(false);
+
+    await UserPermission.collection.insertMany(
+      (["mona", "eva", "ian"] as Who[]).map((k) => ({
+        userId: ids[k], universe: "STAFF", level: { code: "L1", name: "Employee", designation: "" },
+        modules: {}, grantedModules: [],
+      })) as any[],
+    );
+    const flag = async (k: Who) => {
+      const r = await as(k).get("/api/permissions/my-access");
+      expect(r.status).toBe(200);
+      return r.body.hasReports;
+    };
+    expect(await flag("mona")).toBe(true); // manager
+    expect(await flag("eva")).toBe(true); // team leader, EMPLOYEE role only
+    expect(await flag("ian")).toBe(false); // plain employee, nobody below
+  });
+});
+
 describe("GET /team", () => {
   it("lists the manager's whole reporting line (direct + indirect), nothing outside it", async () => {
     await Leave.deleteMany({});
@@ -217,6 +243,10 @@ describe("GET /team", () => {
 
     const leoTeam = await as("leo").get("/api/leaves/team");
     expect(leoTeam.body.map((l: any) => String(l._id)).sort()).toEqual([eva, ian].sort());
+
+    // A team leader without the MANAGER role sees their line too.
+    const evaTeam = await as("eva").get("/api/leaves/team");
+    expect(evaTeam.body.map((l: any) => String(l._id))).toEqual([ian]);
 
     const hr = await as("hr").get("/api/leaves/team");
     expect(hr.body.map((l: any) => String(l._id)).sort()).toEqual([leo, eva, ian, oli, own].sort());
