@@ -1,7 +1,7 @@
-// Leave: a manager acts only on their reporting line (2026-12-13).
+// Leave: people act only on their reporting line (2026-12-13; any role 2026-12-14).
 //
 // Approve / reject / cancel of someone else's leave: HR / admin anyone in the
-// workspace; a MANAGER only people below them at any depth (direct reports
+// workspace; anyone else, MANAGER role or not, only people below them at any depth (direct reports
 // and their reports), from the same Employee.managerId data GET /team uses;
 // anyone else 403 with the leave untouched. GET /team lists exactly that set.
 //
@@ -159,9 +159,36 @@ describe("approve / reject / cancel", () => {
     expect(await statusOf(up)).toBe("PENDING");
   });
 
-  it("an employee with no manager role still can't act on anyone's leave", async () => {
-    const id = await pendingLeave("ian");
-    expect((await as("eva").post(`/api/leaves/${id}/approve`).send({})).status).toBe(403);
+  it("a team leader without the MANAGER role acts on their own report", async () => {
+    // Eva is EMPLOYEE-only, and Ian reports to her.
+    const a = await pendingLeave("ian");
+    expect((await as("eva").post(`/api/leaves/${a}/approve`).send({})).status).toBe(200);
+    expect(await statusOf(a)).toBe("APPROVED");
+    const b = await pendingLeave("ian");
+    expect((await as("eva").post(`/api/leaves/${b}/reject`).send({ remarks: "clash" })).status).toBe(200);
+    const c = await pendingLeave("ian");
+    expect((await as("eva").post(`/api/leaves/${c}/cancel`).send({})).status).toBe(200);
+  });
+
+  it("that team leader gets 403 outside their line and on their own leave; the leave is untouched", async () => {
+    const out = await pendingLeave("oli");
+    const up = await pendingLeave("leo");
+    const own = await pendingLeave("eva");
+    for (const id of [out, up, own]) {
+      for (const [path, body] of [["approve", {}], ["reject", { remarks: "no" }]] as const) {
+        const r = await as("eva").post(`/api/leaves/${id}/${path}`).send(body);
+        expect(r.status, path).toBe(403);
+        expect(r.body.code).toBe("NOT_IN_REPORTING_LINE");
+      }
+      expect(await statusOf(id)).toBe("PENDING");
+    }
+    expect((await as("eva").post(`/api/leaves/${out}/cancel`).send({})).status).toBe(403);
+    expect(await statusOf(out)).toBe("PENDING");
+  });
+
+  it("someone with nobody below them can't act on anyone's leave", async () => {
+    const id = await pendingLeave("eva");
+    expect((await as("ian").post(`/api/leaves/${id}/approve`).send({})).status).toBe(403);
     expect(await statusOf(id)).toBe("PENDING");
   });
 

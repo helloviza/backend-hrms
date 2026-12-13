@@ -70,13 +70,15 @@ function hasRole(req: Request, ...roles: string[]): boolean {
 /**
  * May the caller approve / reject / cancel someone else's leave?
  * HR / admin (and SUPERADMIN, via hasRole): anyone in the workspace.
- * MANAGER: only people in their reporting line, i.e. direct reports and
- * their reports at any depth (services/leaveReportingLine.ts), the same set
- * GET /team lists. Anyone else: no.
+ * Anyone else, with or without the MANAGER role (a team leader included):
+ * only people in their reporting line, i.e. direct reports and their
+ * reports at any depth (services/leaveReportingLine.ts), the same set
+ * GET /team lists. Never their own leave; nobody below them, no one.
  */
 async function mayActOnOthersLeave(req: Request, leaveOwnerUserId: unknown): Promise<boolean> {
   if (hasRole(req, "HR", "ADMIN")) return true;
-  if (!hasRole(req, "MANAGER")) return false;
+  // No role needed beyond that: anyone with people below them (a team leader
+  // without the MANAGER role included) acts on exactly that line.
   return isInReportingLine(String((req as any).user.sub), leaveOwnerUserId);
 }
 
@@ -216,9 +218,6 @@ r.post(
           fields: result.error.flatten().fieldErrors,
         });
 
-      if (!hasRole(req, "MANAGER", "HR", "ADMIN"))
-        return res.status(403).json({ error: "Not authorized" });
-
       const approverId = (req as any).user.sub;
       const lr = await scopedFindById(Leave, req.params.id, (req as any).workspaceObjectId);
       if (!lr) return res.status(404).json({ error: "Leave request not found" });
@@ -286,9 +285,6 @@ r.post(
           error: "Validation failed",
           fields: result.error.flatten().fieldErrors,
         });
-
-      if (!hasRole(req, "MANAGER", "HR", "ADMIN"))
-        return res.status(403).json({ error: "Not authorized" });
 
       const approverId = (req as any).user.sub;
       const lr = await scopedFindById(Leave, req.params.id, (req as any).workspaceObjectId);
@@ -361,9 +357,7 @@ r.post(
         return res.status(403).json(STAFF_ONLY_BODY);
       }
       if (!isOwner && !isAdmin) {
-        return res.status(403).json(
-          hasRole(req, "MANAGER") ? NOT_IN_LINE_BODY : { error: "Not authorized to cancel this leave." },
-        );
+        return res.status(403).json(NOT_IN_LINE_BODY);
       }
       if (!["PENDING", "APPROVED"].includes(lr.status as string)) {
         return res.status(400).json({
