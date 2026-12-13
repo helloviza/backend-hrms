@@ -1,4 +1,5 @@
 import { Router } from "express";
+import mongoose from "mongoose";
 import type { Request, Response } from "express";
 import { requireAuth } from "../middleware/auth.js";
 import { requireWorkspace } from "../middleware/requireWorkspace.js";
@@ -19,6 +20,26 @@ import { activeUserFilter } from "../utils/userActiveStatus.js";
 import { callerInHouseWorkspace, isCustomerRoleCaller, STAFF_ONLY_BODY } from "../middleware/hrAccess.js";
 
 const router = Router();
+
+/**
+ * Who the caller may chat with: the same list GET /users shows. Active users of
+ * the caller's own workspace, never the caller. A customer-role login
+ * (travel client) inside the Plumtrips HOUSE workspace may chat with no one
+ * (null); elsewhere a client login sees only its own company, because the
+ * workspace IS its company.
+ */
+function chatPeopleFilter(req: Request): Record<string, unknown> | null {
+  if (isCustomerRoleCaller(req) && callerInHouseWorkspace(req)) return null;
+  const userId = String((req as any).user._id || (req as any).user.id);
+  const wsId = String((req as any).workspaceObjectId);
+  return { workspaceId: wsId, _id: { $ne: userId }, ...activeUserFilter() };
+}
+
+const OUTSIDE_COMPANY_BODY = {
+  ok: false,
+  error: "You can only start a chat with people in your own company.",
+  code: "CHAT_PARTICIPANT_NOT_ALLOWED",
+} as const;
 
 // ─── GET /stream ──────────────────────────────────────────────────────────────
 // SSE endpoint — browser EventSource cannot set headers so the JWT is passed
@@ -205,9 +226,25 @@ router.post("/conversations", requireAuth, requireWorkspace, async (req: Request
     description?: string;
   };
 
+  // Every other participant must be someone GET /users would show this caller
+  // (security fix 2026-12-13: any user id, from any company, was accepted).
+  const people = chatPeopleFilter(req);
+  if (!people) return res.status(403).json({ ok: false, ...STAFF_ONLY_BODY });
+  const requested = Array.from(
+    new Set((Array.isArray(participantIds) ? participantIds : []).map((p) => String(p ?? "").trim())),
+  ).filter((p) => p && p !== userId);
+  if (requested.length === 0 || (type === "direct" && requested.length !== 1)) {
+    return res.status(400).json({ ok: false, error: "Choose who to chat with." });
+  }
+  if (!requested.every((p) => mongoose.isValidObjectId(p))) {
+    return res.status(403).json(OUTSIDE_COMPANY_BODY);
+  }
+  const allowed = await User.countDocuments({ ...people, _id: { $in: requested, $ne: userId } });
+  if (allowed !== requested.length) return res.status(403).json(OUTSIDE_COMPANY_BODY);
+
   // For direct chats, return existing conversation if it already exists
   if (type === "direct") {
-    const otherId = participantIds?.[0];
+    const otherId = requested[0];
     const existing = await Conversation.findOne({
       type: "direct",
       workspaceId: wsId,
@@ -226,7 +263,7 @@ router.post("/conversations", requireAuth, requireWorkspace, async (req: Request
     "Unknown";
 
   const allParticipants =
-    type === "direct" ? [userId, participantIds![0]] : [userId, ...(participantIds || [])];
+    type === "direct" ? [userId, requested[0]] : [userId, ...requested];
 
   const conv = await Conversation.create({
     type: type || "direct",
@@ -327,15 +364,14 @@ router.post(
 // company's users only — no role, no last-seen — and nothing at all inside the
 // Plumtrips HOUSE workspace (middleware/hrAccess.ts).
 router.get("/users", requireAuth, requireWorkspace, async (req: Request, res: Response) => {
-  const userId = String((req as any).user._id || (req as any).user.id);
-  const wsId = String((req as any).workspaceObjectId);
   const customerCaller = isCustomerRoleCaller(req);
-  if (customerCaller && callerInHouseWorkspace(req)) {
+  const people = chatPeopleFilter(req);
+  if (!people) {
     return res.status(403).json({ ok: false, ...STAFF_ONLY_BODY });
   }
 
   const users = await User.find(
-    { workspaceId: wsId, _id: { $ne: userId }, ...activeUserFilter() },
+    people,
     customerCaller
       ? "name firstName lastName avatarUrl email"
       : "name firstName lastName avatarUrl email hrmsAccessRole lastSeenAt"
