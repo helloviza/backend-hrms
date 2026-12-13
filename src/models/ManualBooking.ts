@@ -145,8 +145,16 @@ export interface ManualBookingSbtLink {
   cancellationCharge?: number;
   syncedAt?: Date;
   createdVia: "AUTO" | "IMPORT" | "BACKFILL";
-  /** MARGIN_RECORD = totalFare − recorded margin; NET_FALLBACK = no margin record. */
-  pricingBasis: "MARGIN_RECORD" | "NET_FALLBACK";
+  /**
+   * TBO_NET = TBO's offered fare (what we pay) + add-ons; MARGIN_RECORD =
+   * totalFare − recorded margin (the net was missing or not believable);
+   * NET_FALLBACK = no margin record.
+   */
+  pricingBasis: "MARGIN_RECORD" | "TBO_NET" | "NET_FALLBACK";
+  /** HOUSE_STAFF = booked in SBT by Plumtrips staff (HOUSE workspace); absent on rows linked before it existed. */
+  bookerKind?: "CLIENT" | "HOUSE_STAFF";
+  /** Set when refundedAmount / cancellationCharge were recorded by hand (the actuals): the SBT sync no longer overwrites them. */
+  figuresBy?: string;
 }
 
 export interface ManualBookingPricingLock {
@@ -662,7 +670,9 @@ const ManualBookingSchema = new Schema<IManualBooking>(
           cancellationCharge: Number,
           syncedAt: Date,
           createdVia: { type: String, enum: ["AUTO", "IMPORT", "BACKFILL"], required: true },
-          pricingBasis: { type: String, enum: ["MARGIN_RECORD", "NET_FALLBACK"], required: true },
+          pricingBasis: { type: String, enum: ["MARGIN_RECORD", "TBO_NET", "NET_FALLBACK"], required: true },
+          bookerKind: { type: String, enum: ["CLIENT", "HOUSE_STAFF"] },
+          figuresBy: String,
         },
         { _id: false },
       ),

@@ -96,13 +96,35 @@ export function parseGroupBy(raw: unknown): SummaryGroupBy {
  */
 export const SELF_BOOKED_KEY = "sbt-self";
 export const SELF_BOOKED_NAME = "Client self-booked (SBT)";
+/**
+ * The same, for SBT bookings made by Plumtrips staff in the HOUSE workspace
+ * (sbtLink.bookerKind HOUSE_STAFF): their own row, "Plumtrips staff (SBT)" —
+ * the label the list and the booking page use.
+ */
+export const HOUSE_SBT_KEY = "sbt-house";
+export const HOUSE_SBT_NAME = "Plumtrips staff (SBT)";
+/** Both online-booked rows. */
+export const ONLINE_BOOKED_KEYS: readonly string[] = [SELF_BOOKED_KEY, HOUSE_SBT_KEY];
+
+/** The list filter for one of the online-booked rows (routes/manualBookings.filters.ts). */
+export function onlineBookedFilter(key: string): Record<string, unknown> {
+  return key === HOUSE_SBT_KEY
+    ? { clientSelfBooked: true, "sbtLink.bookerKind": "HOUSE_STAFF" }
+    : { clientSelfBooked: true, "sbtLink.bookerKind": { $ne: "HOUSE_STAFF" } };
+}
 
 /** The group key as a string (or null) inside an aggregation. */
 function keyExpr(groupBy: SummaryGroupBy) {
   const person = groupBy === "assignee"
     ? { $cond: [{ $ifNull: ["$assignPerson", false] }, { $toString: "$assignPerson" }, null] }
     : { $cond: [{ $in: [{ $ifNull: ["$createdBy", ""] }, ["", null]] }, null, { $toString: "$createdBy" }] };
-  return { $cond: [{ $eq: ["$clientSelfBooked", true] }, SELF_BOOKED_KEY, person] };
+  return {
+    $cond: [
+      { $eq: ["$clientSelfBooked", true] },
+      { $cond: [{ $eq: ["$sbtLink.bookerKind", "HOUSE_STAFF"] }, HOUSE_SBT_KEY, SELF_BOOKED_KEY] },
+      person,
+    ],
+  };
 }
 
 const pct = (n: number, d: number) => (d > 0 ? Math.round((n / d) * 1000) / 10 : 0);
@@ -227,9 +249,9 @@ export async function buildTeamSummary(opts: {
     const pending = pendingOnly + wip;
     const completed = confirmed + invoiced;
     const total = pending + completed;
-    const selfBooked = k === SELF_BOOKED_KEY;
+    const selfBooked = k !== null && ONLINE_BOOKED_KEYS.includes(k);
     const name = selfBooked
-      ? SELF_BOOKED_NAME
+      ? (k === HOUSE_SBT_KEY ? HOUSE_SBT_NAME : SELF_BOOKED_NAME)
       : k
         ? String(u?.name || [u?.firstName, u?.lastName].filter(Boolean).join(" ") || u?.email || "Unknown user")
         : nullName;
@@ -254,7 +276,7 @@ export async function buildTeamSummary(opts: {
     };
   });
   // Unassigned / No creator first, then the client self-booked row, then people.
-  const rank = (r: SummaryRow) => (r.key === null ? 0 : r.key === SELF_BOOKED_KEY ? 1 : 2);
+  const rank = (r: SummaryRow) => (r.key === null ? 0 : ONLINE_BOOKED_KEYS.includes(r.key) ? 1 : 2);
   rows.sort((a, b) =>
     rank(a) - rank(b) || b.total - a.total || b.pending - a.pending || a.name.localeCompare(b.name),
   );
@@ -280,7 +302,7 @@ export async function buildTeamSummary(opts: {
   ];
 
   const top5 = rows
-    .filter((r) => r.key !== null && r.key !== SELF_BOOKED_KEY && r.total > 0)
+    .filter((r) => r.key !== null && !ONLINE_BOOKED_KEYS.includes(r.key) && r.total > 0)
     .slice()
     .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name))
     .slice(0, 5)

@@ -34,7 +34,7 @@ import {
 import { parseISTStart, parseISTEnd } from "../utils/dateIST.js";
 import { escapeRegex } from "../utils/escapeRegex.js";
 import { enumFilter } from "../utils/filterParams.js";
-import { SELF_BOOKED_KEY } from "../services/manualBookingTeamSummary.js";
+import { ONLINE_BOOKED_KEYS, onlineBookedFilter } from "../services/manualBookingTeamSummary.js";
 import { BOOKING_STATUSES, demoClause } from "../utils/bookingMetrics.js";
 
 const BOOKING_SOURCES = ["MANUAL", "SBT", "ADMIN_QUEUE", "SBT_AUTO"] as const;
@@ -87,10 +87,10 @@ export function buildSearchFilter(query: Record<string, any>, user?: any) {
   // being dropped — same fail-closed choice as workspaceId above.
   // "none" = no assignee at all (the Team Summary's "Unassigned" row links
   // here). `{assignPerson: null}` matches both a missing and a null field.
-  // SELF_BOOKED_KEY = the Team Summary's "Client self-booked (SBT)" row, which
-  // "none" (Unassigned) then excludes.
-  if (query.assignPerson === SELF_BOOKED_KEY) {
-    filter.clientSelfBooked = true;
+  // ONLINE_BOOKED_KEYS = the Team Summary's "Client self-booked (SBT)" and
+  // "Plumtrips staff (SBT)" rows, which "none" (Unassigned) then excludes.
+  if (ONLINE_BOOKED_KEYS.includes(String(query.assignPerson))) {
+    Object.assign(filter, onlineBookedFilter(String(query.assignPerson)));
   } else if (query.assignPerson === "none") {
     filter.assignPerson = null;
     filter.clientSelfBooked = { $ne: true };
@@ -109,7 +109,7 @@ export function buildSearchFilter(query: Record<string, any>, user?: any) {
 
   // createdBy is stored as a plain string (String(user._id))
   // "none" = no recorded creator (the Team Summary's created-by "No creator" row).
-  if (query.createdBy === SELF_BOOKED_KEY) filter.clientSelfBooked = true;
+  if (ONLINE_BOOKED_KEYS.includes(String(query.createdBy))) Object.assign(filter, onlineBookedFilter(String(query.createdBy)));
   else if (query.createdBy === "none") {
     filter.createdBy = { $in: [null, ""] };
     filter.clientSelfBooked = { $ne: true };

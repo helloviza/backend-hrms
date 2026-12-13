@@ -441,7 +441,7 @@ describe("sweep", () => {
 /* ── cancellation (minimal, P1) ───────────────────────────────────── */
 
 describe("cancellation of a linked booking", () => {
-  it("CANCEL_PENDING then CANCELLED: status recorded, note + ops alert each, status and price untouched", async () => {
+  it("CANCEL_PENDING then CANCELLED: pending only notes; CANCELLED closes the Manual Booking; price untouched", async () => {
     await setSwitch(true);
     const h: any = await SBTHotelBooking.create(hotel());
     await manualLinksSettled();
@@ -454,11 +454,13 @@ describe("cancellation of a linked booking", () => {
     await manualLinksSettled();
 
     const mb: any = await ManualBooking.findById(before._id).lean();
-    expect(mb.status).toBe("CONFIRMED");
+    expect(mb.status).toBe("CANCELLED");
+    expect(mb.cancellationReason).toBe("Cancelled in SBT");
+    expect(mb.cancelledAt).toBeInstanceOf(Date);
     expect(mb.pricing).toMatchObject({ actualPrice: 30000, quotedPrice: 31860, grandTotal: 31860 });
     expect(mb.sbtLink).toMatchObject({ sbtStatus: "CANCELLED", refundedAmount: 28000, cancellationCharge: 3860 });
-    expect(mb.notes).toMatch(/Cancellation requested in SBT/);
-    expect(mb.notes).toMatch(/Cancelled in SBT — refund ₹28,000, charge ₹3,860/);
+    expect(mb.notes).toMatch(/Cancellation requested in SBT .*Status and price not changed until the supplier confirms/);
+    expect(mb.notes).toMatch(/Cancelled in SBT — refund ₹28,000, charge ₹3,860\. Manual Booking cancelled; price not changed\./);
     expect(mail.sent.filter((m) => /in SBT/.test(m.subject) && /Linked booking/.test(m.subject))).toHaveLength(2);
 
     // Same status again → nothing new.
@@ -511,5 +513,272 @@ describe("price lock — model guards (§3.3)", () => {
     await ManualBooking.updateOne({ _id: mb._id }, { $set: { "pricing.actualPrice": 9000 } }, { allowLockedPricingWrite: true } as any);
     const after: any = await ManualBooking.findById(mb._id).lean();
     expect(after.pricing).toMatchObject({ actualPrice: 9000, quotedPrice: 10000 });
+  });
+});
+
+/* ── client = the workspace's own customer (2026-12-13 fix) ───────── */
+
+const HOUSE_WS = new mongoose.Types.ObjectId("69679a7628330a58d29f2254");
+const HOUSE_CUST = new mongoose.Types.ObjectId("6a4e0d2ea90c293c9e129f48");
+
+/** The prod shape: the house CustomerWorkspace's customerId names an individual customer, not the house one. */
+async function seedHouse() {
+  const decoy = oid();
+  await col("customers").insertMany([
+    { _id: HOUSE_CUST, name: "Plumtrips House", workspaceId: HOUSE_WS },
+    { _id: decoy, name: "Walk-in Person", workspaceId: HOUSE_WS, customerType: "BUSINESS" },
+  ]);
+  await col("customerworkspaces").insertOne({ _id: HOUSE_WS, customerId: String(decoy), companyName: "Plumtrips" });
+  return { decoy };
+}
+
+describe("client of a linked booking", () => {
+  it("HOUSE workspace → the Plumtrips house customer (never the customer the house workspace names), labelled Plumtrips staff", async () => {
+    const { decoy } = await seedHouse();
+    const sbt = await rawFlight({ workspaceId: HOUSE_WS });
+    expect((await svc.ensureLinkedManualBooking("SBTBooking", sbt, { via: "AUTO" })).status).toBe("created");
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    expect(String(mb.workspaceId)).toBe(String(HOUSE_CUST));
+    expect(String(mb.workspaceId)).not.toBe(String(decoy));
+    expect(mb.sbtLink.bookerKind).toBe("HOUSE_STAFF");
+    expect(mb.notes).toMatch(/^Booked online in SBT by Plumtrips staff · linked automatically/);
+  });
+
+  it("a client workspace keeps its own customer, labelled as the client's", async () => {
+    await col("customers").updateOne({ _id: CUSTOMER }, { $set: { workspaceId: CWS } });
+    const sbt = await rawFlight();
+    await svc.ensureLinkedManualBooking("SBTBooking", sbt, { via: "AUTO" });
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    expect(String(mb.workspaceId)).toBe(String(CUSTOMER));
+    expect(mb.sbtLink.bookerKind).toBe("CLIENT");
+  });
+
+  it("refuses to guess: a workspace naming another workspace's customer, or the house customer, is flagged, not linked", async () => {
+    await seedHouse();
+    const otherWs = oid();
+    await col("customers").updateOne({ _id: CUSTOMER }, { $set: { workspaceId: otherWs } });
+    const a = await rawFlight();
+    expect(await svc.ensureLinkedManualBooking("SBTBooking", a, { via: "AUTO" })).toMatchObject({ status: "failed", reason: "CUSTOMER_MISMATCH" });
+    expect(((await col("sbtbookings").findOne({ _id: a._id })) as any).manualLinkError).toMatch(/^CUSTOMER_MISMATCH: .*belongs to workspace/);
+
+    const ws2 = oid();
+    await col("customerworkspaces").insertOne({ _id: ws2, customerId: String(HOUSE_CUST), companyName: "Odd Co" });
+    const b = await rawFlight({ pnr: "B00002", workspaceId: ws2 });
+    expect(await svc.ensureLinkedManualBooking("SBTBooking", b, { via: "AUTO" })).toMatchObject({ status: "failed", reason: "CUSTOMER_MISMATCH" });
+
+    const ws3 = oid();
+    await col("customerworkspaces").insertOne({ _id: ws3, customerId: String(oid()), companyName: "Ghost Co" });
+    const c = await rawFlight({ pnr: "C00003", workspaceId: ws3 });
+    expect(await svc.ensureLinkedManualBooking("SBTBooking", c, { via: "AUTO" })).toMatchObject({ status: "failed", reason: "NO_CUSTOMER" });
+    expect(await ManualBooking.countDocuments({})).toBe(0);
+  });
+});
+
+/* ── cost = what we owe TBO ───────────────────────────────────────── */
+
+/** A kept LCC Ticket reply carrying TBO's own fare (prod shape). */
+const ticketWithFare = (published: number, offered: number) => ({
+  Response: { FlightItinerary: { Fare: { PublishedFare: published, OfferedFare: offered }, Segments: [seg("Delhi", "DEL", "Mumbai", "BOM", "2026-12-20T06:30:00", "2026-12-20T08:45:00", "2134")] } },
+});
+
+describe("pricing basis", () => {
+  it("0% margin (house override): cost = TBO's offered fare, so Diff and Base profit show the commission", async () => {
+    // Prod MB-2612-0314's figures: charge 11,653 = published fare, margin 0, TBO offered 11,578.17.
+    const sbt = await rawFlight({ totalFare: 11653, netAmount: 11578.17, extras: 0, marginAmount: 0, marginSource: "OVERRIDE", raw: ticketWithFare(11653, 11578.17) });
+    await svc.ensureLinkedManualBooking("SBTBooking", sbt, { via: "AUTO" });
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    expect(mb.sbtLink.pricingBasis).toBe("TBO_NET");
+    expect(mb.pricing).toMatchObject({ actualPrice: 11578.17, quotedPrice: 11653, grandTotal: 11653 });
+    expect(mb.pricing.diff).toBeCloseTo(74.83, 2);
+    expect(mb.pricing.basePrice).toBeCloseTo(74.83 - (74.83 * 18) / 118, 1);
+    expect(mb.pricingLocked.actualPrice).toBe(11578.17);
+  });
+
+  it("margin + commission + a recorded add-on: cost = charge − margin − commission (the add-on at cost)", () => {
+    // published 10,000 (TBO offered 9,700), margin 300, seat 500 → charge 10,800.
+    expect(svc.sbtLinkPricing({ totalFare: 10800, marginAmount: 300, marginSource: "DEFAULT", extras: 500, raw: ticketWithFare(10000, 9700) }))
+      .toEqual({ actualPrice: 10200, quotedPrice: 10800, basis: "TBO_NET" });
+  });
+
+  it("a reply that does not cover the whole charge is not used — a margin is never invented", () => {
+    // Prod MB-2612-0266's shape: a return charged 29,867 (+800 add-ons) whose kept reply holds one leg's fare.
+    expect(svc.sbtLinkPricing({ totalFare: 29867, marginAmount: 0, marginSource: "OVERRIDE", extras: 800, netAmount: 15931.09, raw: ticketWithFare(15990, 15931.09) }))
+      .toEqual({ actualPrice: 29867, quotedPrice: 29867, basis: "MARGIN_RECORD" });
+    // An add-on inside the charge but not recorded in extras.
+    expect(svc.sbtLinkPricing({ totalFare: 10790, marginAmount: 490, marginSource: "DEFAULT", extras: 0, raw: ticketWithFare(9800, 9500) }).basis).toBe("MARGIN_RECORD");
+    // No fare kept (older bookings), or offered above published.
+    expect(svc.sbtLinkPricing({ totalFare: 4985, marginAmount: 0, marginSource: "OFF", netAmount: 4984.24 }).basis).toBe("MARGIN_RECORD");
+    expect(svc.sbtLinkPricing({ totalFare: 1000, marginAmount: 0, marginSource: "OFF", raw: ticketWithFare(1000, 1001) }).basis).toBe("MARGIN_RECORD");
+  });
+});
+
+/* ── cancellation: every path closes the booking ──────────────────── */
+
+describe("cancellation closes the linked booking", () => {
+  it("a Plumbox flight cancel (doc.save CANCELLED, refund later) closes it; the sweep then fills the settled figures without a second alert", async () => {
+    await setSwitch(true);
+    const f: any = await SBTBooking.create(flight());
+    await manualLinksSettled();
+    const id = (await ManualBooking.findOne({ "sbtLink.bookingId": f._id }).lean() as any)._id;
+
+    f.status = "CANCELLED";
+    f.cancelledAt = new Date();
+    await f.save();
+    await manualLinksSettled();
+    let mb: any = await ManualBooking.findById(id).lean();
+    expect(mb).toMatchObject({ status: "CANCELLED", cancellationReason: "Cancelled in SBT" });
+    expect(mb.sbtLink.refundedAmount).toBeUndefined();
+    const alerts = () => mail.sent.filter((m) => /Linked booking/.test(m.subject)).length;
+    expect(alerts()).toBe(1);
+
+    // applySettlement's write touches no watched field, so no hook runs for it.
+    await SBTBooking.findOneAndUpdate({ _id: f._id }, { $set: { refundedAmount: 8653, cancellationCharge: 2137, "cancellation.refundStatus": "SETTLED", "cancellation.settledAt": new Date() } });
+    await manualLinksSettled();
+    expect(((await ManualBooking.findById(id).lean()) as any).sbtLink.refundedAmount).toBeUndefined();
+    expect((await svc.sweepManualLinks()).cancelSynced).toBe(1);
+    mb = await ManualBooking.findById(id).lean();
+    expect(mb.sbtLink).toMatchObject({ sbtStatus: "CANCELLED", refundedAmount: 8653, cancellationCharge: 2137 });
+    expect(alerts()).toBe(1);
+    expect(mb.notes.split("\n")).toHaveLength(2);
+  });
+
+  it("one leg of a round trip cancelled: only that leg's booking closes", async () => {
+    await setSwitch(true);
+    const out: any = await SBTBooking.create(flight({ multiCityGroupId: "rt-1", legIndex: 0 }));
+    const ret: any = await SBTBooking.create(flight({ pnr: "RET001", multiCityGroupId: "rt-1", legIndex: 1 }));
+    await manualLinksSettled();
+    await SBTBooking.updateOne({ _id: out._id }, { $set: { status: "CANCELLED", cancelledAt: new Date() } });
+    await manualLinksSettled();
+    expect((await ManualBooking.findOne({ "sbtLink.bookingId": out._id }).lean() as any).status).toBe("CANCELLED");
+    expect((await ManualBooking.findOne({ "sbtLink.bookingId": ret._id }).lean() as any).status).toBe("CONFIRMED");
+  });
+
+  it("an invoiced booking is never closed: note + alert say a credit note is Finance's call", async () => {
+    await setSwitch(true);
+    const f: any = await SBTBooking.create(flight());
+    await manualLinksSettled();
+    const mb0: any = await ManualBooking.findOne({ "sbtLink.bookingId": f._id }).lean();
+    await col("invoices").insertOne({ _id: oid(), bookingIds: [mb0._id], status: "ISSUED" });
+    await SBTBooking.updateOne({ _id: f._id }, { $set: { status: "CANCELLED", cancelledAt: new Date() } });
+    await manualLinksSettled();
+    const mb: any = await ManualBooking.findById(mb0._id).lean();
+    expect(mb.status).toBe("CONFIRMED");
+    expect(mb.sbtLink.sbtStatus).toBe("CANCELLED");
+    expect(mb.notes).toMatch(/Already invoiced: status and price not changed — Finance to review \(credit note\)/);
+    expect(mail.sent.some((m) => /Linked booking/.test(m.subject) && /credit note/.test(m.html))).toBe(true);
+  });
+
+  it("the sweep closes a recent cancellation whose hook was lost; older ones are left to the script", async () => {
+    const now = new Date("2026-12-13T12:00:00Z");
+    const recent = await rawFlight({ pnr: "REC001" });
+    const old = await rawFlight({ pnr: "OLD003" });
+    await svc.ensureLinkedManualBooking("SBTBooking", recent, { via: "AUTO" });
+    await svc.ensureLinkedManualBooking("SBTBooking", old, { via: "AUTO" });
+    // Native writes: no hook runs (a restart mid-queue).
+    await col("sbtbookings").updateOne({ _id: recent._id }, { $set: { status: "CANCELLED", cancelledAt: new Date("2026-12-13T06:00:00Z") } });
+    await col("sbtbookings").updateOne({ _id: old._id }, { $set: { status: "CANCELLED", cancelledAt: new Date("2026-11-28T02:56:00Z") } });
+
+    const r = await svc.sweepManualLinks(now); // switch off: the re-check still runs
+    expect(r.cancelSynced).toBe(1);
+    expect((await ManualBooking.findOne({ "sbtLink.bookingId": recent._id }).lean() as any).status).toBe("CANCELLED");
+    expect((await ManualBooking.findOne({ "sbtLink.bookingId": old._id }).lean() as any).status).toBe("CONFIRMED");
+    expect((await svc.sweepManualLinks(now)).cancelSynced).toBe(0);
+  });
+});
+
+/* ── correcting rows linked before the fix ────────────────────────── */
+
+describe("planLinkCorrection + the correction script", () => {
+  /** A row as the old code linked it: house booking on the decoy customer, cost = charge, no bookerKind. */
+  async function oldHouseRow(over: Record<string, any> = {}) {
+    const { decoy } = await seedHouse();
+    const sbt = await rawFlight({ workspaceId: HOUSE_WS, totalFare: 11653, netAmount: 11578.17, extras: 0, marginAmount: 0, marginSource: "OVERRIDE", raw: ticketWithFare(11653, 11578.17), ...over });
+    await svc.ensureLinkedManualBooking("SBTBooking", sbt, { via: "AUTO" });
+    await col("manualbookings").updateOne({ "sbtLink.bookingId": sbt._id }, {
+      $set: { workspaceId: decoy, "pricing.actualPrice": 11653, "pricingLocked.actualPrice": 11653, "sbtLink.pricingBasis": "MARGIN_RECORD" },
+      $unset: { "sbtLink.bookerKind": "" },
+    });
+    return { sbt, decoy };
+  }
+
+  it("plans client, label, close and cost for an old house row whose SBT booking was cancelled", async () => {
+    const { sbt, decoy } = await oldHouseRow();
+    await col("sbtbookings").updateOne({ _id: sbt._id }, { $set: { status: "CANCELLED", refundedAmount: 8653, cancellationCharge: 3000 } });
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    const fresh: any = await col("sbtbookings").findOne({ _id: sbt._id });
+    const plan = svc.planLinkCorrection({ mb, sbt: fresh, client: await svc.clientFor(fresh), invoiced: false });
+    expect(plan).toEqual({
+      client: { from: String(decoy), to: String(HOUSE_CUST) },
+      bookerKind: "HOUSE_STAFF",
+      close: { sbtStatus: "CANCELLED", refundedAmount: 8653, cancellationCharge: 3000 },
+      pricing: { fromActual: 11653, toActual: 11578.17, basis: "TBO_NET" },
+      blocked: [],
+    });
+    // Invoiced: only the label; the rest is listed for Finance.
+    const inv = svc.planLinkCorrection({ mb, sbt: fresh, client: await svc.clientFor(fresh), invoiced: true });
+    expect(inv.client).toBeUndefined();
+    expect(inv.close).toBeUndefined();
+    expect(inv.pricing).toBeUndefined();
+    expect(inv.bookerKind).toBe("HOUSE_STAFF");
+    expect(inv.blocked).toHaveLength(3);
+  });
+
+  it("the script applies a plan through the price lock and records it in the lock history", async () => {
+    const { sbt } = await oldHouseRow();
+    const script = await import("../scripts/fix-sbt-linked-manual-bookings.js");
+    const rows = await script.planAll();
+    expect(rows).toHaveLength(1);
+    expect(await script.applyOne(rows[0], new Date("2026-12-14T05:00:00Z"))).toBe(true);
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    expect(String(mb.workspaceId)).toBe(String(HOUSE_CUST));
+    expect(mb.sbtLink).toMatchObject({ bookerKind: "HOUSE_STAFF", pricingBasis: "TBO_NET" });
+    expect(mb.status).toBe("CONFIRMED");
+    expect(mb.pricing.actualPrice).toBe(11578.17);
+    expect(mb.pricing.diff).toBeCloseTo(74.83, 2);
+    expect(mb.pricingLocked.actualPrice).toBe(11578.17);
+    expect(mb.pricingLocked.history.at(-1)).toMatchObject({ action: "CORRECT", by: "SCRIPT fix-sbt-linked-manual-bookings" });
+    expect(mb.notes).toMatch(/Corrected: client corrected .*Plumtrips house.*; cost 11653 → 11578.17 \(TBO_NET\)\./);
+    // Run again: nothing left.
+    const again = await script.planAll();
+    expect(svc.correctionHasChanges(again[0].plan)).toBe(false);
+  });
+
+  it("known actuals replace the SBT booking's estimate figures, and the sync never overwrites them", async () => {
+    const script = await import("../scripts/fix-sbt-linked-manual-bookings.js");
+    // MB-2612-0314: the wallet got the whole fare back; SBT still holds the ₹3,000 estimate.
+    const { sbt } = await oldHouseRow();
+    await col("sbtbookings").updateOne({ _id: sbt._id }, { $set: { status: "CANCELLED", cancelledAt: new Date(), refundedAmount: 8653, cancellationCharge: 3000 } });
+    await col("manualbookings").updateOne({ "sbtLink.bookingId": sbt._id }, { $set: { bookingRef: "MB-2612-0314", "sbtLink.sbtStatus": "CANCELLED", "sbtLink.refundedAmount": 8653, "sbtLink.cancellationCharge": 3000 } });
+    const [row] = await script.planAll("MB-2612-0314");
+    expect(row.plan.close).toEqual({ sbtStatus: "CANCELLED", actuals: script.KNOWN_ACTUALS["MB-2612-0314"] });
+    expect(script.describe(row)).toMatch(/status → CANCELLED \(actuals: refund 11653, charge 0; note "full credit given 12 Dec; over-credit pending wallet adjustment"\)/);
+    await script.applyOne(row);
+    let mb: any = await ManualBooking.findOne({ bookingRef: "MB-2612-0314" }).lean();
+    expect(mb.status).toBe("CANCELLED");
+    expect(mb.sbtLink).toMatchObject({ refundedAmount: 11653, cancellationCharge: 0, figuresBy: "SCRIPT fix-sbt-linked-manual-bookings" });
+    expect(mb.notes).toMatch(/cancelled to match its SBT booking \(full credit given 12 Dec; over-credit pending wallet adjustment — refund ₹11,653, charge ₹0\)/);
+
+    // The sweep / hook see SBT's 8,653 / 3,000 again: the actuals stay.
+    const fresh: any = await col("sbtbookings").findOne({ _id: sbt._id });
+    expect(await svc.noteSbtStatus("SBTBooking", fresh, mb)).toBe("unchanged");
+    await svc.sweepManualLinks();
+    mb = await ManualBooking.findOne({ bookingRef: "MB-2612-0314" }).lean();
+    expect(mb.sbtLink).toMatchObject({ refundedAmount: 11653, cancellationCharge: 0 });
+  });
+
+  it("unknown actuals (card refund not confirmed): closed with the note and no amounts", async () => {
+    const script = await import("../scripts/fix-sbt-linked-manual-bookings.js");
+    const { sbt } = await oldHouseRow();
+    await col("sbtbookings").updateOne({ _id: sbt._id }, { $set: { status: "CANCELLED", refundedAmount: 1985, cancellationCharge: 3000 } });
+    await col("manualbookings").updateOne({ "sbtLink.bookingId": sbt._id }, { $set: { bookingRef: "MB-2611-0562" } });
+    const [row] = await script.planAll("MB-2611-0562");
+    expect(script.describe(row)).toMatch(/actuals: no amounts; note "refund pending Ops confirmation"/);
+    await script.applyOne(row);
+    const mb: any = await ManualBooking.findOne({ bookingRef: "MB-2611-0562" }).lean();
+    expect(mb.status).toBe("CANCELLED");
+    expect(mb.sbtLink.refundedAmount).toBeUndefined();
+    expect(mb.sbtLink.cancellationCharge).toBeUndefined();
+    expect(mb.sbtLink.figuresBy).toBe("SCRIPT fix-sbt-linked-manual-bookings");
+    expect(mb.notes).toMatch(/cancelled to match its SBT booking \(refund pending Ops confirmation\)/);
   });
 });

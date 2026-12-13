@@ -355,4 +355,23 @@ describe("Team Summary bucket", () => {
     expect(refs(await list("assignPerson=none"))).toEqual(["MB-UNA-1"]);
     expect(refs(await list("assignmentStatus=PENDING_TO_ASSIGN"))).toEqual(["MB-UNA-1"]);
   });
+
+  it("HOUSE bookings made by Plumtrips staff in SBT get their own row, \"Plumtrips staff (SBT)\"; filters agree", async () => {
+    const client = await linkedBooking({ pnr: "SELF01" });
+    const house = await linkedBooking({ pnr: "HOUSE1" });
+    await col("manualbookings").updateOne({ _id: house.mb._id }, { $set: { "sbtLink.bookerKind": "HOUSE_STAFF" } });
+    const range = "dateFrom=2026-12-01&dateTo=2026-12-31";
+    for (const groupBy of ["assignee", "creator"]) {
+      const s = await request(app).get(`${api}/summary?${range}&groupBy=${groupBy}`);
+      expect(s.body.rows.find((r: any) => r.key === "sbt-house")).toMatchObject({ name: "Plumtrips staff (SBT)", role: "Booked online", completed: 1 });
+      expect(s.body.rows.find((r: any) => r.key === "sbt-self")).toMatchObject({ name: "Client self-booked (SBT)", completed: 1 });
+      expect(s.body.top5.map((t: any) => t.key)).not.toContain("sbt-house");
+    }
+    const list = async (q: string) => (await request(app).get(`${api}?${q}&limit=50`)).body;
+    const ids = (b: any) => (b.docs ?? []).map((x: any) => String(x._id));
+    expect(ids(await list("assignPerson=sbt-house"))).toEqual([String(house.mb._id)]);
+    expect(ids(await list("createdBy=sbt-house"))).toEqual([String(house.mb._id)]);
+    expect(ids(await list("assignPerson=sbt-self"))).toEqual([String(client.mb._id)]);
+    expect(ids(await list("assignPerson=none"))).toEqual([]);
+  });
 });

@@ -33,10 +33,19 @@
 //   - The TravelBooking mirror is NOT switched in P1: linked rows have source
 //     SBT_AUTO / SBT, which buildManualBookingMirror skips, so the SBT row stays
 //     the one dashboard row.
-//   - Cancellation (minimal; full sync is P3): when the linked SBT booking turns
-//     CANCELLED / CANCEL_PENDING, sbtLink.sbtStatus + refund / charge are
-//     recorded, a note is added and ops are alerted. Status and price are NOT
-//     changed.
+//   - The client is the SBT workspace's OWN Customer (clientFor): the HOUSE
+//     workspace → the Plumtrips house customer (booked by Plumtrips staff,
+//     sbtLink.bookerKind HOUSE_STAFF); any other workspace → its
+//     CustomerWorkspace.customerId, only when that Customer belongs to it.
+//     Anything else is refused (NO_CUSTOMER / CUSTOMER_MISMATCH) and flagged
+//     for ops — never guessed. (The house CustomerWorkspace's own customerId
+//     does not name the house customer, so it is never read for HOUSE.)
+//   - Cancellation: when the linked SBT booking turns CANCELLED, the Manual
+//     Booking turns CANCELLED too (unless it is invoiced: then only the note
+//     and the ops alert — a credit note is Finance's call). CANCEL_PENDING is
+//     noted only. sbtLink.sbtStatus + refund / charge are kept up to date, and
+//     the sweep re-checks recent cancellations in case a hook was lost. Price
+//     is never changed.
 //
 // SBT docs are written with the NATIVE collection (no hooks), so recording a
 // link or a failure never re-enters this service or the mirror sync.
@@ -55,6 +64,7 @@ import { DESK_EMAIL } from "./actorNames.js";
 import { istDateString } from "../utils/dateIST.js";
 import { sbtLogger } from "../utils/logger.js";
 import { sbtLinkIndexAvailable } from "../bootstrap/ensureSbtManualLinkIndexes.js";
+import { HOUSE_CUSTOMER_ID, HOUSE_WORKSPACE_ID } from "../utils/bookingAccess.js";
 
 type AnyObj = Record<string, any>;
 
@@ -174,17 +184,70 @@ function paxTypeOf(v: unknown): "ADULT" | "CHILD" | "INFANT" {
   return "ADULT";
 }
 
-/** Invoice pricing: actual = API price (what we owe TBO), quoted = the charge. */
-export function sbtLinkPricing(sbt: AnyObj): { actualPrice: number; quotedPrice: number; basis: "MARGIN_RECORD" | "NET_FALLBACK" } {
+/** The most of the published fare TBO's commission can be; above it the figures are not trusted. */
+export const MAX_COMMISSION_SHARE = 0.1;
+
+export type SbtPricingBasis = "MARGIN_RECORD" | "TBO_NET" | "NET_FALLBACK";
+
+const fareOf = (r: AnyObj | null | undefined): AnyObj | null =>
+  r?.Response?.Response?.FlightItinerary?.Fare ?? r?.Response?.FlightItinerary?.Fare ?? r?.FlightItinerary?.Fare ?? null;
+
+/**
+ * TBO's fares for a flight, from its own Ticket reply kept on the booking (a
+ * split return carries the inbound's reply inside): Σ PublishedFare and
+ * Σ commission (PublishedFare − OfferedFare). null when any fare lacks either.
+ */
+export function tboFlightFares(sbt: AnyObj): { published: number; commission: number } | null {
+  const fares = [fareOf(sbt?.raw), fareOf(sbt?.raw?.returnTicketResult)].filter(Boolean) as AnyObj[];
+  if (!fares.length) return null;
+  let published = 0;
+  let commission = 0;
+  for (const fare of fares) {
+    const p = Number(fare.PublishedFare);
+    const o = Number(fare.OfferedFare);
+    if (!(p > 0) || !(o > 0) || o > p) return null;
+    published += p;
+    commission += p - o;
+  }
+  return { published: r2(published), commission: r2(commission) };
+}
+
+/**
+ * Invoice pricing: actual = what we owe TBO, quoted = the charge.
+ *
+ * The margin is applied to TBO's PUBLISHED fare (routes/sbt.flights.ts
+ * FareQuote), while we pay TBO the OFFERED fare (published − TBO's
+ * commission). With a margin record, a flight whose kept Ticket reply covers
+ * the whole charge (Σ published + margin + add-ons = charge, to the rupee)
+ * costs charge − margin − commission (TBO_NET: Diff = margin + commission).
+ * A reply covering part of it (one leg of a return, an add-on not recorded in
+ * extras) is not used: charge − margin, as before (MARGIN_RECORD; add-ons at
+ * cost) — a margin is never invented. Without a record: net + add-ons
+ * (NET_FALLBACK).
+ */
+export function sbtLinkPricing(sbt: AnyObj): { actualPrice: number; quotedPrice: number; basis: SbtPricingBasis } {
   const quoted = r2(Number(sbt.totalFare) || 0);
   const recorded = typeof sbt.marginSource === "string" && sbt.marginSource !== "";
-  if (recorded) return { actualPrice: r2(quoted - (Number(sbt.marginAmount) || 0)), quotedPrice: quoted, basis: "MARGIN_RECORD" };
+  if (recorded) {
+    const margin = Number(sbt.marginAmount) || 0;
+    const cost = quoted - margin;
+    const tbo = tboFlightFares(sbt);
+    const whole = !!tbo && Math.abs(tbo.published + margin + (Number(sbt.extras) || 0) - quoted) <= 1;
+    if (tbo && whole && tbo.commission > 0 && tbo.commission <= cost * MAX_COMMISSION_SHARE) {
+      return { actualPrice: r2(cost - tbo.commission), quotedPrice: quoted, basis: "TBO_NET" };
+    }
+    return { actualPrice: r2(cost), quotedPrice: quoted, basis: "MARGIN_RECORD" };
+  }
   const net = (Number(sbt.netAmount) || 0) + (Number(sbt.extras) || 0);
   return { actualPrice: r2(net > 0 ? net : quoted), quotedPrice: quoted, basis: "NET_FALLBACK" };
 }
 
+export type BookerKind = "CLIENT" | "HOUSE_STAFF";
+
 export interface LinkContext {
   customerId: string;
+  /** Who booked it in SBT: the client's own people, or Plumtrips staff (HOUSE workspace). */
+  bookerKind?: BookerKind;
   user: { _id: unknown; email?: string; phone?: string; name?: string } | null;
   via: "AUTO" | "IMPORT";
   actor?: { _id?: unknown; email?: string } | null;
@@ -203,9 +266,11 @@ export function mapSbtToManualBooking(model: SbtLinkModel, sbt: AnyObj, ctx: Lin
   const userEmail = ctx.user?.email || "";
   const userPhone = ctx.user?.phone || "";
   const linkedOn = istDateString(now);
+  const bookerKind: BookerKind = ctx.bookerKind ?? "CLIENT";
+  const bookedIn = bookerKind === "HOUSE_STAFF" ? "Booked online in SBT by Plumtrips staff" : "Booked online in SBT";
   const notes = ctx.via === "IMPORT"
-    ? `Booked online in SBT · linked from the SBT queue by ${ctx.actor?.email || "staff"} on ${linkedOn}`
-    : `Booked online in SBT · linked automatically on ${linkedOn}`;
+    ? `${bookedIn} · linked from the SBT queue by ${ctx.actor?.email || "staff"} on ${linkedOn}`
+    : `${bookedIn} · linked automatically on ${linkedOn}`;
   const lockedType = isFlight ? "FLIGHT" : "HOTEL";
 
   const common = {
@@ -242,6 +307,7 @@ export function mapSbtToManualBooking(model: SbtLinkModel, sbt: AnyObj, ctx: Lin
     syncedAt: now,
     createdVia: ctx.via,
     pricingBasis: basis,
+    bookerKind,
   };
 
   if (isFlight) {
@@ -319,12 +385,43 @@ export async function existingLinkedBooking(sbtId: unknown): Promise<AnyObj | nu
   return ManualBooking.findOne({ sourceBookingId: id, source: { $in: ["SBT", "SBT_AUTO"] } }).lean();
 }
 
-/** Customer._id behind the SBT booking's workspace — must be a real Customer. */
-async function customerIdFor(sbt: AnyObj): Promise<string | null> {
-  const cws: any = await CustomerWorkspace.findById(sbt.workspaceId).select("customerId").lean();
+/** ok → customerId + bookerKind; not ok → reason + error (flagged for ops, never guessed). */
+export interface ClientResolution {
+  ok: boolean;
+  customerId?: string;
+  bookerKind?: BookerKind;
+  reason?: "NO_CUSTOMER" | "CUSTOMER_MISMATCH";
+  error?: string;
+}
+
+/**
+ * The client (Customer._id) of an SBT booking: its workspace's OWN Customer.
+ *   HOUSE workspace → the Plumtrips house customer (Plumtrips staff booked it).
+ *   Other workspace → CustomerWorkspace.customerId, when that Customer exists,
+ *   is not the house customer, and (if it names a workspace) names this one.
+ * Never a fallback: anything else is refused and flagged for ops.
+ */
+export async function clientFor(sbt: AnyObj): Promise<ClientResolution> {
+  const ws = String(sbt?.workspaceId ?? "");
+  if (!ws || !mongoose.isValidObjectId(ws)) return { ok: false, reason: "NO_CUSTOMER", error: "The SBT booking has no workspace" };
+  if (ws === HOUSE_WORKSPACE_ID) {
+    if (!(await Customer.exists({ _id: HOUSE_CUSTOMER_ID }))) {
+      return { ok: false, reason: "NO_CUSTOMER", error: "The Plumtrips house customer record is missing" };
+    }
+    return { ok: true, customerId: HOUSE_CUSTOMER_ID, bookerKind: "HOUSE_STAFF" };
+  }
+  const cws: any = await CustomerWorkspace.findById(ws).select("customerId").lean();
   const cid = cws?.customerId ? String(cws.customerId) : "";
-  if (!cid || !mongoose.isValidObjectId(cid)) return null;
-  return (await Customer.exists({ _id: cid })) ? cid : null;
+  if (!cid || !mongoose.isValidObjectId(cid)) return { ok: false, reason: "NO_CUSTOMER", error: "The SBT workspace has no client company" };
+  const cust: any = await Customer.findById(cid).select("workspaceId").lean();
+  if (!cust) return { ok: false, reason: "NO_CUSTOMER", error: `The SBT workspace's client company ${cid} does not exist` };
+  if (cid === HOUSE_CUSTOMER_ID) {
+    return { ok: false, reason: "CUSTOMER_MISMATCH", error: `Workspace ${ws} points at the Plumtrips house customer` };
+  }
+  if (cust.workspaceId && String(cust.workspaceId) !== ws) {
+    return { ok: false, reason: "CUSTOMER_MISMATCH", error: `Workspace ${ws} points at client ${cid}, which belongs to workspace ${String(cust.workspaceId)}` };
+  }
+  return { ok: true, customerId: cid, bookerKind: "CLIENT" };
 }
 
 /** The checkout payment row behind this SBT booking: its id and snapshots. */
@@ -410,14 +507,16 @@ export async function ensureLinkedManualBooking(
       return await failed(model, sbt, "INDEX_MISSING", "The ManualBooking link index is missing — linking is disabled until it is built", record);
     }
 
-    const customerId = await customerIdFor(sbt);
-    if (!customerId) return await failed(model, sbt, "NO_CUSTOMER", "The SBT workspace has no client company", record);
+    const client = await clientFor(sbt);
+    if (!client.ok) return await failed(model, sbt, client.reason!, client.error!, record);
+    const customerId = client.customerId!;
+    const bookerKind = client.bookerKind!;
 
     const user: any = sbt.userId ? await User.findById(sbt.userId).select("email phone name").lean() : null;
     const pay = await paymentRowFor(model, sbt);
     const walletMode = sbt.walletMode === "PREPAID" || sbt.walletMode === "POSTPAID" ? sbt.walletMode : pay.walletMode ?? null;
     const billTo = sbt.billTo && typeof sbt.billTo === "object" ? sbt.billTo : pay.billTo ?? null;
-    const data = mapSbtToManualBooking(model, sbt, { customerId, user, via: opts.via, actor: opts.actor, paymentId: pay.id, walletMode, billTo, now: opts.now });
+    const data = mapSbtToManualBooking(model, sbt, { customerId, bookerKind, user, via: opts.via, actor: opts.actor, paymentId: pay.id, walletMode, billTo, now: opts.now });
     if (!data.travelDate) return await failed(model, sbt, "NO_TRAVEL_DATE", "The SBT booking has no readable travel date", record);
 
     let saved: any;
@@ -494,27 +593,69 @@ async function alertOps(subject: string, lines: string[]) {
   }
 }
 
-/* ── Status changes on a linked booking (minimal, P1) ─────────────── */
+/* ── Status changes on a linked booking ───────────────────────────── */
+
+/** Manual Booking statuses an SBT cancellation closes. INVOICED never: a credit note is Finance's call. */
+export const MB_CLOSABLE_STATUSES = ["PENDING", "WIP", "CONFIRMED"] as const;
+export const SBT_CANCEL_REASON = "Cancelled in SBT";
+
+const money = (v: unknown): number => (v === null || v === undefined || v === "" ? NaN : Number(v));
+
+/** Invoiced = INVOICED, an invoice id on it, or a live invoice that lists it. */
+async function isInvoiced(booking: AnyObj): Promise<boolean> {
+  if (booking.status === "INVOICED" || booking.invoiceId) return true;
+  const db = mongoose.connection.db;
+  if (!db) return false;
+  return (await db.collection("invoices").countDocuments({ bookingIds: oid(booking._id), status: { $ne: "CANCELLED" } }, { limit: 1 })) > 0;
+}
 
 /**
- * Record the SBT status on the linked booking. CANCELLED / CANCEL_PENDING also
- * add a note with the refund and charge and alert ops. Never changes the
- * booking's status or price (that is P3). Idempotent per status.
+ * Bring the linked booking in line with its SBT booking. Idempotent.
+ *   - A new SBT status is recorded (sbtLink.sbtStatus). CANCELLED closes the
+ *     Manual Booking (status CANCELLED, cancelledAt, reason "Cancelled in
+ *     SBT") unless it is invoiced; CANCEL_PENDING only notes. Each cancel
+ *     status adds a note and alerts ops once.
+ *   - The same status with new refund / charge figures (the settlement after a
+ *     flight cancel) updates the figures only.
+ * Price is never changed.
  */
-export async function noteSbtStatus(model: SbtLinkModel, sbt: AnyObj, booking: AnyObj): Promise<"noted" | "unchanged"> {
+export async function noteSbtStatus(model: SbtLinkModel, sbt: AnyObj, booking: AnyObj): Promise<"noted" | "figures" | "unchanged"> {
+  if (!booking?.sbtLink) return "unchanged";
   const status = String(sbt.status || "");
-  if (!booking?.sbtLink || booking.sbtLink.sbtStatus === status) return "unchanged";
+  const refund = money(sbt.refundedAmount);
+  const charge = money(sbt.cancellationCharge);
+  const figures: AnyObj = {};
+  // Figures recorded by hand (the actuals, sbtLink.figuresBy) are never overwritten by the SBT booking's.
+  const ownFigures = !booking.sbtLink.figuresBy;
+  if (ownFigures && Number.isFinite(refund) && refund !== booking.sbtLink.refundedAmount) figures["sbtLink.refundedAmount"] = refund;
+  if (ownFigures && Number.isFinite(charge) && charge !== booking.sbtLink.cancellationCharge) figures["sbtLink.cancellationCharge"] = charge;
+
+  if (booking.sbtLink.sbtStatus === status) {
+    if (!Object.keys(figures).length) return "unchanged";
+    const r = await ManualBooking.updateOne({ _id: booking._id, "sbtLink.sbtStatus": status }, { $set: { ...figures, "sbtLink.syncedAt": new Date() } });
+    return r.modifiedCount === 1 ? "figures" : "unchanged";
+  }
+
   const isCancel = (CANCEL_STATUSES as readonly string[]).includes(status);
-  const refund = Number(sbt.refundedAmount);
-  const charge = Number(sbt.cancellationCharge);
-  const set: AnyObj = { "sbtLink.sbtStatus": status, "sbtLink.syncedAt": new Date() };
-  if (Number.isFinite(refund)) set["sbtLink.refundedAmount"] = refund;
-  if (Number.isFinite(charge)) set["sbtLink.cancellationCharge"] = charge;
+  const set: AnyObj = { ...figures, "sbtLink.sbtStatus": status, "sbtLink.syncedAt": new Date() };
+  const invoiced = isCancel ? await isInvoiced(booking) : false;
+  const closes = status === "CANCELLED" && !invoiced && (MB_CLOSABLE_STATUSES as readonly string[]).includes(booking.status);
+  if (closes) {
+    set.status = "CANCELLED";
+    set.cancelledAt = new Date();
+    set.cancellationReason = SBT_CANCEL_REASON;
+  }
+  let outcome = "";
   if (isCancel) {
     const inr = (n: number) => (Number.isFinite(n) ? `₹${n.toLocaleString("en-IN")}` : "not known yet");
+    outcome = status === "CANCEL_PENDING"
+      ? "Status and price not changed until the supplier confirms."
+      : closes ? "Manual Booking cancelled; price not changed."
+        : invoiced ? "Already invoiced: status and price not changed — Finance to review (credit note)."
+          : `Manual Booking status (${booking.status}) not changed; price not changed.`;
     const line = status === "CANCEL_PENDING"
-      ? `${istDateString()} · Cancellation requested in SBT (awaiting the supplier) — refund ${inr(refund)}, charge ${inr(charge)}. Status and price not changed.`
-      : `${istDateString()} · Cancelled in SBT — refund ${inr(refund)}, charge ${inr(charge)}. Status and price not changed; Finance to review.`;
+      ? `${istDateString()} · Cancellation requested in SBT (awaiting the supplier) — refund ${inr(refund)}, charge ${inr(charge)}. ${outcome}`
+      : `${istDateString()} · Cancelled in SBT — refund ${inr(refund)}, charge ${inr(charge)}. ${outcome}`;
     set.notes = [String(booking.notes || "").trim(), line].filter(Boolean).join("\n");
   }
   const r = await ManualBooking.updateOne(
@@ -523,13 +664,89 @@ export async function noteSbtStatus(model: SbtLinkModel, sbt: AnyObj, booking: A
   );
   if (r.modifiedCount !== 1) return "unchanged";
   if (isCancel) {
+    sbtLogger.info("[SBT-MANUAL-LINK] cancellation synced", { model, sbtId: String(sbt._id), bookingRef: booking.bookingRef, status, closed: closes, invoiced });
     await alertOps(`Linked booking ${booking.bookingRef} ${status === "CANCELLED" ? "cancelled" : "cancellation pending"} in SBT`, [
       `${booking.bookingRef} (${booking.type}) was ${status === "CANCELLED" ? "cancelled" : "sent for cancellation"} in SBT.`,
       `Refund: ${Number.isFinite(refund) ? refund : "not known yet"} · Charge: ${Number.isFinite(charge) ? charge : "not known yet"}.`,
-      `Manual Booking status (${booking.status}) and price were NOT changed — review it${booking.status === "INVOICED" ? "; it is invoiced, so a credit note may be needed" : ""}.`,
+      outcome,
     ]);
   }
   return "noted";
+}
+
+/* ── Correcting rows linked before these rules (scripts/fix-sbt-linked-manual-bookings.ts) ── */
+
+export interface LinkCorrection {
+  /** Move the booking to this client (Customer._id). */
+  client?: { from: string; to: string };
+  /** Set sbtLink.bookerKind (the badge). */
+  bookerKind?: BookerKind;
+  /**
+   * The SBT booking is cancelled: close the Manual Booking. `actuals` (from
+   * the script's list of known outcomes) replace the SBT booking's figures:
+   * null = not known, recorded without an amount.
+   */
+  close?: {
+    sbtStatus: string;
+    refundedAmount?: number;
+    cancellationCharge?: number;
+    actuals?: { refundedAmount: number | null; cancellationCharge: number | null; note: string };
+  };
+  /** Cost = what we owe TBO (sbtLinkPricing). */
+  pricing?: { fromActual: number; toActual: number; basis: SbtPricingBasis };
+  /** Left alone, with why — for ops. */
+  blocked: string[];
+}
+
+/**
+ * What a linked booking needs to match today's rules. Pure: the caller looks
+ * up the client (clientFor) and whether it is invoiced. An invoiced booking
+ * only gets its label; client, status and price are Finance's call.
+ */
+export function planLinkCorrection(input: { mb: AnyObj; sbt: AnyObj; client: ClientResolution; invoiced: boolean }): LinkCorrection {
+  const { mb, sbt, client, invoiced } = input;
+  const out: LinkCorrection = { blocked: [] };
+  if (!client.ok) {
+    out.blocked.push(`${client.reason}: ${client.error}`);
+  } else {
+    if (String(mb.workspaceId) !== client.customerId) {
+      if (invoiced) out.blocked.push("INVOICED: client not moved");
+      else out.client = { from: String(mb.workspaceId), to: client.customerId };
+    }
+    if (mb.sbtLink?.bookerKind !== client.bookerKind) out.bookerKind = client.bookerKind;
+  }
+  if (String(sbt.status) === "CANCELLED" && mb.status !== "CANCELLED") {
+    if (invoiced || !(MB_CLOSABLE_STATUSES as readonly string[]).includes(mb.status)) {
+      out.blocked.push(`CANCELLED in SBT but the booking is ${invoiced ? "invoiced" : mb.status}: not closed`);
+    } else {
+      const refund = money(sbt.refundedAmount);
+      const charge = money(sbt.cancellationCharge);
+      out.close = {
+        sbtStatus: "CANCELLED",
+        ...(Number.isFinite(refund) ? { refundedAmount: refund } : {}),
+        ...(Number.isFinite(charge) ? { cancellationCharge: charge } : {}),
+      };
+    }
+  }
+  const p = sbtLinkPricing(sbt);
+  const actual = Number(mb.pricing?.actualPrice);
+  const quoted = Number(mb.pricing?.quotedPrice);
+  if (Math.abs(p.actualPrice - actual) >= 0.01) {
+    if (invoiced) out.blocked.push("INVOICED: cost not changed");
+    else if (Math.abs(p.quotedPrice - quoted) >= 0.01) out.blocked.push(`charge ${quoted} ≠ SBT ${p.quotedPrice}: cost not changed`);
+    else out.pricing = { fromActual: actual, toActual: p.actualPrice, basis: p.basis };
+  } else if (p.basis !== mb.sbtLink?.pricingBasis && !invoiced) {
+    out.pricing = { fromActual: actual, toActual: p.actualPrice, basis: p.basis };
+  }
+  return out;
+}
+
+/** True when the plan changes something. */
+export const correctionHasChanges = (c: LinkCorrection) => !!(c.client || c.bookerKind || c.close || c.pricing);
+
+/** Invoiced = INVOICED, an invoice id on it, or a live invoice that lists it. */
+export async function linkedBookingInvoiced(booking: AnyObj): Promise<boolean> {
+  return isInvoiced(booking);
 }
 
 /* ── Hook entry ────────────────────────────────────────────────────── */
@@ -562,9 +779,45 @@ export async function onSbtBookingWrite(model: SbtLinkModel, id: string): Promis
 export const SWEEP_MIN_AGE_MS = 2 * 60 * 1000; // let the hook go first
 export const SWEEP_BATCH = 100;
 
-/** Link confirmed SBT bookings the hook missed (since the switch went on). */
-export async function sweepManualLinks(now: Date = new Date()): Promise<{ scanned: number; created: number; failed: number; exists: number }> {
-  const out = { scanned: 0, created: 0, failed: 0, exists: 0 };
+/** How far back the sweep re-checks cancellations of linked bookings. */
+export const CANCEL_RECHECK_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Linked bookings whose SBT booking was cancelled — or whose flight refund was
+ * settled — in the last 24 hours, re-checked against their link: the hook is
+ * queued and never retried (a restart or an error loses it), and the flight
+ * settlement writes no field the hooks watch. Older ones are left to
+ * scripts/fix-sbt-linked-manual-bookings.ts. Works with the switch off.
+ */
+export async function reconcileRecentCancellations(now: Date = new Date()): Promise<{ checked: number; synced: number }> {
+  const out = { checked: 0, synced: 0 };
+  for (const model of ["SBTBooking", "SBTHotelBooking"] as const) {
+    const docs: AnyObj[] = await modelOf(model).collection
+      .find({
+        status: { $in: [...CANCEL_STATUSES] },
+        manualBookingId: { $ne: null },
+        $or: [
+          { cancelledAt: { $gte: new Date(now.getTime() - CANCEL_RECHECK_MS) } },
+          { "cancellation.settledAt": { $gte: new Date(now.getTime() - CANCEL_RECHECK_MS) } },
+        ],
+      })
+      .limit(SWEEP_BATCH)
+      .toArray();
+    for (const sbt of docs) {
+      const booking = await ManualBooking.findOne({ _id: sbt.manualBookingId, "sbtLink.bookingId": sbt._id }).lean();
+      if (!booking) continue;
+      out.checked += 1;
+      if ((await noteSbtStatus(model, sbt, booking)) !== "unchanged") out.synced += 1;
+    }
+  }
+  return out;
+}
+
+/** Link confirmed SBT bookings the hook missed (since the switch went on), and re-check recent cancellations. */
+export async function sweepManualLinks(now: Date = new Date()): Promise<{ scanned: number; created: number; failed: number; exists: number; cancelSynced: number }> {
+  const out = { scanned: 0, created: 0, failed: 0, exists: 0, cancelSynced: 0 };
+  const recheck = await reconcileRecentCancellations(now);
+  out.cancelSynced = recheck.synced;
   const settings = await manualLinkSettings();
   if (!settings.enabled || !settings.enabledAt) return out;
   for (const model of ["SBTBooking", "SBTHotelBooking"] as const) {

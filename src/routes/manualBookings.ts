@@ -26,6 +26,7 @@ import CustomerMember from "../models/CustomerMember.js";
 import Invoice from "../models/Invoice.js";
 import User from "../models/User.js";
 import { buildSearchFilter, applyInvoiceFilter, applyPartnerFilter, applyReservedNumberFilter, partnerFilterOptions } from "./manualBookings.filters.js";
+import { HOUSE_WORKSPACE_ID } from "../utils/bookingAccess.js";
 import { canAccessBooking, isHouseCallerContext, bookingAccessContext, bookingAccessBaseContext, bookingScopeClause, bookingVisibility } from "../utils/bookingAccess.js";
 import { buildTeamSummary, parseGroupBy, resolveSummaryRange, filterRowsByPerson, summaryWorkbook } from "../services/manualBookingTeamSummary.js";
 import { assignableUsers, assigneeChangeError, userDisplayName } from "../services/assignableUsers.js";
@@ -1434,11 +1435,13 @@ router.get("/sbt-queue", requirePermission("manualBookings", "READ"), async (req
     const openFlights = (flights as any[]).filter(open);
     const openHotels = (hotels as any[]).filter(open);
 
-    // CustomerWorkspace → Customer, for the client name and Customer._id.
+    // CustomerWorkspace → Customer, for the client name and Customer._id. The
+    // HOUSE workspace's client is the house customer (services/sbtManualLink.ts
+    // clientFor): its CustomerWorkspace.customerId names another Customer.
     const cwsIds = [...openFlights, ...openHotels].map((b: any) => b.workspaceId).filter(Boolean);
     const cwsDocs: any[] = await CustomerWorkspace.find({ _id: { $in: cwsIds } }).select("customerId name companyName").lean();
-    const cwsMap = new Map(cwsDocs.map((c) => [String(c._id), c]));
-    const customerIds = cwsDocs.map((c) => c.customerId).filter((id: any) => id && mongoose.Types.ObjectId.isValid(String(id)));
+    const cwsMap = new Map(cwsDocs.map((c) => [String(c._id), String(c._id) === HOUSE_WORKSPACE_ID ? { ...c, customerId: HOUSE_CUSTOMER_ID } : c]));
+    const customerIds = [...cwsMap.values()].map((c: any) => c.customerId).filter((id: any) => id && mongoose.Types.ObjectId.isValid(String(id)));
     const customerDocs: any[] = await Customer.find({ _id: { $in: customerIds } }).select("legalName name companyName").lean();
     const customerMap = new Map(customerDocs.map((c) => [String(c._id), c.legalName || c.name || c.companyName || ""]));
 
