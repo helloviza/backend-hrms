@@ -539,6 +539,23 @@ describe("Ops flight-refunds screen API", () => {
     expect((await list("pending")).body.refunds).toHaveLength(0);
   });
 
+  it("pre-fills the expected TBO refund only where the stored fare rule gives a figure (cost basis, passenger share)", async () => {
+    // No fare rule on the booking → no figure (the field stays empty).
+    await pendingPassenger();
+    expect((await list("pending")).body.refunds[0]).toMatchObject({ expectedSupplierRefund: null, expectedBasis: expect.stringMatching(/no figure/) });
+    await col("sbtflightrefunds").deleteMany({}); await col("sbtbookings").deleteMany({});
+    // ₹99 a passenger from 3 h before departure: two passengers → 2 × (99 + 18% GST) off our net, passenger 2 is half.
+    const rules = [[{ JourneyPoints: "BLR-DEL", Type: "Cancellation", From: "3", To: "", Unit: "HOURS", Details: "INR 99.00" }]];
+    const id = await flightBooking({ raw: { MiniFareRules: rules } }, "OFFICIAL", 2);
+    tbo.getBookingDetails.mockResolvedValue(details({ Passenger: pax(["OK", "Cancelled"]), PenaltyCharges: { ReissueCharge: "", CancellationCharge: "1200" } }));
+    await syncAll();
+    const [row] = (await list("pending")).body.refunds;
+    expect(String(row.booking._id)).toBe(String(id));
+    expect(row.expectedSupplierRefund).toBe(Math.round(((NET - 2 * 116.82) / 2) * 100) / 100);
+    expect(row.expectedBasis).toMatch(/Fare rule at cancel time.*passenger share 50%/);
+    expect(await credits()).toBe(0);
+  });
+
   it("a bad amount is refused; a settled refund previews as not awaiting and cannot be confirmed again", async () => {
     const { rec } = await pendingPassenger();
     expect((await preview(rec._id, { supplierRefunded: -5 })).status).toBe(400);

@@ -113,6 +113,7 @@ import {
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
 import { personName } from "../services/actorNames.js";
 import { tboCancelGuard, confirmExternalRefund, externalRefundCalc, ALREADY_CANCELLED_TEXT, PARTLY_CANCELLED_TEXT } from "../services/sbtFlightTboSync.js";
+import { flightExpectedRefund } from "../services/sbtRefundExpected.js";
 import SBTFlightRefund from "../models/SBTFlightRefund.js";
 import { searchedAtOfAny, sessionAgeMs } from "../services/sbtSessionAge.js";
 
@@ -2686,10 +2687,18 @@ router.get("/admin/flight-refunds", requirePlatformAdmin, async (req: any, res: 
     const rows = await SBTFlightRefund.find(done ? { status: { $ne: "AWAITING_SUPPLIER" } } : { status: "AWAITING_SUPPLIER" })
       .sort(done ? { confirmedAt: -1, updatedAt: -1 } : { detectedAt: 1 }).limit(200).lean();
     const ids = [...new Set(rows.map((r: any) => String(r.bookingDocId)))];
-    const docs = await SBTBooking.find({ _id: { $in: ids } })
-      .select("pnr bookingId totalFare paymentMode departureTime status origin destination").lean();
+    // Whole bookings: the expected refund reads their stored fare rules.
+    const docs = await SBTBooking.find({ _id: { $in: ids } }).lean();
     const byId = new Map(docs.map((d: any) => [String(d._id), d]));
-    res.json({ ok: true, refunds: rows.map((r: any) => refundRow(r, byId.get(String(r.bookingDocId)))) });
+    const out = [];
+    for (const r of rows as any[]) {
+      const d = byId.get(String(r.bookingDocId));
+      // Pending rows: what TBO is expected to refund us (stored fare rule only),
+      // pre-filled on the Ops screen as "expected — check against TBO credit note".
+      const expected = r.status === "AWAITING_SUPPLIER" && d ? await flightExpectedRefund(r, d).catch(() => null) : null;
+      out.push({ ...refundRow(r, d), expectedSupplierRefund: expected?.amount ?? null, expectedBasis: expected?.basis ?? null });
+    }
+    res.json({ ok: true, refunds: out });
   } catch (err: any) {
     sbtLogger.error("Flight refund list failed", { error: err.message });
     res.status(500).json({ error: err.message });

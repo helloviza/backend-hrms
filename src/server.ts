@@ -1538,6 +1538,10 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
         const { startSbtHotelTboSyncCron } = await import("./jobs/sbt-hotel-tbo-sync.js");
         startSbtHotelTboSyncCron();
 
+        // SBT refunds pending over 24 h: one Ops email a day at 10:00 IST, only when there are any
+        const { startSbtRefundDigestCron } = await import("./jobs/sbt-refund-digest.js");
+        startSbtRefundDigestCron();
+
         // SBT → Manual Booking link backstop (every 10 min; no-op while the switch is off)
         const { startSbtManualLinkSweepCron } = await import("./jobs/sbt-manual-link-sweep.js");
         startSbtManualLinkSweepCron();

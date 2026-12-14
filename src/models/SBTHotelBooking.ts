@@ -160,6 +160,8 @@ export interface ISBTHotelBooking extends Document {
   cancellation?: Record<string, any>;
   /** Rooms cancelled outside Plumbox while the rest stays booked. */
   externalCancellation?: { state: "PARTIAL"; detectedAt?: Date; lastChangedAt?: Date; units?: Array<Record<string, any>> };
+  /** Follow-up of our own cancel (services/sbtHotelTboSync.ts): TBO error replies, and when it stopped asking. */
+  cancelFollow?: { errors?: number; lastError?: string; lastErrorAt?: Date; stoppedAt?: Date };
   /** The TBO status sync's schedule for this booking (jobs/sbt-hotel-tbo-sync.ts). */
   tboSync?: {
     lastCheckedAt?: Date; nextCheckAt?: Date; errorCount?: number; lastError?: string;
@@ -314,6 +316,7 @@ const SBTHotelBookingSchema = new Schema(
     billTo: { type: BillToSchema, default: undefined },
     cancellation: { type: Schema.Types.Mixed, default: undefined },
     externalCancellation: { type: Schema.Types.Mixed, default: undefined },
+    cancelFollow: { type: Schema.Types.Mixed, default: undefined },
     tboSync: {
       type: new Schema({
         lastCheckedAt: Date, nextCheckAt: Date, errorCount: Number, lastError: String,

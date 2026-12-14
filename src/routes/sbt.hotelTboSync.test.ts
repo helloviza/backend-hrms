@@ -500,6 +500,117 @@ describe("Admin → Booking Refunds (hotel rows)", () => {
   });
 });
 
+/* ──────────────── expected refund pre-fill + follow-up stop + daily digest ──────────────── */
+
+describe("Booking Refunds: the expected TBO refund is pre-filled", () => {
+  it("a pending hotel row carries TBO's tier figure at the cancel time, on our net; a settled row does not", async () => {
+    const id = await hotelBooking();
+    await sync.runHotelTboStatusSync({ gapMs: 0, details: async () => detail(CANCELLED) });
+    const pending = await as(request(app).get("/api/sbt/hotels/admin/hotel-refunds?view=pending"));
+    // Free tier → TBO should refund our whole net (11,000), not what the customer paid (11,800).
+    expect(pending.body.refunds[0]).toMatchObject({ expectedSupplierRefund: NET, expectedBasis: expect.stringMatching(/TBO tier at cancel time/) });
+    // Only a pre-fill: nothing is credited until ops confirm.
+    expect(await credits()).toHaveLength(0);
+    await as(request(app).post(`/api/sbt/hotels/admin/hotel-refunds/${pending.body.refunds[0]._id}/confirm`)).send({ supplierRefunded: NET });
+    const done = await as(request(app).get("/api/sbt/hotels/admin/hotel-refunds?view=done"));
+    expect(done.body.refunds[0]).toMatchObject({ status: "CREDITED", expectedSupplierRefund: null });
+    expect(String(id)).toBe(done.body.refunds[0].booking._id);
+  });
+});
+
+describe("our cancel unknown at TBO (ErrorCode 2 \"Invalid Request Id\")", () => {
+  it("is asked three times, then no more; the booking stays CANCEL_PENDING, nothing recorded or credited", async () => {
+    const id = await hotelBooking();
+    hotelSvc.getBookingDetail.mockResolvedValue(detail());
+    await cancelInPlumbox(id);
+    // Real reply (CloudWatch 2026-12-14, status fields).
+    const invalid = async () => crStatus(0, { ResponseStatus: 2, Error: { ErrorCode: 2, ErrorMessage: "Invalid Request Id" } });
+    const age = () => col("sbthotelbookings").updateOne({ _id: id }, { $set: { updatedAt: new Date(Date.now() - 31 * 60_000) } });
+    let asked = 0;
+    const statusFn = async () => { asked++; return invalid(); };
+    await age(); expect(await sync.followHotelCancellations({ statusFn })).toEqual({ TBO_ERROR: 1 });
+    await age(); expect(await sync.followHotelCancellations({ statusFn })).toEqual({ TBO_ERROR: 1 });
+    await age(); expect(await sync.followHotelCancellations({ statusFn })).toEqual({ STOPPED: 1 });
+    await age(); expect(await sync.followHotelCancellations({ statusFn })).toEqual({});
+    expect(asked).toBe(3);
+    const b = await hotel(id);
+    expect(b.status).toBe("CANCEL_PENDING");
+    expect(b.cancelFollow).toMatchObject({ errors: 3, lastError: "2 Invalid Request Id", stoppedAt: expect.any(Date) });
+    expect(logs.warn.some(([m]) => /follow-up stopped/.test(m))).toBe(true);
+    expect(await refunds(id)).toHaveLength(0);
+    expect(await credits()).toHaveLength(0);
+  });
+
+  it("a TBO error, then processed → recorded as usual", async () => {
+    const id = await hotelBooking();
+    hotelSvc.getBookingDetail.mockResolvedValue(detail());
+    await cancelInPlumbox(id);
+    const age = () => col("sbthotelbookings").updateOne({ _id: id }, { $set: { updatedAt: new Date(Date.now() - 31 * 60_000) } });
+    await age();
+    expect(await sync.followHotelCancellations({ statusFn: async () => crStatus(0, { ResponseStatus: 2, Error: { ErrorCode: 2, ErrorMessage: "Invalid Request Id" } }) })).toEqual({ TBO_ERROR: 1 });
+    await age();
+    expect(await sync.followHotelCancellations({ statusFn: async () => crStatus(3) })).toMatchObject({ CANCELLED: 1 });
+    expect(await refunds(id)).toHaveLength(1);
+  });
+});
+
+describe("daily Ops email: refunds pending over 24 h (10:00 IST)", () => {
+  const digest = () => import("../jobs/sbt-refund-digest.js");
+  beforeEach(async () => {
+    for (const c of ["sbtrefunddigestruns", "sbtflightrefunds", "sbtbookings"]) await col(c).deleteMany({});
+  });
+
+  it("lists only those over 24 h — booking, type, customer, wallet/card, expected amount, age — once a day", async () => {
+    const { runSbtRefundDigest } = await digest();
+    const old = await hotelBooking();
+    const fresh = await hotelBooking();
+    await sync.runHotelTboStatusSync({ gapMs: 0, details: async () => detail(CANCELLED) });
+    await col("sbthotelrefunds").updateOne({ bookingDocId: old }, { $set: { detectedAt: new Date(Date.now() - 30 * 36e5) } });
+    expect(await refunds(fresh)).toHaveLength(1); // found just now → not listed
+    // A card-paid flight, pending 3 days, with no fare-rule figure.
+    const fb = oid();
+    await col("sbtbookings").insertOne({ _id: fb, userId: STAFF, workspaceId: new mongoose.Types.ObjectId(HOUSE), pnr: "TSTPNR", bookingId: "91000077",
+      origin: { code: "BLR" }, destination: { code: "DEL" }, totalFare: 5000, netAmount: 4900, paymentMode: "personal", passengers: [], isTest: false } as any);
+    await col("sbtflightrefunds").insertOne({ bookingDocId: fb, unitKey: "ALL", kind: "BOOKING", status: "NEEDS_OPS", detectedAt: new Date(Date.now() - 75 * 36e5) } as any);
+    // A test booking is never listed.
+    const tb = oid();
+    await col("sbtbookings").insertOne({ _id: tb, pnr: "TESTX", isTest: true } as any);
+    await col("sbtflightrefunds").insertOne({ bookingDocId: tb, unitKey: "ALL", kind: "BOOKING", status: "AWAITING_SUPPLIER", detectedAt: new Date(Date.now() - 50 * 36e5) } as any);
+    mail.sendMail.mockClear();
+
+    expect(await runSbtRefundDigest()).toEqual({ sent: true, rows: 2 });
+    const sent = mails(/refunds? pending over 24 h/);
+    expect(sent).toHaveLength(1);
+    expect(sent[0][0].subject).toBe("[SBT] 2 refunds pending over 24 h");
+    const html = String(sent[0][0].html);
+    expect(html).toMatch(/PNR TSTPNR · BLR-DEL/);
+    expect(html).toMatch(/Hotel Saffron Court · conf\. CNF/);
+    expect(html).toMatch(/Desk Tester/);
+    expect(html).toMatch(/>Wallet</);
+    expect(html).toMatch(/>Card</);
+    expect(html).toMatch(/₹11,000/); // the hotel's expected refund
+    expect(html).toMatch(/>3 d 3 h</);
+    expect(html).toMatch(/>30 h</);
+    expect(html).toMatch(/Needs Ops/);
+    expect(html).not.toMatch(/TESTX/);
+    // Oldest first.
+    expect(html.indexOf("TSTPNR")).toBeLessThan(html.indexOf("Saffron"));
+
+    // Once a day, however many instances run the cron.
+    expect(await runSbtRefundDigest()).toMatchObject({ sent: false, skipped: "already run today" });
+    expect(mails(/pending over 24 h/)).toHaveLength(1);
+  });
+
+  it("nothing pending over 24 h → no email", async () => {
+    const { runSbtRefundDigest } = await digest();
+    await hotelBooking();
+    await sync.runHotelTboStatusSync({ gapMs: 0, details: async () => detail(CANCELLED) });
+    mail.sendMail.mockClear();
+    expect(await runSbtRefundDigest()).toEqual({ sent: false, rows: 0 });
+    expect(mail.sendMail).not.toHaveBeenCalled();
+  });
+});
+
 /* ──────────────── domestic / international in Mongo ──────────────── */
 
 describe("domestic / international of searched rooms", () => {

@@ -530,6 +530,15 @@ export function statedRefund(reply: AnyObj | null | undefined): number | undefin
 export const CR_PROCESSED = 3;
 /** How long a refund record waiting on a change request is followed with TBO. */
 export const FOLLOW_DAYS = 7;
+/** TBO error replies (e.g. ErrorCode 2 "Invalid Request Id") before a CANCEL_PENDING booking is no longer asked about. */
+export const FOLLOW_MAX_ERRORS = 3;
+
+/** TBO's error on a GetChangeRequestStatus reply, or null. */
+function tboReplyError(reply: AnyObj): string | null {
+  const code = Number(reply?.Error?.ErrorCode);
+  if (Number.isFinite(code) && code > 0) return `${code} ${String(reply?.Error?.ErrorMessage || "").slice(0, 120)}`.trim();
+  return null;
+}
 export const CR_REJECTED = 4;
 
 /**
@@ -604,7 +613,7 @@ export async function followHotelCancellations(
     // CANCEL_PENDING only: a booking CANCELLED before refund records existed
     // (2026-12-14) was settled the old way and must not be picked up again.
     status: "CANCEL_PENDING", changeRequestId: { $nin: [null, ""] }, cancellation: { $exists: false },
-    isDemo: { $ne: true }, testSimulated: { $ne: true },
+    isDemo: { $ne: true }, testSimulated: { $ne: true }, "cancelFollow.stoppedAt": { $exists: false },
     updatedAt: { $lte: new Date(Date.now() - 2 * 60_000) },
   }).sort({ updatedAt: 1 }).limit(limit).lean()) as AnyObj[];
   for (const doc of pending) {
@@ -614,6 +623,25 @@ export async function followHotelCancellations(
     } catch (err: any) {
       sbtLogger.warn("[TboHotelSync] GetChangeRequestStatus failed", { bookingId: doc._id, error: err?.message });
       bump("ERROR");
+      continue;
+    }
+    // TBO does not know the change request (first run 2026-12-14: 10 old
+    // CANCEL_PENDING bookings, all ErrorCode 2 "Invalid Request Id"): stop
+    // asking after FOLLOW_MAX_ERRORS replies; the booking stays CANCEL_PENDING.
+    const tboErr = tboReplyError(reply);
+    if (tboErr) {
+      const errors = (Number(doc.cancelFollow?.errors) || 0) + 1;
+      const stop = errors >= FOLLOW_MAX_ERRORS;
+      await SBTHotelBooking.updateOne({ _id: doc._id }, { $set: {
+        "cancelFollow.errors": errors, "cancelFollow.lastError": tboErr, "cancelFollow.lastErrorAt": new Date(),
+        ...(stop ? { "cancelFollow.stoppedAt": new Date() } : {}),
+      } });
+      if (stop) {
+        sbtLogger.warn("[TboHotelSync] change request unknown at TBO — follow-up stopped, booking left CANCEL_PENDING", {
+          bookingId: doc._id, changeRequestId: doc.changeRequestId, error: tboErr,
+        });
+      }
+      bump(stop ? "STOPPED" : "TBO_ERROR");
       continue;
     }
     const s = Number(reply?.ChangeRequestStatus);
@@ -646,6 +674,12 @@ export async function followHotelCancellations(
     } catch (err: any) {
       sbtLogger.warn("[TboHotelSync] GetChangeRequestStatus failed", { refundId: rec._id, error: err?.message });
       bump("ERROR");
+      continue;
+    }
+    if (tboReplyError(reply)) {
+      // Asked again next run; the record is only followed for FOLLOW_DAYS.
+      await SBTHotelRefund.updateOne({ _id: rec._id }, { $set: { updatedAt: new Date() } });
+      bump("TBO_ERROR");
       continue;
     }
     const s = Number(reply?.ChangeRequestStatus);

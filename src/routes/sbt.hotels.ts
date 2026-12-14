@@ -88,6 +88,7 @@ import {
 } from "../services/sbtSessionAge.js";
 import SBTHotelRefund from "../models/SBTHotelRefund.js";
 import { serviceFeeOf } from "../services/sbtFlightCancel.js";
+import { hotelExpectedRefund } from "../services/sbtRefundExpected.js";
 import {
   tboHotelCancelGuard, recordPlumboxHotelCancel, confirmHotelRefund, hotelRefundCalc,
   ALREADY_CANCELLED_TEXT, PARTLY_CANCELLED_TEXT,
@@ -3234,9 +3235,15 @@ router.get("/admin/hotel-refunds", requirePlatformAdmin, async (req: any, res: a
       .sort(done ? { confirmedAt: -1, updatedAt: -1 } : { detectedAt: 1 }).limit(200).lean();
     const ids = [...new Set(rows.map((r: any) => String(r.bookingDocId)))];
     const docs = await SBTHotelBooking.find({ _id: { $in: ids } })
-      .select("confirmationNo bookingId totalFare paymentMode checkIn status hotelName cityName").lean();
+      .select("confirmationNo bookingId totalFare netAmount marginAmount paymentMode checkIn status hotelName cityName rooms cancelPolicies isRefundable refundableFromTbo bookingDetailRaw cancelledAt cancellation").lean();
     const byId = new Map(docs.map((d: any) => [String(d._id), d]));
-    res.json({ ok: true, refunds: rows.map((r: any) => hotelRefundRow(r, byId.get(String(r.bookingDocId)))) });
+    res.json({ ok: true, refunds: rows.map((r: any) => {
+      const d = byId.get(String(r.bookingDocId));
+      // Pending rows: what TBO is expected to refund us (its tier at the cancel
+      // time, on our net) — pre-filled as "expected — check against TBO credit note".
+      const expected = r.status === "AWAITING_SUPPLIER" && d ? hotelExpectedRefund(r, d) : null;
+      return { ...hotelRefundRow(r, d), expectedSupplierRefund: expected?.amount ?? null, expectedBasis: expected?.basis ?? null };
+    }) });
   } catch (err: any) {
     sbtLogger.error("Hotel refund list failed", { error: err.message });
     res.status(500).json({ error: err.message });

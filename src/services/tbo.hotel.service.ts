@@ -131,7 +131,9 @@ export async function generateHotelVoucher(bookingId: number, panPayload?: Vouch
  * usually confirmed by ops. Basic Auth only, no body TokenId (as cancel).
  */
 export async function getHotelChangeRequestStatus(changeRequestId: string | number, opts: { timeoutMs?: number } = {}): Promise<any> {
-  const payload = { BookingMode: 5, ChangeRequestId: changeRequestId, EndUserIp: process.env.TBO_EndUserIp || "1.1.1.1" };
+  // A number, as TBO's own replies (and the cancel poll) send it; ids are stored as strings.
+  const id = /^\d+$/.test(String(changeRequestId)) ? Number(changeRequestId) : changeRequestId;
+  const payload = { BookingMode: 5, ChangeRequestId: id, EndUserIp: process.env.TBO_EndUserIp || "1.1.1.1" };
   const t0 = Date.now();
   const res = await fetch(TBO_URLS.GET_CHANGE_REQUEST_STATUS, {
     method: "POST", headers: { "Content-Type": "application/json", Authorization: hotelAuthHeader() }, body: JSON.stringify(payload),
