@@ -154,6 +154,17 @@ export interface ISBTHotelBooking extends Document {
   /** Snapshots from the checkout payment row (spec §3.6 / §3.7). */
   walletMode?: "PREPAID" | "POSTPAID" | null;
   billTo?: BillTo;
+  /** Set once the booking is cancelled under the refund-record rules
+   *  (services/sbtHotelTboSync.ts): source PLUMBOX / EXTERNAL, refundStatus
+   *  AWAITING_SUPPLIER → SETTLED, and the settled figures. */
+  cancellation?: Record<string, any>;
+  /** Rooms cancelled outside Plumbox while the rest stays booked. */
+  externalCancellation?: { state: "PARTIAL"; detectedAt?: Date; lastChangedAt?: Date; units?: Array<Record<string, any>> };
+  /** The TBO status sync's schedule for this booking (jobs/sbt-hotel-tbo-sync.ts). */
+  tboSync?: {
+    lastCheckedAt?: Date; nextCheckAt?: Date; errorCount?: number; lastError?: string;
+    lastState?: "NONE" | "PARTIAL" | "FULL" | "UNREADABLE"; done?: boolean;
+  };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -301,6 +312,15 @@ const SBTHotelBookingSchema = new Schema(
     manualLinkAlertedAt: { type: Date, default: undefined },
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },
     billTo: { type: BillToSchema, default: undefined },
+    cancellation: { type: Schema.Types.Mixed, default: undefined },
+    externalCancellation: { type: Schema.Types.Mixed, default: undefined },
+    tboSync: {
+      type: new Schema({
+        lastCheckedAt: Date, nextCheckAt: Date, errorCount: Number, lastError: String,
+        lastState: { type: String, enum: ["NONE", "PARTIAL", "FULL", "UNREADABLE"] }, done: Boolean,
+      }, { _id: false }),
+      default: undefined,
+    },
   },
   { timestamps: true },
 );
@@ -327,6 +347,8 @@ SBTHotelBookingSchema.index({ confirmationNo: 1 });
 SBTHotelBookingSchema.index({ clientReferenceId: 1 }, { unique: true, sparse: true });
 // TBO cert Item 31 — cron sweep query: find due deferred checks fast.
 SBTHotelBookingSchema.index({ pendingStatusCheckAt: 1, statusCheckDone: 1 });
+// The TBO status sync's query (services/sbtHotelTboSync.ts runHotelTboStatusSync).
+SBTHotelBookingSchema.index({ status: 1, "tboSync.nextCheckAt": 1 });
 
 /* ── Sync to TravelBooking on save ── */
 

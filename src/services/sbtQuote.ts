@@ -463,5 +463,29 @@ export function customerHotelBooking(doc: any): AnyObj {
   // Refund status as TBO stated it (true / false / null) — older bookings' stored flag was a guess.
   out.isRefundable = hotelBookingRefundable(d);
   delete out.refundableFromTbo;
+  // Cancellation (services/sbtHotelTboSync.ts): the customer sees where it was
+  // cancelled, the refund status and, once settled, their refund — never what
+  // TBO refunded us (cost basis).
+  delete out.tboSync;
+  if (isObj(d.cancellation)) {
+    const c = d.cancellation as AnyObj;
+    out.cancellation = {
+      source: c.source, refundStatus: c.refundStatus, detectedAt: c.detectedAt ?? null,
+      ...(c.refundStatus === "SETTLED" ? {
+        refundDue: c.refundDue ?? null, credited: c.credited ?? null, payoutMode: c.payoutMode ?? null,
+        serviceFee: c.serviceFee ?? null, farePaid: c.farePaid ?? null, settledAt: c.settledAt ?? null,
+      } : {}),
+    };
+  }
+  if (isObj(d.externalCancellation)) {
+    const x = d.externalCancellation as AnyObj;
+    out.externalCancellation = {
+      state: x.state,
+      units: (Array.isArray(x.units) ? x.units : []).map((u: AnyObj) => ({
+        label: u.label, kind: u.kind, refundStatus: u.refundStatus,
+        ...(u.refundDue != null && u.refundStatus !== "AWAITING_SUPPLIER" ? { refundDue: u.refundDue } : {}),
+      })),
+    };
+  }
   return out;
 }

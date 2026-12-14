@@ -1,5 +1,6 @@
 import express from "express";
-import { userNames, isRawId, TRAVEL_DESK_NAME } from "../services/actorNames.js";
+import mongoose from "mongoose";
+import { userNames, isRawId, TRAVEL_DESK_NAME, personName } from "../services/actorNames.js";
 import { randomUUID } from "crypto";
 import { requireAuth } from "../middleware/auth.js";
 import { requireAdmin } from "../middleware/rbac.js";
@@ -61,7 +62,6 @@ import {
   verifyHandler,
   paymentFactsForSave,
   latestHotelQuoteFor,
-  creditCancelledBooking,
   requireSBTStaffDirect,
   loadScopedQuote,
 } from "../services/sbtPaymentGate.js";
@@ -83,7 +83,15 @@ import {
 import { TBO_URLS } from "../config/tboUrls.js";
 import { hotelBookingRefundable, hotelCancelNow, tboRoomRefundable } from "../services/sbtHotelRefund.js";
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
-import { recordSupplierSearch, searchedAtOf, hotelBookingCodeOpen, forgetHotelBookingCode } from "../services/sbtSessionAge.js";
+import {
+  recordHotelSearch, searchedAtOf, hotelBookingCodeOpen, forgetHotelBookingCode, internationalOf,
+} from "../services/sbtSessionAge.js";
+import SBTHotelRefund from "../models/SBTHotelRefund.js";
+import { serviceFeeOf } from "../services/sbtFlightCancel.js";
+import {
+  tboHotelCancelGuard, recordPlumboxHotelCancel, confirmHotelRefund, hotelRefundCalc,
+  ALREADY_CANCELLED_TEXT, PARTLY_CANCELLED_TEXT,
+} from "../services/sbtHotelTboSync.js";
 
 // TBO cert Item 31 — TBO recommends ≥120s before calling GetBookingDetail.
 const DEFERRED_STATUS_CHECK_DELAY_MS = 120_000;
@@ -324,22 +332,19 @@ function validateBookingCodeAge(bookingCode: string): Promise<boolean> {
   return hotelBookingCodeOpen(bookingCode);
 }
 
-// Domestic / international of each BookingCode as /search or /rooms classified
-// it on the server (hotel / city master), so /prebook prices the room the way
-// it was shown. In memory, per instance (bookingCodeIsInternational falls back
-// to the hotel / city master on a miss).
-const bookingCodeInternational = new Map<string, boolean>();
-// The same per hotel code, from city searches (a hotel the master does not
-// know is classified by the searched city) — read by /rooms.
-const hotelCodeInternational = new Map<string, boolean>();
+// Domestic / international of each BookingCode (and hotel code) as /search or
+// /rooms classified it on the server (hotel / city master), so /prebook prices
+// the room the way it was shown. Stored in Mongo with the search time
+// (models/SBTSupplierSearch.ts, services/sbtSessionAge.ts recordHotelSearch),
+// like the BookingCode timestamps: a restart or a second instance sees it.
 
 /** Server-side domestic / international for a BookingCode or hotel: what
  *  search saw, else the hotel master; unknown → international. */
 async function bookingCodeIsInternational(bookingCode: string, hotelCode?: unknown): Promise<boolean> {
-  const seen = bookingCode ? bookingCodeInternational.get(bookingCode) : undefined;
+  const seen = bookingCode ? await internationalOf("HOTEL", bookingCode) : null;
   if (typeof seen === "boolean") return seen;
   const code = String(hotelCode ?? "") || hotelCodeOfBookingCode(bookingCode);
-  const seenHotel = hotelCodeInternational.get(code);
+  const seenHotel = await internationalOf("HOTEL_CODE", code);
   if (typeof seenHotel === "boolean") return seenHotel;
   const countries = await hotelCountries([code]);
   return isInternationalCountry(countries.get(code));
@@ -861,21 +866,18 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
     // /prebook and /book. Concierge's read-only search path does not need
     // this — it never proceeds to prebook on its own endpoint.
     searchCache.set(result.searchId, { data: result.hotels, ts: result.searchTs });
-    if (hotelCodeInternational.size > 50_000) hotelCodeInternational.clear();
-    const searchedCodes: string[] = [];
+    const searched: Array<{ bookingCode?: unknown; hotelCode?: unknown; international?: boolean | null }> = [];
     for (const h of result.hotels as any[]) {
-      if (typeof h?._isInternational === "boolean" && h?.HotelCode) hotelCodeInternational.set(String(h.HotelCode), h._isInternational);
+      const international = typeof h?._isInternational === "boolean" ? h._isInternational : null;
+      if (h?.HotelCode) searched.push({ hotelCode: String(h.HotelCode), international });
       if (Array.isArray(h?.Rooms)) {
         for (const r of h.Rooms) {
-          if (r?.BookingCode) {
-            searchedCodes.push(r.BookingCode);
-            if (typeof h._isInternational === "boolean") bookingCodeInternational.set(r.BookingCode, h._isInternational);
-          }
+          if (r?.BookingCode) searched.push({ bookingCode: r.BookingCode, international });
         }
       }
     }
     // Before replying, so a /prebook straight after (any instance) finds it.
-    await recordSupplierSearch("HOTEL", searchedCodes, new Date(result.searchTs || Date.now()));
+    await recordHotelSearch(new Date(result.searchTs || Date.now()), searched);
 
     // Rooms from an allow-list: selling total + per-night selling rate, no net,
     // DayRates, RSP or commission (services/sbtQuote.ts customerRoom). Each
@@ -3016,7 +3018,9 @@ router.post("/bookings/:id/sync-status", requireAuth, async (req: any, res: any)
     // A TEST booking has no supplier booking to sync (services/houseSbt.ts).
     if ((doc as any).testSimulated === true) return res.json({ ok: true, status: doc.status, isTest: true });
 
-    if (doc.status === "CONFIRMED" || doc.status === "CANCELLED") {
+    // CANCEL_PENDING: our own cancel — settled by the TBO follow-up with its
+    // refund record (services/sbtHotelTboSync.ts), never by a bare status flip.
+    if (doc.status === "CONFIRMED" || doc.status === "CANCELLED" || doc.status === "CANCEL_PENDING") {
       return res.json({ ok: true, status: doc.status, updated: false });
     }
 
@@ -3203,6 +3207,94 @@ router.post("/admin/refresh-static-data", requirePlatformAdmin, async (_req: any
   }
 });
 
+// ─── Hotel refund records (ops) — Admin → Booking Refunds ────────────────────
+// services/sbtHotelTboSync.ts. Plumtrips staff only (another company's
+// bookings) — requirePlatformAdmin, as the flight refund routes.
+// Screen: frontend pages/admin/AdminFlightRefunds.tsx (Booking Refunds).
+
+const hotelRefundRow = (r: any, d: any) => ({
+  _id: String(r._id), type: "HOTEL", unitKey: r.unitKey, kind: r.kind, label: r.label, status: r.status, source: r.source,
+  detectedVia: r.detectedVia, detectedAt: r.detectedAt, supplierCharge: r.supplierCharge ?? null,
+  supplierRefunded: r.supplierRefunded ?? null, refundDue: r.refundDue ?? null, credited: r.credited ?? null,
+  payoutMode: r.payoutMode ?? null, creditNoteNo: r.creditNoteNo ?? null, opsNote: r.opsNote ?? null,
+  confirmedBy: r.confirmedBy ?? null, confirmedByName: r.confirmedByName ?? null, confirmedAt: r.confirmedAt ?? null,
+  changeRequestIds: r.changeRequestId ? [r.changeRequestId] : [],
+  booking: d ? {
+    _id: String(d._id), pnr: d.confirmationNo || null, tboBookingId: d.bookingId ?? null, totalFare: d.totalFare ?? null,
+    paidBy: d.paymentMode === "official" ? "WALLET" : "CARD", status: d.status,
+    route: [d.hotelName, d.cityName].filter(Boolean).join(", ") || null, departureTime: d.checkIn ?? null,
+  } : null,
+});
+
+// GET /api/sbt/hotels/admin/hotel-refunds?view=pending|done
+router.get("/admin/hotel-refunds", requirePlatformAdmin, async (req: any, res: any) => {
+  try {
+    const done = String(req.query.view || "pending") === "done";
+    const rows = await SBTHotelRefund.find(done ? { status: { $ne: "AWAITING_SUPPLIER" } } : { status: "AWAITING_SUPPLIER" })
+      .sort(done ? { confirmedAt: -1, updatedAt: -1 } : { detectedAt: 1 }).limit(200).lean();
+    const ids = [...new Set(rows.map((r: any) => String(r.bookingDocId)))];
+    const docs = await SBTHotelBooking.find({ _id: { $in: ids } })
+      .select("confirmationNo bookingId totalFare paymentMode checkIn status hotelName cityName").lean();
+    const byId = new Map(docs.map((d: any) => [String(d._id), d]));
+    res.json({ ok: true, refunds: rows.map((r: any) => hotelRefundRow(r, byId.get(String(r.bookingDocId)))) });
+  } catch (err: any) {
+    sbtLogger.error("Hotel refund list failed", { error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const readRefundAmount = (v: unknown) => (v == null || v === "" ? NaN : Number(v));
+
+// POST /api/sbt/hotels/admin/hotel-refunds/:id/preview { supplierRefunded }
+// What the customer would get — the same calculation the confirmation uses,
+// with what TBO's cancellation tiers said for the check.
+router.post("/admin/hotel-refunds/:id/preview", requirePlatformAdmin, async (req: any, res: any) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) return res.status(404).json({ error: "Refund record not found" });
+    const amount = readRefundAmount(req.body?.supplierRefunded);
+    if (!Number.isFinite(amount) || amount < 0) return res.status(400).json({ error: "Enter the amount TBO refunded us (₹0 or more)" });
+    const rec = await SBTHotelRefund.findById(req.params.id).lean();
+    if (!rec) return res.status(404).json({ error: "Refund record not found" });
+    const doc = await SBTHotelBooking.findById((rec as any).bookingDocId).lean();
+    if (!doc) return res.status(404).json({ error: "Booking not found" });
+    res.json({ ok: true, awaiting: (rec as any).status === "AWAITING_SUPPLIER", ...(await hotelRefundCalc(rec, doc, amount)) });
+  } catch (err: any) {
+    sbtLogger.error("Hotel refund preview failed", { refundId: req.params.id, error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/sbt/hotels/admin/hotel-refunds/:id/confirm
+// { supplierRefunded, supplierCharge?, creditNoteNo?, note? } — what TBO
+// refunded us for this cancelled booking / room. Refunds the customer once
+// (business wallet credit, else an ops email with the amount to pay by hand).
+router.post("/admin/hotel-refunds/:id/confirm", requirePlatformAdmin, async (req: any, res: any) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) return res.status(404).json({ error: "Refund record not found" });
+    const b = req.body || {};
+    const amount = readRefundAmount(b.supplierRefunded);
+    if (!Number.isFinite(amount) || amount < 0) {
+      return res.status(400).json({ error: "supplierRefunded (what TBO refunded us, ₹0 or more) is required" });
+    }
+    const actorId = String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? "");
+    const actorDoc = actorId && mongoose.Types.ObjectId.isValid(actorId) ? await User.findById(actorId).lean() : null;
+    const actorName = personName(actorDoc ?? req.user) || String((actorDoc as any)?.email ?? req.user?.email ?? "") || "Plumtrips staff";
+    const r = await confirmHotelRefund(req.params.id, {
+      supplierRefunded: amount,
+      ...(b.supplierCharge != null && b.supplierCharge !== "" ? { supplierCharge: Number(b.supplierCharge) } : {}),
+      ...(b.creditNoteNo ? { creditNoteNo: String(b.creditNoteNo).slice(0, 100) } : {}),
+      ...(b.note ? { opsNote: String(b.note) } : {}),
+    }, "OPS", actorId, { name: actorName });
+    if (!r.ok && !r.status) return res.status(409).json({ error: r.reason });
+    const rec = await SBTHotelRefund.findById(req.params.id).lean();
+    const doc = rec ? await SBTHotelBooking.findById((rec as any).bookingDocId).lean() : null;
+    res.json({ ...r, refund: rec ? hotelRefundRow(rec, doc) : null });
+  } catch (err: any) {
+    sbtLogger.error("Hotel refund confirm failed", { refundId: req.params.id, error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ─── 10a. GET /bookings/:id/cancel-preview ──────────────────────────────────
 
 router.get("/bookings/:id/cancel-preview", requireSBT, async (req: any, res: any) => {
@@ -3215,9 +3307,17 @@ router.get("/bookings/:id/cancel-preview", requireSBT, async (req: any, res: any
     // the same rule as the voucher (services/sbtHotelRefund.ts). No tier covering
     // now → "as per hotel policy", never "free"; no figure is guessed.
     const terms = hotelCancelNow(booking.toObject());
+    // The Plumtrips service fee is kept on a cancellation (as flights), and the
+    // refund is paid once TBO confirms its refund (services/sbtHotelTboSync.ts):
+    // the refund shown is net of the fee. A hold was not paid — no fee.
+    const isHeld = booking.isHeld || booking.status === "HELD";
+    const serviceFee = isHeld ? 0 : serviceFeeOf(booking.toObject());
+    const refundAmount = terms.refundAmount == null ? null : Math.max(0, Math.round((terms.refundAmount - serviceFee) * 100) / 100);
 
     return res.json({
       ...terms,
+      refundAmount,
+      serviceFee,
       isHeld: booking.isHeld || false,
     });
   } catch (err: unknown) {
@@ -3240,8 +3340,7 @@ async function pollCancelStatusBackground(
   createdAt: Date,
 ): Promise<void> {
   let cancelStatus = 0;
-  let cancellationCharge = 0;
-  let refundedAmount = 0;
+  let statusResult: any = null;
 
   for (let i = 0; i < 5; i++) {
     await new Promise<void>((r) => setTimeout(r, 5000));
@@ -3265,12 +3364,8 @@ async function pollCancelStatusBackground(
         durationMs: Date.now() - t1,
       });
 
-      const statusResult = statusData?.HotelChangeRequestStatusResult;
+      statusResult = statusData?.HotelChangeRequestStatusResult;
       cancelStatus = statusResult?.ChangeRequestStatus ?? 0;
-      cancellationCharge = statusResult?.CancellationCharge || 0;
-      // TBO production returns RefundedAmount (with "ed"). Some spec docs say RefundAmount.
-      // Read both, prefer the production name; fall back to spec name if production ever changes.
-      refundedAmount = Number(statusResult?.RefundedAmount ?? statusResult?.RefundAmount ?? 0);
 
       sbtLogger.info("[CANCEL-BG] Poll", { attempt: i + 1, cancelStatus, changeRequestId });
       if (cancelStatus === 3 || cancelStatus === 4) break;
@@ -3280,20 +3375,14 @@ async function pollCancelStatusBackground(
   }
 
   if (cancelStatus === 3) {
-    await SBTHotelBooking.findByIdAndUpdate(mongoId, {
-      status: "CANCELLED",
-      cancelledAt: new Date(),
-      cancellationCharge,
-      refundedAmount,
-    });
-    sbtLogger.info("[CANCEL-BG] Booking marked CANCELLED", { mongoId, changeRequestId, cancellationCharge });
-
-    // Business-wallet spend back — only what the server reserved for this booking
-    // on the ledger, never its own totalFare/paymentMode. Once per booking.
-    if (workspaceId) {
-      await creditCancelledBooking("HOTEL", { _id: mongoId, workspaceId, bookingId: tboBookingId })
-        .then(({ credited, paymentRowId }) => sbtLogger.info("[CANCEL-BG] Spend reversed", { mongoId, credited, paymentRowId }))
-        .catch((e: any) => sbtLogger.error("[CANCEL-BG] Spend reversal failed", { mongoId, error: e?.message }));
+    // CANCELLED, with one refund record: refunded once, only on TBO's confirmed
+    // figure — at once when TBO's reply states it (real replies don't), else
+    // when ops record what TBO refunded us (services/sbtHotelTboSync.ts).
+    try {
+      const r = await recordPlumboxHotelCancel(mongoId, statusResult);
+      sbtLogger.info("[CANCEL-BG] Booking marked CANCELLED", { mongoId, changeRequestId, recorded: r.recorded, refund: r.refund?.status ?? "AWAITING_SUPPLIER" });
+    } catch (e: any) {
+      sbtLogger.error("[CANCEL-BG] cancellation not recorded — the 30-min follow-up retries", { mongoId, error: e?.message });
     }
   } else if (cancelStatus === 4) {
     // Rejected — restore CONFIRMED so ops can decide
@@ -3318,6 +3407,21 @@ router.post("/bookings/:id/cancel", requireSBT, async (req: any, res: any) => {
         ? "Cancellation already in progress."
         : "Booking is already cancelled.";
       return res.status(409).json({ ok: false, error: errMsg, message: errMsg });
+    }
+
+    // Already cancelled at TBO (TBO portal, or with the hotel)? Then no change
+    // request and nothing credited: the booking is marked cancelled outside
+    // Plumbox and its refund waits for TBO's confirmation
+    // (services/sbtHotelTboSync.ts). A room cancelled there stops the online
+    // cancel of the rest — ops handle it. TBO error → cancel as usual.
+    const guardResult = await tboHotelCancelGuard(doc.toObject());
+    if (guardResult.proceed === false) {
+      const guard = guardResult as Extract<typeof guardResult, { proceed: false }>;
+      const fresh = await SBTHotelBooking.findById(doc._id).lean();
+      if (guard.state === "FULL") {
+        return res.json({ ok: true, alreadyCancelled: true, message: ALREADY_CANCELLED_TEXT, booking: customerHotelBooking(fresh ?? doc) });
+      }
+      return res.status(409).json({ ok: false, error: guard.message, message: guard.message, code: "PARTLY_CANCELLED_WITH_HOTEL", booking: customerHotelBooking(fresh ?? doc) });
     }
 
     const numericBookingId = Number(doc.bookingId);
@@ -3629,14 +3733,9 @@ router.post("/rooms", requireAuth, requireSBT, requireHotelAccess, async (req: a
     // /search): rooms from the same allow-list, selling only.
     const roomsIntl = await bookingCodeIsInternational("", hotelCode);
     const roomsTs = Date.now();
-    const roomCodes: string[] = [];
-    for (const r of match.Rooms as any[]) {
-      if (r?.BookingCode) {
-        roomCodes.push(r.BookingCode);
-        bookingCodeInternational.set(r.BookingCode, roomsIntl);
-      }
-    }
-    await recordSupplierSearch("HOTEL", roomCodes, new Date(roomsTs));
+    await recordHotelSearch(new Date(roomsTs), (match.Rooms as any[])
+      .filter((r: any) => r?.BookingCode)
+      .map((r: any) => ({ bookingCode: r.BookingCode, international: roomsIntl })));
     const roomsMargin = await resolveMargin(req.workspaceObjectId, "hotel", roomsIntl);
     res.json({ ok: true, rooms: (match.Rooms as any[]).map((room: any) => customerRoom(room, roomsMargin.pct)) });
   } catch (err: unknown) {

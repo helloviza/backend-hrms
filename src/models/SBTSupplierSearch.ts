@@ -8,21 +8,27 @@ import { Schema, model, type Document } from "mongoose";
  *         its Search; checkout refuses past 12 (services/sbtSessionAge.ts).
  * HOTEL:  keys = the BookingCodes a /search or /rooms call returned, in chunks.
  *         TBO Op Rule 7: a BookingCode is good for 40 min from its search.
+ *         international: how the server classified those codes' hotel (domestic
+ *         / international, for the margin at /prebook); absent when unknown.
+ * HOTEL_CODE: keys = hotel codes a city search classified (international set),
+ *         for /rooms when the hotel master does not know the hotel.
  *
  * The quote (SBTQuote.searchedAt) copies searchedAt at FareQuote / PreBook;
  * checkout reads it from there, before any money moves.
  */
 export interface ISBTSupplierSearch extends Document {
-  product: "FLIGHT" | "HOTEL";
+  product: "FLIGHT" | "HOTEL" | "HOTEL_CODE";
   keys: string[];
   searchedAt: Date;
+  international?: boolean;
   createdAt: Date;
 }
 
 const SBTSupplierSearchSchema = new Schema<ISBTSupplierSearch>({
-  product: { type: String, enum: ["FLIGHT", "HOTEL"], required: true },
+  product: { type: String, enum: ["FLIGHT", "HOTEL", "HOTEL_CODE"], required: true },
   keys: { type: [String], required: true },
   searchedAt: { type: Date, required: true },
+  international: { type: Boolean },
   // Sessions last 15 / 40 min; keep a margin, then let Mongo drop the row.
   createdAt: { type: Date, default: Date.now, expires: 3 * 3600 },
 });

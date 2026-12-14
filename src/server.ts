@@ -1533,6 +1533,11 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
         const { startSbtFlightTboSyncCron } = await import("./jobs/sbt-flight-tbo-sync.js");
         startSbtFlightTboSyncCron();
 
+        // SBT hotel bookings vs TBO: cancellations made outside Plumbox (TBO portal / hotel) and
+        // our own cancels followed to a refund (every 30 min; GetBookingDetail / GetChangeRequestStatus only)
+        const { startSbtHotelTboSyncCron } = await import("./jobs/sbt-hotel-tbo-sync.js");
+        startSbtHotelTboSyncCron();
+
         // SBT → Manual Booking link backstop (every 10 min; no-op while the switch is off)
         const { startSbtManualLinkSweepCron } = await import("./jobs/sbt-manual-link-sweep.js");
         startSbtManualLinkSweepCron();

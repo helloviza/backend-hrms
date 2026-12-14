@@ -44,12 +44,17 @@ const dbReady = () => mongoose.connection.readyState === 1;
 
 /** Record that a search started a session at `searchedAt`. Best effort: a
  *  failure is logged, and the session then counts as expired at checkout. */
-export async function recordSupplierSearch(product: Product, keys: unknown[], searchedAt: Date): Promise<void> {
+export async function recordSupplierSearch(
+  product: Product | "HOTEL_CODE", keys: unknown[], searchedAt: Date, extra: { international?: boolean } = {},
+): Promise<void> {
   const unique = [...new Set(keys.filter(Boolean).map(String))];
   if (!unique.length || !dbReady()) return;
   const docs = [];
   for (let i = 0; i < unique.length; i += KEYS_PER_DOC) {
-    docs.push({ product, keys: unique.slice(i, i + KEYS_PER_DOC), searchedAt });
+    docs.push({
+      product, keys: unique.slice(i, i + KEYS_PER_DOC), searchedAt,
+      ...(typeof extra.international === "boolean" ? { international: extra.international } : {}),
+    });
   }
   try {
     await SBTSupplierSearch.insertMany(docs, { ordered: false });
@@ -84,6 +89,47 @@ export async function searchedAtOfAny(product: Product, keys: unknown[]): Promis
     if (t && (!best || t > best)) best = t;
   }
   return best;
+}
+
+/**
+ * Hotels: record a /search or /rooms result's BookingCodes with when the
+ * search ran, and each code's (and hotel's) domestic / international as the
+ * server classified it — one row per class, so /prebook on any instance, after
+ * a restart, prices the room the way it was shown (was an in-memory Map).
+ */
+export async function recordHotelSearch(
+  searchedAt: Date,
+  entries: Array<{ bookingCode?: unknown; hotelCode?: unknown; international?: boolean | null }>,
+): Promise<void> {
+  const byClass = new Map<string, { codes: unknown[]; hotels: unknown[] }>();
+  for (const e of entries) {
+    const k = typeof e.international === "boolean" ? String(e.international) : "unknown";
+    const g = byClass.get(k) ?? { codes: [], hotels: [] };
+    if (e.bookingCode) g.codes.push(e.bookingCode);
+    if (e.hotelCode && typeof e.international === "boolean") g.hotels.push(e.hotelCode);
+    byClass.set(k, g);
+  }
+  for (const [k, g] of byClass) {
+    const extra = k === "unknown" ? {} : { international: k === "true" };
+    await recordSupplierSearch("HOTEL", g.codes, searchedAt, extra);
+    if (g.hotels.length) await recordSupplierSearch("HOTEL_CODE", g.hotels, searchedAt, extra);
+  }
+}
+
+/** Domestic / international recorded for a hotel BookingCode ("HOTEL") or hotel
+ *  code ("HOTEL_CODE") by the latest search that classified it; null if none. */
+export async function internationalOf(product: "HOTEL" | "HOTEL_CODE", key: unknown): Promise<boolean | null> {
+  if (!key || !dbReady()) return null;
+  try {
+    const row = (await SBTSupplierSearch.findOne({ product, keys: String(key), international: { $in: [true, false] } })
+      .sort({ searchedAt: -1 })
+      .select("international")
+      .lean()) as { international?: boolean } | null;
+    return typeof row?.international === "boolean" ? row.international : null;
+  } catch (err: any) {
+    sbtLogger.warn("[sbt-session] domestic / international not read", { product, err: err?.message });
+    return null;
+  }
 }
 
 /** No known start, or older than the TTL. */

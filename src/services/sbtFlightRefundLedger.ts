@@ -2,7 +2,9 @@
 //
 // Shared by both ways an SBT flight cancellation is refunded — our own Cancel
 // (services/sbtFlightCancel.ts) and a cancellation made outside Plumbox that the
-// TBO status sync finds (services/sbtFlightTboSync.ts):
+// TBO status sync finds (services/sbtFlightTboSync.ts). The ops email, the
+// payout and the linked Manual Booking lookup also serve hotels
+// (services/sbtHotelTboSync.ts, product "HOTEL"):
 //   • the ops email;
 //   • how much of the booking is still refundable once other passengers / legs
 //     have had their refund decided (never more than paid − service fee in all);
@@ -11,6 +13,7 @@
 // Imports nothing from either service, so neither depends on the other.
 import SBTPayment from "../models/SBTPayment.js";
 import SBTFlightRefund from "../models/SBTFlightRefund.js";
+import ManualBooking from "../models/ManualBooking.js";
 import { sbtLogger } from "../utils/logger.js";
 import { creditCancelledBooking } from "./sbtPaymentGate.js";
 
@@ -18,18 +21,41 @@ type AnyObj = Record<string, any>;
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
+type Product = "FLIGHT" | "HOTEL";
+
+/** The Manual Booking linked to an SBT booking (flight or hotel), or null. */
+export async function linkedManualBooking(doc: AnyObj): Promise<AnyObj | null> {
+  try {
+    return (doc.manualBookingId
+      ? await ManualBooking.findOne({ _id: doc.manualBookingId }).lean()
+      : await ManualBooking.findOne({ "sbtLink.bookingId": doc._id }).lean()) as AnyObj | null;
+  } catch {
+    return null;
+  }
+}
+
+/** The invoice / credit-note hint for an ops email. */
+export function invoiceLine(mb: AnyObj | null): string {
+  if (!mb) return "Invoice: no linked Manual Booking.";
+  return mb.status === "INVOICED"
+    ? `Invoice: Manual Booking ${mb.bookingRef} is INVOICED — a credit note may be needed.`
+    : `Invoice: Manual Booking ${mb.bookingRef} is ${mb.status} (not invoiced yet).`;
+}
+
 /** Ops email (services/sbtFulfil.ts alertOps), from the booking's payment row when there is one. */
-export async function alertOpsFor(doc: AnyObj, subject: string, lines: string[]): Promise<void> {
+export async function alertOpsFor(doc: AnyObj, subject: string, lines: string[], product: Product = "FLIGHT"): Promise<void> {
   try {
     const row = (await SBTPayment.findOne({
-      product: "FLIGHT",
+      product,
       $or: [{ bookingDocIds: String(doc._id) }, ...(doc.bookingId ? [{ tboBookingId: String(doc.bookingId) }] : [])],
     }).sort({ createdAt: -1 }).lean()) as AnyObj | null;
     const { alertOps } = await import("./sbtFulfil.js");
     await alertOps(row ?? {
-      _id: doc._id, product: "FLIGHT", mode: doc.paymentMode === "official" ? "OFFICIAL" : "UNKNOWN",
+      _id: doc._id, product, mode: doc.paymentMode === "official" ? "OFFICIAL" : "UNKNOWN",
       amount: doc.totalFare, workspaceId: doc.workspaceId, userId: doc.userId, isTest: doc.isTest === true,
-    }, subject, [`PNR ${doc.pnr || "—"} · booking ${String(doc._id)} · TBO BookingId ${doc.bookingId || "—"}`, ...lines]);
+    }, subject, [product === "HOTEL"
+      ? `Hotel ${doc.hotelName || "—"} · confirmation ${doc.confirmationNo || "—"} · booking ${String(doc._id)} · TBO BookingId ${doc.bookingId || "—"}`
+      : `PNR ${doc.pnr || "—"} · booking ${String(doc._id)} · TBO BookingId ${doc.bookingId || "—"}`, ...lines]);
   } catch (err: any) {
     sbtLogger.error("[CancelFlight] ops alert failed", { bookingId: doc?._id, error: err?.message });
   }
@@ -51,10 +77,10 @@ export async function refundsDecidedElsewhere(bookingDocId: unknown, exceptUnitK
  * credit itself fails (the caller marks NEEDS_OPS).
  */
 export async function payRefund(
-  doc: AnyObj, unitKey: string, refundDue: number, actorUserId?: string,
+  doc: AnyObj, unitKey: string, refundDue: number, actorUserId?: string, product: Product = "FLIGHT",
 ): Promise<{ payoutMode: "WALLET" | "MANUAL"; credited: number }> {
   if (!(refundDue > 0) || !doc?.workspaceId) return { payoutMode: "MANUAL", credited: 0 };
-  const r = await creditCancelledBooking("FLIGHT", doc, actorUserId, { maxAmount: refundDue, unitKey });
+  const r = await creditCancelledBooking(product, doc, actorUserId, { maxAmount: refundDue, unitKey });
   return r.paymentRowId ? { payoutMode: "WALLET", credited: r.credited } : { payoutMode: "MANUAL", credited: 0 };
 }
 

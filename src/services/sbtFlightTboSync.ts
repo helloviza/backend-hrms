@@ -50,7 +50,9 @@ import {
   hoursBeforeDeparture, itineraryOf, plumtripsCancellationFee, serviceFeeOf, withStatusReply,
   SERVICE_FEE_LABEL, type TicketSettlement,
 } from "./sbtFlightCancel.js";
-import { alertOpsFor, manualPayoutLines, payRefund, refundsDecidedElsewhere } from "./sbtFlightRefundLedger.js";
+import {
+  alertOpsFor, invoiceLine, linkedManualBooking, manualPayoutLines, payRefund, refundsDecidedElsewhere,
+} from "./sbtFlightRefundLedger.js";
 
 type AnyObj = Record<string, any>;
 
@@ -196,23 +198,6 @@ export function cancelUnits(read: TboStatusRead): CancelUnit[] {
 }
 
 /* ───────────────────────── recording what TBO shows ───────────────────────── */
-
-async function linkedManualBooking(doc: AnyObj): Promise<AnyObj | null> {
-  try {
-    return (doc.manualBookingId
-      ? await ManualBooking.findOne({ _id: doc.manualBookingId }).lean()
-      : await ManualBooking.findOne({ "sbtLink.bookingId": doc._id }).lean()) as AnyObj | null;
-  } catch {
-    return null;
-  }
-}
-
-function invoiceLine(mb: AnyObj | null): string {
-  if (!mb) return "Invoice: no linked Manual Booking.";
-  return mb.status === "INVOICED"
-    ? `Invoice: Manual Booking ${mb.bookingRef} is INVOICED — a credit note may be needed.`
-    : `Invoice: Manual Booking ${mb.bookingRef} is ${mb.status} (not invoiced yet).`;
-}
 
 export type DetectedVia = "SYNC" | "CANCEL_GUARD";
 
