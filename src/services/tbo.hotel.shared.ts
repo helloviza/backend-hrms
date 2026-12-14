@@ -20,6 +20,7 @@ import {
   TBOCity,
 } from "../jobs/static-data-refresh.js";
 import { TBO_URLS } from "../config/tboUrls.js";
+import { fetchTboStaticData } from "../utils/tboStaticFetch.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -165,7 +166,7 @@ export async function getCachedCountryList(): Promise<{ Code: string; Name: stri
   // that crashes res.json(). Do not poison cache on failure — return last value
   // (or [] on cold start) so the caller can retry on the next request.
   const url = TBO_URLS.COUNTRY_LIST;
-  const res = await fetch(url, {
+  const res = await fetchTboStaticData(url, {
     method: "GET",
     headers: { Authorization: hotelStaticAuthHeader() },
   });
@@ -182,7 +183,7 @@ export async function fetchCityList(countryCode: string): Promise<CityEntry[]> {
 
   const tboPayload = { CountryCode: countryCode };
   const t0 = Date.now();
-  const res = await fetch(
+  const res = await fetchTboStaticData(
     `${TBO_URLS.CITY_LIST}?CountryCode=${countryCode}`,
     {
       method: "POST",
@@ -225,7 +226,7 @@ export async function fetchHotelCodeList(
 ): Promise<HotelCodeEntry[]> {
   const tboPayload = { CityCode: cityCode, CountryCode: countryCode };
   const t0 = Date.now();
-  const res = await fetch(
+  const res = await fetchTboStaticData(
     TBO_URLS.TBO_HOTEL_CODE_LIST,
     {
       method: "POST",

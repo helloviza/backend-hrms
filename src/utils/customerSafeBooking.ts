@@ -24,9 +24,11 @@ function reduceUser(doc: any): { userId: string; _user: { name: string; email: s
 
 export function toCustomerSafeFlight(doc: any) {
   const { userId, _user } = reduceUser(doc);
+  const bookingReferenceOnly = doc.provider === "BONTON";
   return {
     _id: doc._id,
-    provider: doc.provider || "TBO",
+    bookingReferenceOnly,
+    canReissue: !bookingReferenceOnly,
     bookingId: doc.bookingId,
     bookingCode: doc.bookingCode,
     pnr: doc.pnr,

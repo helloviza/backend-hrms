@@ -1,13 +1,12 @@
 // apps/backend/src/services/hotelCatalogSearch.ts
 //
 // Hotel city + hotel name typeahead over the LOCAL TBO static catalogue
-// (tbocities / tbohotelmasters / tbocountries, refreshed off-peak by
+// (tbocities / tbohotelmasters / tbohoteldetails / tbocountries, refreshed off-peak by
 // jobs/static-data-refresh.ts). Shared by the SBT hotel search
 // (GET /api/sbt/hotels/cities) and the approval request form
 // (GET /api/approvals/search/hotel-cities).
 //
-// Database only: this module never calls TBO. The SBT route keeps its own
-// live fallback for a zero-hit query; the approvals route has none.
+// Database only: this module never calls TBO.
 //
 // Hybrid match: prefix-range query on the searchName_1 index (catches "del" →
 // "delhi") + a $text query on the searchName text index (catches mid-string
@@ -16,9 +15,13 @@
 // boost for the requested country, then shorter/alphabetical. countryCode is
 // NEVER used to filter — only to break ranking ties.
 
-import { TBOCity, TBOHotelMaster, TBOCountry, normalizeSearch } from "../jobs/static-data-refresh.js";
+import { TBOCity, TBOHotelMaster, TBOHotelDetail, TBOCountry, normalizeSearch } from "../jobs/static-data-refresh.js";
 
 const MAX_PREFIX_CHAR = "￿"; // searchName is normalized to [a-z0-9 ], so this caps any prefix range
+const matchTier = (name: string, query: string) =>
+  name === query ? 0 : name.startsWith(query) ? 1 : 2;
+const containsQuery = (name: string, query: string) =>
+  query.split(" ").every((term) => name.includes(term));
 
 export type CatalogCity = {
   code: string;
@@ -39,6 +42,7 @@ export type CatalogHotel = {
   cityCountryName: string;
   countryName: string;
   rating: string;
+  locality: string;
 };
 
 export function rankByMatch<T extends { searchName?: string; countryCode?: string }>(
@@ -55,12 +59,11 @@ export function rankByMatch<T extends { searchName?: string; countryCode?: strin
     seen.add(k);
     deduped.push(d);
   }
-  const tier = (sn: string) => (sn === nq ? 0 : sn.startsWith(nq) ? 1 : 2);
   return deduped.sort((a, b) => {
     const sa = a.searchName ?? "";
     const sb = b.searchName ?? "";
-    const ta = tier(sa);
-    const tb = tier(sb);
+    const ta = matchTier(sa, nq);
+    const tb = matchTier(sb, nq);
     if (ta !== tb) return ta - tb; // exact, then prefix, then contains
     const pa = (a.countryCode ?? "").toUpperCase() === priorityCode ? 0 : 1;
     const pb = (b.countryCode ?? "").toUpperCase() === priorityCode ? 0 : 1;
@@ -96,9 +99,9 @@ export async function searchHotelCatalog(
     (d: any) => d.code,
   ).slice(0, opts.cityCap);
 
-  // Hotels — same hybrid, separate cap so a hotel-name query still surfaces.
+  // Hotels and localities — same hybrid, separate cap so a hotel-name query still surfaces.
   // hotelCap 0 (a cities-only caller — the CSTEP city fields) skips them.
-  const [hotelPrefix, hotelText] =
+  const [hotelPrefix, hotelText, localityPrefix, localityText] =
     opts.hotelCap > 0
       ? await Promise.all([
           (TBOHotelMaster as any).find({ searchName: { $gte: nq, $lt: upper } }).limit(POOL).lean(),
@@ -107,10 +110,66 @@ export async function searchHotelCatalog(
             .limit(POOL)
             .lean()
             .catch(() => [] as any[]),
+          (TBOHotelDetail as any)
+            .find({ localitySearchName: { $gte: nq, $lt: upper } })
+            .limit(POOL)
+            .lean(),
+          (TBOHotelDetail as any)
+            .find({ $text: { $search: nq } })
+            .limit(POOL)
+            .lean()
+            .catch(() => [] as any[]),
         ])
-      : [[], []];
+      : [[], [], [], []];
+  const hotelMatchesByCode = new Map<string, any>();
+  for (const hotel of [...hotelPrefix, ...hotelText]) {
+    if (hotel?.hotelCode && !hotelMatchesByCode.has(String(hotel.hotelCode))) {
+      hotelMatchesByCode.set(String(hotel.hotelCode), hotel);
+    }
+  }
+
+  const localityMatches = [...localityPrefix, ...localityText].filter(
+    (detail: any) =>
+      detail?.hotelCode && containsQuery(String(detail.localitySearchName || ""), nq),
+  );
+  const localityNameByCode = new Map<string, string>();
+  for (const detail of localityMatches) {
+    const hotelCode = String(detail.hotelCode);
+    const localityName = String(detail.localitySearchName || "");
+    const currentLocality = localityNameByCode.get(hotelCode);
+    if (!currentLocality || matchTier(localityName, nq) < matchTier(currentLocality, nq)) {
+      localityNameByCode.set(hotelCode, localityName);
+    }
+  }
+  if (localityNameByCode.size) {
+    const localityHotels: any[] = await (TBOHotelMaster as any)
+      .find({ hotelCode: { $in: [...localityNameByCode.keys()] } })
+      .lean();
+    for (const hotel of localityHotels) {
+      const hotelCode = String(hotel.hotelCode);
+      const localityName = localityNameByCode.get(hotelCode);
+      const current = hotelMatchesByCode.get(hotelCode);
+      if (localityName && (!current ||
+        matchTier(localityName, nq) < matchTier(current.searchName || "", nq))) {
+        hotelMatchesByCode.set(hotelCode, { ...hotel, searchName: localityName });
+      } else if (!current) {
+        hotelMatchesByCode.set(hotelCode, hotel);
+      }
+    }
+  }
+
+  const matchingHotelCodes = [...hotelMatchesByCode.keys()];
+  const matchingHotelDetails: any[] = matchingHotelCodes.length
+    ? await (TBOHotelDetail as any)
+      .find({ hotelCode: { $in: matchingHotelCodes } })
+      .select("hotelCode locality")
+      .lean()
+    : [];
+  const detailsByHotelCode = new Set(matchingHotelDetails.map((detail) => String(detail.hotelCode)));
   const rankedHotels = rankByMatch(
-    [...hotelPrefix, ...hotelText],
+    [...hotelMatchesByCode.entries()]
+      .filter(([hotelCode]) => detailsByHotelCode.has(hotelCode))
+      .map(([, hotel]) => hotel),
     nq,
     opts.priorityCode,
     (d: any) => d.hotelCode,
@@ -128,11 +187,16 @@ export async function searchHotelCatalog(
   const hotelCities: any[] = hotelCityCodes.length
     ? await (TBOCity as any).find({ code: { $in: hotelCityCodes } }).lean()
     : [];
+  const detailCodes = new Set(rankedHotels.map((hotel: any) => String(hotel.hotelCode)));
+  const hotelDetails = matchingHotelDetails.filter((detail) =>
+    detailCodes.has(String(detail.hotelCode)),
+  );
   for (const c of hotelCities) countryCodes.add(c.countryCode);
   const countries: any[] = await (TBOCountry as any).find({ code: { $in: [...countryCodes] } }).lean();
 
   const countryNameByCode = new Map<string, string>(countries.map((c) => [c.code, c.name]));
   const cityByCode = new Map<string, any>(hotelCities.map((c) => [c.code, c]));
+  const localityByHotelCode = new Map<string, string>(hotelDetails.map((d) => [d.hotelCode, d.locality || ""]));
 
   return {
     cities: rankedCities.map((c: any) => ({
@@ -153,6 +217,7 @@ export async function searchHotelCatalog(
         cityCountryName: countryNameByCode.get(city?.countryCode) ?? "",
         countryName: countryNameByCode.get(h.countryCode) ?? "",
         rating: h.rating ?? "",
+        locality: localityByHotelCode.get(h.hotelCode) ?? "",
       };
     }),
   };

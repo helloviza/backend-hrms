@@ -21,6 +21,11 @@ const IMAGE_CACHE_TTL = 12 * 60 * 60 * 1000; // 12 hours
 export const imageUrlsOf = (imgs: any[]): string[] =>
   imgs.map((img: any) => (typeof img === "string" ? img : (img.Url || img.url || ""))).filter(Boolean);
 
+export const hotelFacilitiesOf = (value: unknown): string[] => {
+  const facilities = Array.isArray(value) ? value : String(value ?? "").split(",");
+  return facilities.map((facility) => String(facility).trim()).filter(Boolean);
+};
+
 /**
  * The first image of each hotel, per-code cached. Never throws: a TBO failure
  * (after ONE retry) leaves those hotels out of the map.

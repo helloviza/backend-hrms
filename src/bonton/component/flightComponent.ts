@@ -435,6 +435,7 @@ export interface BontonBookPax {
   ttl: string;
   fn: string;
   ln: string;
+  gender?: string;
   pxt: "Adult" | "Child" | "Infant";
   dob: string;
   pno?: string;

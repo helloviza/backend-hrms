@@ -134,6 +134,7 @@ async function hotelContent(req: Request, res: Response, next: NextFunction) {
 export type HotelPlaceOption = {
   type: "city" | "hotel";
   name: string;
+  locality?: string;
   city: string;
   country: string;
   countryCode: string;
@@ -169,6 +170,7 @@ export async function hotelCityTypeahead(req: Request, res: Response, next: Next
       ...hotels.map((h) => ({
         type: "hotel" as const,
         name: h.hotelName,
+        ...(h.locality ? { locality: h.locality } : {}),
         city: h.cityName,
         country: h.countryCode ? h.countryName : h.cityCountryName,
         countryCode: h.countryCode || h.cityCountryCode,

@@ -12,8 +12,11 @@ import {
 } from "../shared/cities.js";
 import {
   resolveCityCode as resolveCityCodeAgainstCatalog,
+  TBOCity,
+  TBOHotelDetail,
   TBOHotelMaster,
 } from "../jobs/static-data-refresh.js";
+import type { LocationSearch } from "../utils/haversine.js";
 import {
   type HotelCodeEntry,
   cityCache,
@@ -26,6 +29,7 @@ import {
   chunk,
   CITY_CACHE_TTL,
 } from "./tbo.hotel.shared.js";
+import { hotelFacilitiesOf } from "./tbo.hotel.details.service.js";
 import { applyMarginWithFloor } from "../utils/margin.js";
 import { resolveMargin, hotelCountries, isInternationalCountry } from "./sbtMargin.js";
 import { sbtLogger } from "../utils/logger.js";
@@ -44,6 +48,7 @@ export interface HotelSearchInput {
   GuestNationality?: string;
   CountryCode?: string;
   HotelCodes?: string[];
+  LocationSearch?: LocationSearch;
   Filters?: {
     Refundable?: boolean;
     NoOfRooms?: number;
@@ -145,16 +150,31 @@ export async function searchHotels(
     GuestNationality = "IN",
     CountryCode = "IN",
     HotelCodes: directHotelCodes,
+    LocationSearch,
     Filters,
   } = input;
 
   const directCodes: string[] = Array.isArray(directHotelCodes) ? directHotelCodes : [];
 
-  if (!directCodes.length && !CityCode) {
+  if (!directCodes.length && !CityCode && !LocationSearch) {
     return { ok: false, status: 400, error: "CityCode or HotelCodes required" };
   }
   if (!CheckIn || !CheckOut) {
     return { ok: false, status: 400, error: "CheckIn and CheckOut required" };
+  }
+  if (
+    LocationSearch &&
+    (LocationSearch.SearchType !== "Nearby" ||
+      !LocationSearch.LocationName ||
+      !Number.isFinite(LocationSearch.Latitude) ||
+      Math.abs(LocationSearch.Latitude) > 90 ||
+      !Number.isFinite(LocationSearch.Longitude) ||
+      Math.abs(LocationSearch.Longitude) > 180 ||
+      !Number.isFinite(LocationSearch.RadiusKm) ||
+      LocationSearch.RadiusKm < 1 ||
+      LocationSearch.RadiusKm > 20)
+  ) {
+    return { ok: false, status: 400, error: "Invalid location search parameters." };
   }
 
   // 1. Build hotel metadata map and collect codes to search
@@ -164,7 +184,58 @@ export async function searchHotels(
   // decides domestic vs international for hotels the master doesn't know.
   let searchedCityCode = "";
 
-  if (directCodes.length) {
+  if (LocationSearch) {
+    const nearbyDetails: any[] = await (TBOHotelDetail as any)
+      .find({
+        location: {
+          $near: {
+            $geometry: {
+              type: "Point",
+              coordinates: [LocationSearch.Longitude, LocationSearch.Latitude],
+            },
+            $maxDistance: LocationSearch.RadiusKm * 1000,
+          },
+        },
+      })
+      .select("hotelCode hotelName hotelRating address cityName countryName countryCode location")
+      .limit(SEARCH_TOP_N)
+      .lean();
+
+    for (const detail of nearbyDetails) {
+      const hotelCode = String(detail?.hotelCode || "");
+      const coordinates = detail?.location?.coordinates;
+      if (!hotelCode || !Array.isArray(coordinates) || coordinates.length !== 2) continue;
+      hotelMeta.set(hotelCode, {
+        HotelCode: hotelCode,
+        HotelName: String(detail.hotelName || ""),
+        HotelRating: String(detail.hotelRating || ""),
+        Address: String(detail.address || ""),
+        Latitude: String(coordinates[1]),
+        Longitude: String(coordinates[0]),
+        CityName: String(detail.cityName || CityName || ""),
+        CountryName: String(detail.countryName || ""),
+        CountryCode: String(detail.countryCode || CountryCode),
+      });
+    }
+    allCodes = [...hotelMeta.keys()];
+    searchedCityCode = CityCode || "";
+    if (!allCodes.length) {
+      return {
+        ok: true,
+        hotels: [],
+        searchId: randomUUID(),
+        searchTs: Date.now(),
+        cityName: CityName || "",
+        countryCode: CountryCode,
+        apiErrorBatches: 0,
+        totalBatches: 0,
+        marginPct: 0,
+      };
+    }
+    sbtLogger.info(
+      `[SEARCH] Local hotel details found ${allCodes.length} nearby candidates within ${LocationSearch.RadiusKm}km`,
+    );
+  } else if (directCodes.length) {
     for (const entry of hotelNameIndex) {
       if (directCodes.includes(entry.HotelCode)) hotelMeta.set(entry.HotelCode, entry);
     }
@@ -174,17 +245,23 @@ export async function searchHotels(
     const requestCityName = String(CityName || "").trim();
     if (requestCityName) {
       try {
-        const cities = await fetchCityList(CountryCode);
-        const tboCities = cities.map((c) => ({ Code: c.CityId, Name: c.CityName }));
-        const resolved = resolveCityCodeAgainstCatalog(
-          { cityName: requestCityName, countryCode: CountryCode, cityId: CityCode } as HotelCity,
-          tboCities,
-        );
-        if (resolved && resolved !== CityCode) {
-          sbtLogger.info(
-            `[SEARCH] Resolved ${CountryCode}/${requestCityName} → CityCode ${resolved} (request had ${CityCode} — drift corrected)`,
+        const localCity = await (TBOCity as any)
+          .findOne({ code: CityCode, countryCode: CountryCode })
+          .select("code")
+          .lean();
+        if (!localCity) {
+          const cities = await fetchCityList(CountryCode);
+          const tboCities = cities.map((c) => ({ Code: c.CityId, Name: c.CityName }));
+          const resolved = resolveCityCodeAgainstCatalog(
+            { cityName: requestCityName, countryCode: CountryCode, cityId: CityCode } as HotelCity,
+            tboCities,
           );
-          resolvedCityCode = resolved;
+          if (resolved && resolved !== CityCode) {
+            sbtLogger.info(
+              `[SEARCH] Resolved ${CountryCode}/${requestCityName} → CityCode ${resolved} (request had ${CityCode} — drift corrected)`,
+            );
+            resolvedCityCode = resolved;
+          }
         }
       } catch (resolveErr) {
         sbtLogger.warn(
@@ -264,6 +341,23 @@ export async function searchHotels(
         `[SEARCH] Fallback top-N: city ${resolvedCityCode}/${CountryCode} live list has ${hotelList.length} hotels — pricing top ${allCodes.length} (cap ${SEARCH_TOP_N})`,
       );
     }
+  }
+
+  // Full static hotel content comes from Mongo. TBO Search below is still the
+  // source of live availability, room options, and prices.
+  const localDetailsByCode = new Map<string, any>();
+  try {
+    const localDetails: any[] = await (TBOHotelDetail as any)
+      .find({ hotelCode: { $in: allCodes } })
+      .select("hotelCode hotelName description hotelFacilities attractions images locality address pinCode cityId cityName countryName countryCode phoneNumber faxNumber hotelRating map location checkInTime checkOutTime")
+      .lean();
+    for (const detail of localDetails) {
+      localDetailsByCode.set(String(detail.hotelCode), detail);
+    }
+  } catch (dbErr) {
+    sbtLogger.warn("[SEARCH] Local hotel details read failed — using available live metadata", {
+      err: dbErr instanceof Error ? dbErr.message : String(dbErr),
+    });
   }
 
   // 2. Chunk codes
@@ -428,6 +522,44 @@ export async function searchHotels(
       hotel.Longitude = meta.Longitude;
       hotel.CityName = meta.CityName;
       hotel.CountryName = meta.CountryName;
+    }
+
+    const detail = localDetailsByCode.get(String(hotel.HotelCode));
+    if (detail) {
+      const localImages = Array.isArray(detail.images) ? detail.images.filter(Boolean) : [];
+      const localFields: Record<string, unknown> = {
+        HotelName: detail.hotelName,
+        Description: detail.description,
+        HotelFacilities: hotelFacilitiesOf(detail.hotelFacilities),
+        Attractions: detail.attractions,
+        Images: localImages,
+        HotelPicture: localImages[0],
+        Locality: detail.locality,
+        Address: detail.address,
+        PinCode: detail.pinCode,
+        CityId: detail.cityId,
+        CityName: detail.cityName,
+        CountryName: detail.countryName,
+        CountryCode: detail.countryCode,
+        PhoneNumber: detail.phoneNumber,
+        FaxNumber: detail.faxNumber,
+        HotelRating: detail.hotelRating,
+        Map: detail.map,
+        CheckInTime: detail.checkInTime,
+        CheckOutTime: detail.checkOutTime,
+      };
+      for (const [field, value] of Object.entries(localFields)) {
+        if (value !== undefined && value !== null && value !== "" &&
+          (!Array.isArray(value) || value.length > 0)) {
+          hotel[field] = value;
+        }
+      }
+
+      const coordinates = detail.location?.coordinates;
+      if (Array.isArray(coordinates) && coordinates.length === 2) {
+        hotel.Longitude = String(coordinates[0]);
+        hotel.Latitude = String(coordinates[1]);
+      }
     }
   }
 

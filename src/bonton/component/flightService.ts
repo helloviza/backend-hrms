@@ -16,8 +16,12 @@ import {
   rawCancelAmendment,
   rawWalletBalance,
 } from "./utilsFlight.js";
-import { searchFlights } from "./flightSearch.js";
-import { isMultiCityTrip, sanitizePaxForBonton, sanitizeContactForBonton } from "./flightSanitizers.js";
+import { isNativeBontonShape, searchFlights } from "./flightSearch.js";
+import {
+  BontonInputValidationError,
+  isMultiCityTrip,
+  sanitizeBontonCheckoutInput,
+} from "./flightSanitizers.js";
 import type { BookInput } from "./flightSanitizers.js";
 import type {
   BontonFareRuleRequest,
@@ -26,6 +30,7 @@ import type {
   BontonSeatMapRequest,
   BontonMealBaggageRequest,
   BontonNextRequest,
+  BontonNextResponse,
   BontonSearchRequest,
   SearchInput,
   BontonCreateAmendmentRequest,
@@ -81,15 +86,9 @@ export async function handleSearchController(body: SearchInput | Partial<BontonS
     // Pass search date hints so onward vs return legs can be classified even before
     // the stid context is stored. Supports both SearchInput (departDate/returnDate)
     // and native Bonton shape (ddt/rdt).
-    const isNativeShape = typeof body?.org === "string"
-      && typeof body?.dst === "string"
-      && typeof body?.ddt === "string";
-    const onwardDate = isNativeShape
-      ? (body as any)?.ddt
-      : (body as SearchInput)?.departDate;
-    const returnDate = isNativeShape
-      ? (body as any)?.rdt
-      : (body as SearchInput)?.returnDate;
+    const isNativeShape = isNativeBontonShape(body);
+    const onwardDate = isNativeShape ? body.ddt : body.departDate;
+    const returnDate = isNativeShape ? body.rdt : body.returnDate;
 
     // Raw data is kept untouched for backward compatibility; the UI should render from `view`.
     const view = buildBontonSearchView(data, {
@@ -111,7 +110,10 @@ export async function handleSearchController(body: SearchInput | Partial<BontonS
  * @param consumedCount total raw `flt` items the UI has received so far across ALL pages
  *                      (including this one is not needed — pass the count before this call).
  */
-export async function getNextPage(input: BontonNextRequest, consumedCount = 0) {
+export async function getNextPage(
+  input: BontonNextRequest,
+  consumedCount = 0,
+): Promise<BontonNextResponse & { view: BontonSearchView }> {
   if (!input.stid) throw new Error("stid is required");
   const result = await rawNext({ ...input, filters: input.filters ?? {} });
   const payload = unwrapPayload(result);
@@ -124,7 +126,7 @@ export async function getNextPage(input: BontonNextRequest, consumedCount = 0) {
   });
   logView("next", view);
 
-  return { ...(result as object), view };
+  return { ...result, view };
 }
 
 export async function getWalletBalance() {
@@ -328,13 +330,8 @@ export async function getMealBaggage(input: BontonMealBaggageRequest) {
 /* ------------------------------------------------------------------ */
 
 export async function bookFlight(input: BookInput) {
-  if (!input.dId) throw new Error("dId is required (from fare-quote response)");
-  if (!input.pax?.length) throw new Error("pax is required");
-  if (!input.email) throw new Error("email is required");
-  if (!input.cno) throw new Error("cno is required");
-
-  const pax = input.pax.map((p, i) => sanitizePaxForBonton(p, i));
-  const contact = sanitizeContactForBonton({ email: input.email, cno: input.cno, cc: input.cc });
+  if (!input.dId) throw new BontonInputValidationError("The selected flight reference is missing");
+  const { pax, ...contact } = sanitizeBontonCheckoutInput(input);
   const hasGST = !!input.gstno?.trim();
 
   return rawBook({

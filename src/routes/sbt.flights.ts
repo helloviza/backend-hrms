@@ -37,8 +37,8 @@ import SBTQuote from "../models/SBTQuote.js";
 import { searchFlights as searchBontonFlights } from "../bonton/component/flightSearch.js";
 import {
   getNextPage as getBontonNextPage,
-  getWalletBalance as getBontonWalletBalance,
 } from "../bonton/component/flightService.js";
+import { isBontonSearchExpiredError } from "../bonton/component/utilsFlight.js";
 import {
   DEFAULT_RANKING_CRITERIA,
   bontonHasMoreResults,
@@ -642,6 +642,42 @@ router.post("/calendar", requireSBT, requireFlightAccess, async (req: any, res: 
 
 // POST /api/sbt/flights/unified/search
 // First-stage provider-neutral search; legacy /search remains TBO-only.
+function customerUnifiedFlight(flight: UnifiedFlight | any) {
+  const { provider, providerRef, legSource, _unified, ...safeFlight } = flight;
+  const requiresUnifiedBooking = provider === "BONTON"
+    || (provider == null && safeFlight.requiresUnifiedBooking === true);
+  return {
+    ...safeFlight,
+    requiresUnifiedBooking,
+    splitUnmarkedJourneys: provider === "BONTON"
+      || (provider == null && safeFlight.splitUnmarkedJourneys === true),
+  };
+}
+
+function customerUnifiedRanking(ranking: any) {
+  const {
+    provider,
+    providerBalances: _providerBalances,
+    providerCounts: _providerCounts,
+    providers: _providers,
+    ...safeRanking
+  } = ranking || {};
+  const criteria = Array.isArray(safeRanking.criteria) ? safeRanking.criteria.join(", ") : "price, duration, stops";
+  return {
+    ...safeRanking,
+    basis: `leg, currency group, ${criteria}, stable itinerary, stable result id`,
+  };
+}
+
+function customerUnifiedPage(page: any) {
+  const { providers: _providers, ...safePage } = page || {};
+  return {
+    ...safePage,
+    results: Array.isArray(safePage.results) ? safePage.results.map(customerUnifiedFlight) : [],
+    ranking: customerUnifiedRanking(safePage.ranking),
+  };
+}
+
 router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any, res: any) => {
   const body = req.body ?? {};
   const rankingCriteria = parseRankingCriteria(body.rankingCriteria);
@@ -740,7 +776,7 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
     fareType: "Regular",
   });
 
-  const [tboOutcome, bontonOutcome, tboBalanceOutcome, bontonBalanceOutcome] = await Promise.all([
+  const [tboOutcome, bontonOutcome] = await Promise.all([
     tboSearch()
       .then((data) => ({ ok: true as const, data }))
       .catch(() => {
@@ -756,38 +792,12 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
         });
         return { ok: false as const, errorCode: classifyBontonFailure(error) };
       }),
-    getAgencyBalance()
-      .then((data: any) => {
-        const balance = Number(data?.CashBalance);
-        return { ok: Number.isFinite(balance), balance: Number.isFinite(balance) ? balance : null };
-      })
-      .catch(() => ({ ok: false as const, balance: null })),
-    getBontonWalletBalance()
-      .then((data) => ({ ok: true as const, balance: data.balance }))
-      .catch(() => ({ ok: false as const, balance: null })),
   ]);
-
-  const providerBalances = {
-    TBO: tboBalanceOutcome.ok ? tboBalanceOutcome.balance : null,
-    BONTON: bontonBalanceOutcome.ok ? bontonBalanceOutcome.balance : null,
-  };
-
-  const bontonFailureInfo = bontonOutcome.ok === false
-    ? {
-      errorCode: bontonOutcome.errorCode,
-      message: bontonOutcome.errorCode === "CONFIGURATION_MISSING"
-        ? "Bonton is not configured in the active backend environment."
-        : "Bonton search is temporarily unavailable.",
-    }
-    : {};
 
   if (!tboOutcome.ok && !bontonOutcome.ok) {
     return res.status(502).json({
-      error: "Flight search is temporarily unavailable from all providers.",
-      providers: {
-        TBO: { status: "failed", resultCount: 0, moreAvailable: false },
-        BONTON: { status: "failed", resultCount: 0, moreAvailable: false, ...bontonFailureInfo },
-      },
+      error: "Flight search is temporarily unavailable.",
+      code: "UNIFIED_ALL_PROVIDERS_FAILED",
     });
   }
 
@@ -796,7 +806,6 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
   const normalized: UnifiedFlight[] = [];
   let tboMoreAvailable = false;
   let bontonMoreAvailable = false;
-  let bontonPaginationUnavailable = false;
   let bontonPagination: Record<string, any> | null = null;
 
   if (tboOutcome.ok) {
@@ -858,7 +867,6 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
     const flights = Array.isArray(data.flt) ? data.flt : [];
     const bontonReportedMore = bontonHasMoreResults(data, flights.length);
     bontonMoreAvailable = !!data.stid && bontonReportedMore;
-    bontonPaginationUnavailable = bontonReportedMore && !data.stid;
     bontonPagination = {
       stid: data.stid,
       sId: data.sId,
@@ -902,7 +910,7 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
     }
   }
 
-  const ranked = rankUnifiedFlights(normalized, rankingCriteria, providerBalances);
+  const ranked = rankUnifiedFlights(normalized, rankingCriteria);
   const tboCount = tboOutcome.ok ? normalized.filter((flight) => flight.provider === "TBO").length : 0;
   const bontonCount = bontonOutcome.ok ? normalized.filter((flight) => flight.provider === "BONTON").length : 0;
   sbtLogger.info("Unified flight ranking", {
@@ -911,7 +919,6 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
     basis: ranked.ranking.basis,
     currencies: ranked.ranking.currencies,
     provisional: ranked.ranking.provisional,
-    providerBalances,
     providerCounts: { TBO: tboCount, BONTON: bontonCount },
     rankedResultCount: ranked.flights.length,
     topResults: ranked.flights.slice(0, 10).map((flight, index) => ({
@@ -925,22 +932,6 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
       arrival: flight.arrivalTime,
     })),
   });
-  const providers = {
-    TBO: {
-      status: tboOutcome.ok ? "success" : "failed",
-      resultCount: tboCount,
-      moreAvailable: tboMoreAvailable,
-      walletBalance: providerBalances.TBO,
-    },
-    BONTON: {
-      status: bontonOutcome.ok ? "success" : "failed",
-      resultCount: bontonCount,
-      moreAvailable: bontonMoreAvailable,
-      paginationUnavailable: bontonPaginationUnavailable,
-      walletBalance: providerBalances.BONTON,
-      ...bontonFailureInfo,
-    },
-  };
   const moreAvailable = tboMoreAvailable || bontonMoreAvailable;
   const userId = String(req.user?.id ?? req.user?._id ?? "");
   const workspaceId = String(req.workspaceObjectId ?? req.workspace?._id ?? "");
@@ -969,13 +960,12 @@ router.post("/unified/search", requireSBT, requireFlightAccess, async (req: any,
 
   return res.json({
     searchId,
-    results: ranked.flights,
-    providers,
+    results: ranked.flights.map(customerUnifiedFlight),
     pagination: { moreAvailable, nextPage: moreAvailable ? 1 : null },
-    ranking: {
+    ranking: customerUnifiedRanking({
       ...ranked.ranking,
       provisional: ranked.ranking.provisional || moreAvailable || !tboOutcome.ok || !bontonOutcome.ok,
-    },
+    }),
   });
 });
 
@@ -1017,7 +1007,7 @@ router.post("/unified/next", requireSBT, requireFlightAccess, async (req: any, r
     return res.status(409).json({ error: "No further results are available for this search.", code: "NO_MORE_RESULTS" });
   }
   const cachedPage = pagination.pages?.[String(page)];
-  if (cachedPage) return res.json(cachedPage);
+  if (cachedPage) return res.json(customerUnifiedPage(cachedPage));
 
   const currentPage = Number(pagination.currentPage) || 0;
   if (page !== currentPage + 1) {
@@ -1031,14 +1021,13 @@ router.post("/unified/next", requireSBT, requireFlightAccess, async (req: any, r
     });
   }
   if (pagination.complete) {
-    return res.json({
+    return res.json(customerUnifiedPage({
       searchId,
       page,
       results: [],
-      providers: { BONTON: { status: "success", resultCount: 0, moreAvailable: false } },
       pagination: { moreAvailable: false, nextPage: null },
       ranking: {
-        basis: `currency group, ${rankingCriteria.join(", ")}, stable itinerary, provider, stable result id`,
+        basis: `currency group, ${rankingCriteria.join(", ")}, stable itinerary, stable result id`,
         criteria: rankingCriteria,
         scope: "current-response",
         comparable: false,
@@ -1047,7 +1036,7 @@ router.post("/unified/next", requireSBT, requireFlightAccess, async (req: any, r
         payablePriceSemanticsVerified: true,
         provisional: true,
       },
-    });
+    }));
   }
 
   lockId = randomUUID();
@@ -1067,7 +1056,7 @@ router.post("/unified/next", requireSBT, requireFlightAccess, async (req: any, r
   if (!locked) {
     const refreshed: any = await UnifiedFlightSearchSession.findOne(sessionQuery).lean();
     const retryPage = refreshed?.bontonPagination?.pages?.[String(page)];
-    if (retryPage) return res.json(retryPage);
+    if (retryPage) return res.json(customerUnifiedPage(retryPage));
     return res.status(409).json({
       error: "Another request is loading results for this search. Retry shortly.",
       code: "PAGE_IN_PROGRESS",
@@ -1094,7 +1083,7 @@ router.post("/unified/next", requireSBT, requireFlightAccess, async (req: any, r
       sbtLogger.error("Unified Bonton pagination lock release failed", { error: unlockError?.name ?? "Error" });
     }
     sbtLogger.warn("Unified Bonton pagination failed", { error: error?.name ?? "Error" });
-    return res.status(502).json({ error: "Unable to load additional flights from Bonton." });
+    return res.status(502).json({ error: "Unable to load additional flights right now." });
   }
   const providerFlights = Array.isArray(providerPage.flt) ? providerPage.flt : [];
   const seenIds = (locked.providerContexts ?? [])
@@ -1120,18 +1109,15 @@ router.post("/unified/next", requireSBT, requireFlightAccess, async (req: any, r
     } catch (error: any) {
       sbtLogger.error("Unified Bonton pagination lock release failed", { error: error?.name ?? "Error" });
     }
-    return res.status(502).json({ error: "Bonton reported more flights but returned an empty page." });
+    return res.status(502).json({ error: "Additional flight results are temporarily unavailable." });
   }
-  const response = {
+  const response = customerUnifiedPage({
     searchId,
     page,
     results: ranked.flights,
-    providers: {
-      BONTON: { status: "success", resultCount: ranked.flights.length, moreAvailable },
-    },
     pagination: { moreAvailable, nextPage: moreAvailable ? page + 1 : null },
     ranking: { ...ranked.ranking, provisional: ranked.ranking.provisional || moreAvailable },
-  };
+  });
   const newContexts = ranked.flights.flatMap((result: UnifiedFlight) => {
     const flight = nativeFlightByResultId.get(result.id);
     if (!flight) return [];
@@ -1240,19 +1226,34 @@ router.post("/unified/quote", requireSBT, requireFlightAccess, async (req: any, 
       });
     } catch (error: any) {
       if (error instanceof UnsupportedUnifiedProviderError) {
-        return res.status(409).json({ error: error.message });
+        return res.status(409).json({ error: "This fare cannot be confirmed. Please search again." });
+      }
+      if (isBontonSearchExpiredError(error)) {
+        return res.status(409).json({
+          error: "This fare is no longer available. Please search again.",
+          code: "FARE_EXPIRED",
+        });
       }
       if (error?.code === "BONTON_RETURN_QUOTE_UNAVAILABLE") {
-        return res.status(409).json({ error: error.message, code: error.code });
+        return res.status(409).json({ error: "This fare is no longer available. Please search again.", code: "FARE_UNAVAILABLE" });
       }
-      if (/context is incomplete|complete fare|Bonton return fare quote requires|Domestic return: select both/.test(error?.message || "")) {
-        return res.status(409).json({ error: error.message });
+      if (/context is incomplete|Bonton return fare quote requires|Domestic return: select both/.test(error?.message || "")) {
+        return res.status(409).json({ error: "This fare could not be confirmed. Please search again." });
       }
       sbtLogger.warn("Unified flight provider fare quote failed", {
         provider: providerContext.provider,
         error: error?.name ?? "Error",
+        errorCode: error?.bontonErrorCode ?? error?.response?.data?.errorCode,
+        reason: String(
+          error?.response?.data?.message
+            || error?.response?.data?.Message
+            || error?.message
+            || "Unknown quote failure",
+        ).slice(0, 200),
+        resultId,
+        hasReturnProviderContext: !!returnProviderContext,
       });
-      return res.status(502).json({ error: `Unable to confirm this fare with ${providerContext.provider}.` });
+      return res.status(502).json({ error: "Unable to confirm this fare. Please try again." });
     }
     flight = quoted.flight;
     quoteContext = quoted.quoteContext;
@@ -1322,6 +1323,7 @@ router.post("/unified/quote", requireSBT, requireFlightAccess, async (req: any, 
       resultId,
       quoteId,
       provider: providerContext.provider,
+      requiresUnifiedBooking: providerContext.provider === "BONTON",
       ...(providerContext.provider === "TBO" ? {
         tboCheckoutContext: {
           traceId: String(quoteContext.traceId ?? ""),
@@ -1431,10 +1433,8 @@ router.post(
       if (!supplierResult.ok) {
         return res.status(400).json({
           ok: false,
-          provider: providerContext.provider,
-          error: supplierResult.message || "Booking failed",
-          code: supplierResult.code,
-          data: supplierResult.data,
+          error: "Unable to complete this booking. Please try again or contact the Travel Desk.",
+          code: "PROVIDER_BOOKING_FAILED",
         });
       }
 
@@ -1445,7 +1445,10 @@ router.post(
       });
     } catch (error: any) {
       if (error instanceof UnsupportedUnifiedProviderError) {
-        return res.status(409).json({ error: error.message, code: "UNSUPPORTED_PROVIDER" });
+        return res.status(409).json({
+          error: "This booking option is unavailable. Please try again.",
+          code: "UNSUPPORTED_PROVIDER",
+        });
       }
       sbtLogger.error("Unified provider booking dispatch failed", {
         provider: req.body?.provider,
@@ -1453,7 +1456,7 @@ router.post(
       });
       return res.status(502).json({
         ok: false,
-        error: error?.message || "Flight booking failed",
+        error: "Unable to complete this booking. Please try again or contact the Travel Desk.",
         code: "PROVIDER_BOOKING_FAILED",
       });
     }
@@ -1522,14 +1525,17 @@ router.post("/unified/ssr", requireSBT, requireFlightAccess, async (req: any, re
     });
   } catch (error: any) {
     if (error instanceof UnsupportedUnifiedProviderError) {
-      return res.status(409).json({ error: error.message, code: "UNSUPPORTED_PROVIDER" });
+      return res.status(409).json({
+        error: "This flight option is unavailable. Please search again.",
+        code: "UNSUPPORTED_PROVIDER",
+      });
     }
     sbtLogger.warn("Unified SSR request failed", {
       error: error?.message,
     });
     return res.status(502).json({
       ok: false,
-      error: error?.message || "Unable to fetch flight add-ons.",
+      error: "Unable to fetch flight add-ons. Please try again.",
       code: "UNIFIED_SSR_FAILED",
     });
   }

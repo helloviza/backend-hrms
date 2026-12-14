@@ -34,16 +34,13 @@ import { withTBOSessionRetry } from "../services/tbo.session.helper.js";
 import { getCompanySettings } from "../utils/companySettings.js";
 import {
   hotelAuthHeader,
-  fetchCityList,
-  getCachedCountryList,
   validatePaxRooms,
-  hotelNameIndex,
   HOTEL_SESSION_TTL_MS,
-  PRIORITY_COUNTRY_CODES,
 } from "../services/tbo.hotel.shared.js";
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
-import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
+import { fetchHotelImages, fetchHotelDetails, hotelFacilitiesOf } from "../services/tbo.hotel.details.service.js";
 import { searchHotelCatalog } from "../services/hotelCatalogSearch.js";
+import { TBOHotelDetail, normalizeSearch } from "../jobs/static-data-refresh.js";
 import { parseTBODate } from "../lib/tbo-date.js";
 import ManualDateChangeRequest from "../models/ManualDateChangeRequest.js";
 import {
@@ -684,12 +681,81 @@ function getPrimaryLeadContact(rooms: any[]): { phone: string; email: string } {
 
 // ─── 1. GET /cities?q=Mumbai ─────────────────────────────────────────────────
 
-// Phase 2: local Mongo catalog (tbocities + tbohotelmasters) read-path. The
+// Local Mongo catalog (tbocities + tbohotelmasters + tbohoteldetails) read-path. The
 // search itself is shared with the approval request form
 // (services/hotelCatalogSearch.ts); this maps it to the SBT response shape.
 
 async function searchLocalCatalog(q: string, priorityCode: string): Promise<any[]> {
   const { cities, hotels } = await searchHotelCatalog(q, { priorityCode, cityCap: 10, hotelCap: 8 });
+  const hotelCodes = hotels.map((hotel) => hotel.hotelCode).filter(Boolean);
+  const details: any[] = hotelCodes.length
+    ? await (TBOHotelDetail as any)
+      .find({ hotelCode: { $in: hotelCodes } })
+      .select("hotelCode locality address cityName countryName countryCode location")
+      .lean()
+    : [];
+  const queryTerms = normalizeSearch(q).split(" ").filter(Boolean);
+  const hotelByCode = new Map(hotels.map((hotel) => [hotel.hotelCode, hotel]));
+  const localityGroups = new Map<string, {
+    name: string;
+    cityName: string;
+    cityCode: string;
+    countryCode: string;
+    countryName: string;
+    coordinates: Array<[number, number]>;
+  }>();
+
+  for (const detail of details) {
+    const locality = String(detail.locality || "").trim();
+    const hotel = hotelByCode.get(String(detail.hotelCode));
+    if (!locality || !hotel) continue;
+
+    const searchableLocality = normalizeSearch(locality);
+    const searchable = normalizeSearch([
+      locality, detail.address, detail.cityName || hotel.cityName, detail.countryName,
+    ].filter(Boolean).join(" "));
+    if (!queryTerms.some((term) => searchableLocality.includes(term)) ||
+        !queryTerms.every((term) => searchable.includes(term))) continue;
+
+    const key = `${searchableLocality}:${hotel.cityCode}`;
+    let group = localityGroups.get(key);
+    if (!group) {
+      group = {
+        name: locality,
+        cityName: String(detail.cityName || hotel.cityName || ""),
+        cityCode: hotel.cityCode,
+        countryCode: String(detail.countryCode || hotel.cityCountryCode || hotel.countryCode || "IN"),
+        countryName: String(detail.countryName || hotel.cityCountryName || hotel.countryName || ""),
+        coordinates: [],
+      };
+      localityGroups.set(key, group);
+    }
+
+    const coordinates = detail.location?.coordinates;
+    if (Array.isArray(coordinates) && coordinates.length === 2) {
+      const longitude = Number(coordinates[0]);
+      const latitude = Number(coordinates[1]);
+      if (Number.isFinite(latitude) && Math.abs(latitude) <= 90 &&
+          Number.isFinite(longitude) && Math.abs(longitude) <= 180) {
+        group.coordinates.push([longitude, latitude]);
+      }
+    }
+  }
+
+  const localityResults = [...localityGroups.values()]
+    .filter((group) => group.coordinates.length > 0)
+    .slice(0, 5)
+    .map((group) => ({
+      type: "locality" as const,
+      LocationName: group.name,
+      CityName: group.cityName,
+      CityCode: group.cityCode,
+      CountryCode: group.countryCode || "IN",
+      CountryName: group.countryName,
+      Longitude: group.coordinates.reduce((sum, point) => sum + point[0], 0) / group.coordinates.length,
+      Latitude: group.coordinates.reduce((sum, point) => sum + point[1], 0) / group.coordinates.length,
+      RadiusKm: 10,
+    }));
 
   const cityResults = cities.map((c) => ({
     type: "city" as const,
@@ -703,13 +769,14 @@ async function searchLocalCatalog(q: string, priorityCode: string): Promise<any[
     type: "hotel" as const,
     HotelCode: h.hotelCode,
     HotelName: h.hotelName,
+    ...(h.locality ? { Locality: h.locality } : {}),
     CityName: h.cityName,
     CityCode: h.cityCode,
     CountryCode: h.countryCode || "IN",
     CountryName: h.countryName,
   }));
 
-  return [...cityResults, ...hotelResults];
+  return [...cityResults, ...localityResults, ...hotelResults];
 }
 
 router.get("/cities", async (req: any, res: any) => {
@@ -727,88 +794,9 @@ router.get("/cities", async (req: any, res: any) => {
     if (!q || q.length < 2) return res.json([]);
 
     // Soft-priority country hint: orders the search, never scopes/excludes.
-    // Defaults to "IN" so "search India first" comes from this param, not a
-    // hardcoded country. Applied to the DB path and the legacy fallback alike.
     const priorityCode = String(req.query.countryCode || "IN").toUpperCase();
 
-    // ── PRIMARY (Phase 2): local Mongo catalog (tbocities + tbohotelmasters) ──
-    try {
-      const dbResults = await searchLocalCatalog(q, priorityCode);
-      if (dbResults.length > 0) return res.json(dbResults);
-      // Zero DB hits → fall through to the legacy live path for this release.
-      sbtLogger.info("[HOTEL-SEARCH] Local catalog returned 0 results — using live fallback", { q });
-    } catch (dbErr) {
-      sbtLogger.info("[HOTEL-SEARCH] Local catalog query failed — using live fallback", {
-        q,
-        error: dbErr instanceof Error ? dbErr.message : String(dbErr),
-      });
-    }
-
-    // ── FALLBACK (Phase 3 will delete): live TBO calls + in-memory sweep ────────
-    // City search (TBO) — failures must not block hotel name results.
-    type CityResult = { type: "city"; CityId: string; CityName: string; CountryCode: string; CountryName: string };
-    let cityResults: CityResult[] = [];
-    try {
-      // Search the priority country's cities first (uses 24h in-memory cache)
-      const cities = await fetchCityList(priorityCode);
-      let matches = cities.filter((c) => c.CityName.toLowerCase().includes(q));
-
-      if (!matches.length && q.length > 2) {
-        const allCountries = await getCachedCountryList();
-
-        // (1) Country-name match: if q names a country, return that country's
-        // cities directly — no all-countries sweep. e.g. "turkey" → TR cities.
-        // Deterministic pick: exact name, then startsWith, then first includes.
-        const byName = allCountries.filter((c) => c.Name.toLowerCase().includes(q));
-        const countryMatch =
-          byName.find((c) => c.Name.toLowerCase() === q) ||
-          byName.find((c) => c.Name.toLowerCase().startsWith(q)) ||
-          byName[0];
-
-        if (countryMatch) {
-          matches =
-            countryMatch.Code.toUpperCase() === priorityCode
-              ? cities
-              : await fetchCityList(countryMatch.Code);
-        } else {
-          // (3) Bounded fallback sweep: priority countries only (drop the
-          // "then all the rest" tier that caused the ~50s cold-cache tail).
-          const prioritised = allCountries.filter(
-            (c) => c.Code.toUpperCase() !== priorityCode && PRIORITY_COUNTRY_CODES.has(c.Code),
-          );
-          for (const country of prioritised) {
-            const intlCities = await fetchCityList(country.Code);
-            matches.push(...intlCities.filter((c) => c.CityName.toLowerCase().includes(q)));
-            if (matches.length >= 10) break;
-          }
-        }
-      }
-
-      cityResults = matches.slice(0, 10).map(c => ({ type: "city" as const, ...c }));
-    } catch (cityErr) {
-      console.error(
-        "[HOTEL-SEARCH] City search failed, returning hotel-only results:",
-        cityErr instanceof Error ? cityErr.message : String(cityErr)
-      );
-    }
-
-    // ── Hotel name search — always runs, uses local in-memory index ──────────────
-    const hotelMatches = q.length >= 3
-      ? hotelNameIndex
-          .filter(h => h.HotelName.toLowerCase().includes(q.toLowerCase()))
-          .slice(0, 8)
-          .map(h => ({
-            type: "hotel" as const,
-            HotelCode: h.HotelCode,
-            HotelName: h.HotelName,
-            CityName: h.CityName,
-            CityCode: h.CityCode,
-            CountryCode: h.CountryCode || "IN",
-          }))
-      : [];
-
-
-    res.json([...cityResults, ...hotelMatches]);
+    res.json(await searchLocalCatalog(q, priorityCode));
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "City search failed";
     sbtLogger.error("Hotel city search failed", { error: msg });
@@ -840,8 +828,8 @@ function applyLocationFilter(hotels: any[], locationSearch: LocationSearch): any
 
 router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any) => {
   try {
-    // LocationSearch is application-level only — validated here, stripped before
-    // TBO, never part of the supplier request schema.
+    // LocationSearch selects candidates from the local hotel-detail catalogue;
+    // the search service uses it to scope the separate live-rate request.
     const rawLocationSearch = req.body?.LocationSearch;
     let locationSearch: LocationSearch | null = null;
     if (rawLocationSearch) {
@@ -851,6 +839,8 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
         !ls.LocationName ||
         !Number.isFinite(ls.Latitude) ||
         !Number.isFinite(ls.Longitude) ||
+        Math.abs(ls.Latitude) > 90 ||
+        Math.abs(ls.Longitude) > 180 ||
         !Number.isFinite(ls.RadiusKm) ||
         ls.RadiusKm < 1 ||
         ls.RadiusKm > 20
@@ -882,6 +872,7 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       GuestNationality: req.body?.GuestNationality || (req.user as any)?.nationality || "IN",
       CountryCode: req.body?.CountryCode,
       HotelCodes: req.body?.HotelCodes,
+      LocationSearch: locationSearch || undefined,
       Filters: req.body?.Filters,
       workspaceId: req.workspaceObjectId,
     });
@@ -896,9 +887,8 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       return res.status(502).json({ message: result.message, code: result.code });
     }
 
-    // Apply location-based distance filter + nearest-first sort when a
-    // LocationSearch was provided. TBO schema is unchanged — LocationSearch
-    // is never forwarded to searchHotels.
+    // Re-check the local-catalogue coordinates and keep the nearest candidates
+    // first; LocationSearch is never included in the TBO request payload.
     let responseHotels: any[] = result.hotels;
     if (locationSearch) {
       responseHotels = applyLocationFilter(result.hotels, locationSearch);
@@ -3531,7 +3521,22 @@ router.get("/images", requireAuth, async (req: any, res: any) => {
     // Split, dedupe, limit to 20 codes
     const codes = [...new Set(hotelCodes.split(",").map((c: string) => c.trim()).filter(Boolean))].slice(0, 20);
 
-    const imageMap = await fetchHotelImages(codes);
+    const localDetails: any[] = await (TBOHotelDetail as any)
+      .find({ hotelCode: { $in: codes } })
+      .select("hotelCode images")
+      .lean();
+    const imageMap: Record<string, string> = {};
+    for (const detail of localDetails) {
+      const firstImage = Array.isArray(detail.images)
+        ? detail.images.find((image: unknown) => typeof image === "string" && image.length > 0)
+        : "";
+      if (firstImage) imageMap[String(detail.hotelCode)] = firstImage;
+    }
+
+    const missingImageCodes = codes.filter((code) => !imageMap[code]);
+    if (missingImageCodes.length) {
+      Object.assign(imageMap, await fetchHotelImages(missingImageCodes));
+    }
 
     res.json({ ok: true, images: imageMap });
   } catch (err: unknown) {
@@ -3556,7 +3561,51 @@ router.get("/details", requireAuth, async (req: any, res: any) => {
     const hotelCodes = (req.query.hotelCodes as string) || "";
     if (!hotelCodes) return res.status(400).json({ error: "hotelCodes required" });
 
-    res.json(await fetchHotelDetails(hotelCodes));
+    const codes = [...new Set(hotelCodes.split(",").map((code: string) => code.trim()).filter(Boolean))];
+    const localDetails: any[] = await (TBOHotelDetail as any)
+      .find({ hotelCode: { $in: codes } })
+      .lean();
+    const localByCode = new Map(localDetails.map((detail) => [String(detail.hotelCode), detail]));
+    const missingCodes = codes.filter((code) => !localByCode.has(code));
+
+    let liveData: any = { Status: { Code: 200 }, HotelDetails: [] };
+    if (missingCodes.length) {
+      liveData = await fetchHotelDetails(missingCodes.join(","));
+    }
+    const liveHotels: any[] = liveData?.HotelDetails || liveData?.Hotels || [];
+    const liveByCode = new Map(
+      liveHotels.map((hotel: any) => [String(hotel?.HotelCode || hotel?.TBOHotelCode || ""), hotel]),
+    );
+    const hotelDetails = codes.flatMap((code) => {
+      const detail = localByCode.get(code);
+      if (detail) {
+        return [{
+          HotelCode: code,
+          HotelName: detail.hotelName || "",
+          Description: detail.description || "",
+          HotelFacilities: hotelFacilitiesOf(detail.hotelFacilities),
+          Attractions: detail.attractions || "",
+          Images: Array.isArray(detail.images) ? detail.images : [],
+          Locality: detail.locality || "",
+          Address: detail.address || "",
+          PinCode: detail.pinCode || "",
+          CityId: detail.cityId || "",
+          CityName: detail.cityName || "",
+          CountryName: detail.countryName || "",
+          CountryCode: detail.countryCode || "",
+          PhoneNumber: detail.phoneNumber || "",
+          FaxNumber: detail.faxNumber || "",
+          HotelRating: detail.hotelRating || "",
+          Map: detail.map || "",
+          CheckInTime: detail.checkInTime || "",
+          CheckOutTime: detail.checkOutTime || "",
+        }];
+      }
+      const liveHotel = liveByCode.get(code);
+      return liveHotel ? [liveHotel] : [];
+    });
+
+    res.json({ ...liveData, HotelDetails: hotelDetails });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Hotel details failed";
     sbtLogger.error("Hotel details failed", { error: msg });

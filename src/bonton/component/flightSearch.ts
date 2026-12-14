@@ -30,8 +30,13 @@ function normalizeCabinForBonton(cabin?: string): BontonCabinClass {
 /* ------------------------------------------------------------------ */
 
 /** True if the body is already in Bonton's native wire shape (org/dst/ddt/mcty/tid). */
-function isNativeBontonShape(input: any): input is Partial<BontonSearchRequest> {
-  return typeof input?.org === "string" && typeof input?.dst === "string" && typeof input?.ddt === "string";
+export function isNativeBontonShape(
+  input: SearchInput | Partial<BontonSearchRequest>,
+): input is Partial<BontonSearchRequest> {
+  const nativeInput = input as Partial<BontonSearchRequest>;
+  return typeof nativeInput.org === "string"
+    && typeof nativeInput.dst === "string"
+    && typeof nativeInput.ddt === "string";
 }
 
 export function buildBontonRequest(input: SearchInput | Partial<BontonSearchRequest>): BontonSearchRequest {

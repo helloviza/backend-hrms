@@ -7,7 +7,7 @@
 //
 // Real: flights + hotels routers, Razorpay webhook router, services/sbtFulfil +
 //   sbtPaymentGate, models, in-memory Mongo, checkout + webhook signatures.
-// Stubbed: requireAuth / requireWorkspace (headers), TBO calls, Razorpay network
+// Stubbed: requireAuth / requireWorkspace (headers), TBO/Bonton calls, Razorpay network
 //   calls (order / fetch / capture / refund), mail.
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import express from "express";
@@ -88,6 +88,7 @@ const { default: hotelsRouter } = await import("./sbt.hotels.js");
 const { default: webhookRouter } = await import("./razorpay.webhook.js");
 const { sweepCheckouts, SWEEP_AFTER_MS } = await import("../services/sbtFulfil.js");
 const { markSbtTestData } = await import("../scripts/mark-sbt-test-data.js");
+const { BontonInputValidationError } = await import("../bonton/component/flightSanitizers.js");
 const app = express();
 app.use("/api/webhooks", express.raw({ type: "application/json" }), webhookRouter);
 app.use(express.json());
@@ -102,8 +103,8 @@ const BOOKER = oid();
 const L1 = oid();
 const HOUSE = "69679a7628330a58d29f2254";
 
-const as = (r: request.Test, userId: mongoose.Types.ObjectId, ws: string = String(WS)) =>
-  r.set("x-test-user", JSON.stringify({ _id: String(userId), id: String(userId), sub: String(userId), email: "u@test", roles: ["CUSTOMER"] }))
+const as = (r: request.Test, userId: mongoose.Types.ObjectId, ws: string = String(WS), extraUser: Record<string, unknown> = {}) =>
+  r.set("x-test-user", JSON.stringify({ _id: String(userId), id: String(userId), sub: String(userId), email: "u@test", roles: ["CUSTOMER"], ...extraUser }))
     .set("x-test-ws", ws);
 
 const sign = (o: string, p: string) => createHmac("sha256", "rzp_test_secret").update(`${o}|${p}`).digest("hex");
@@ -115,6 +116,21 @@ const waitFor = async (fn: () => Promise<boolean>, ms = 4000) => {
 let seq = 0;
 const row = async (id: string) => (await col("sbtpayments").findOne({ _id: new mongoose.Types.ObjectId(id) })) as any;
 const spend = async () => ((await col("customerworkspaces").findOne({ _id: WS })) as any).sbtOfficialBooking.used;
+
+async function withSupplierWritesEnabled<T>(run: () => Promise<T>): Promise<T> {
+  const originalNodeEnv = process.env.NODE_ENV;
+  const originalTestMode = process.env.BONTON_SUPPLIER_TEST_MODE;
+  process.env.NODE_ENV = "production";
+  delete process.env.BONTON_SUPPLIER_TEST_MODE;
+  try {
+    return await run();
+  } finally {
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalNodeEnv;
+    if (originalTestMode === undefined) delete process.env.BONTON_SUPPLIER_TEST_MODE;
+    else process.env.BONTON_SUPPLIER_TEST_MODE = originalTestMode;
+  }
+}
 
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();
@@ -168,12 +184,82 @@ const pax = (seat?: { code: string; price: number }) => [{
   FirstName: "A", LastName: "B", PaxType: 1, IsLeadPax: true,
   ...(seat ? { SeatDynamic: [{ SegmentSeat: [{ RowSeats: [{ Seats: [{ Code: seat.code, Price: seat.price, Origin: "DEL", Destination: "BOM" }] }] }] }] } : {}),
 }];
+const bontonPax = [{
+  ttl: "Mr",
+  gender: "Male",
+  fn: "A",
+  ln: "B",
+  pxt: "Adult",
+  dob: "1990-01-01",
+  panc: "ABCDE1234F",
+  nat: "IN",
+}];
 const saveInfo = {
   origin: { code: "DEL", city: "Delhi" }, destination: { code: "BOM", city: "Mumbai" },
   departureTime: "2026-11-01T06:00:00", arrivalTime: "2026-11-01T08:00:00",
   airlineCode: "6E", airlineName: "IndiGo", flightNumber: "101", baseFare: 1, taxes: 0, totalFare: 1,
   passengers: [{ firstName: "A", lastName: "B", paxType: "adult", isLead: true }],
 };
+async function createBontonFixture(userId = BOOKER, workspaceId = String(WS)) {
+  const searchId = `search-${++seq}`;
+  const resultId = `BONTON-RESULT-${seq}`;
+  const quoteId = `quote-${seq}`;
+  const detailId = `BONTON-DETAIL-${seq}`;
+  await col("unifiedflightsearchsessions").insertOne({
+    searchId,
+    userId: String(userId),
+    workspaceId: String(workspaceId),
+    providerContexts: [{
+      resultId,
+      provider: "BONTON",
+      context: { provider: "BONTON", context: { sId: "BONTON-SESSION" } },
+    }],
+    quoteContexts: [{ quoteId, resultId, provider: "BONTON", context: { detailId }, createdAt: new Date() }],
+    expiresAt: new Date(Date.now() + 10 * 60_000),
+  });
+  await col("sbtquotes").insertOne({
+    quoteId,
+    product: "FLIGHT",
+    provider: "BONTON",
+    serverDisplayFare: 12000,
+    serverNetFare: 12000,
+    sourceRef: detailId,
+    workspaceId: String(workspaceId),
+    userId: String(userId),
+    resultIndexes: [detailId],
+    sellingFare: 12000,
+    createdAt: new Date(),
+  });
+  return { searchId, resultId, quoteId };
+}
+function bontonCheckoutBody(
+  refs: { searchId: string; resultId: string; quoteId: string },
+  mode: "personal" | "official",
+  requestOverrides: Record<string, any> = {},
+  saveOverrides: Record<string, any> = {},
+) {
+  return {
+    kind: "FLIGHT_UNIFIED",
+    mode,
+    quoteIds: [refs.quoteId],
+    request: {
+      unified: { ...refs },
+      pax: bontonPax,
+      Passengers: pax(),
+      email: "u@example.com",
+      cno: "9876543210",
+      ...requestOverrides,
+    },
+    save: {
+      ...saveInfo,
+      isReturn: true,
+      ...saveOverrides,
+      ...(saveOverrides.destination ? {
+        destination: { ...saveInfo.destination, ...saveOverrides.destination },
+      } : {}),
+    },
+  };
+}
 const lccCheckout = (q: string, mode: "personal" | "official", extra: Record<string, any> = {}, userId = BOOKER) =>
   as(request(app).post("/api/sbt/flights/checkout"), userId).send({
     kind: "FLIGHT_LCC", mode, quoteIds: [q],
@@ -241,6 +327,7 @@ describe("card checkout — the server books after proving payment", () => {
 
 describe("Bonton unified checkout", () => {
   it("books after payment and saves the supplier booking code without inventing a PNR", async () => {
+    await withSupplierWritesEnabled(async () => {
     const searchId = `search-${++seq}`;
     const resultId = "BONTON-RESULT";
     const quoteId = `quote-${seq}`;
@@ -294,7 +381,7 @@ describe("Bonton unified checkout", () => {
           nat: "IN",
         }],
         Passengers: pax(),
-        email: "u@test",
+        email: "u@example.com",
         cno: "9876543210",
       },
       save: {
@@ -313,6 +400,110 @@ describe("Bonton unified checkout", () => {
       pnr: "",
       isReturn: true,
       paymentStatus: "paid",
+    });
+    });
+  });
+
+  it("blocks unified supplier checkouts in test mode before payment or booking", async () => {
+    const refs = await createBontonFixture();
+    const r = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER)
+      .send(bontonCheckoutBody(refs, "personal"));
+
+    expect(r.status).toBe(403);
+    expect(r.body.code).toBe("SUPPLIER_WRITE_DISABLED");
+    expect(await col("sbtpayments").countDocuments({})).toBe(0);
+    expect(await col("sbtwalletledgers").countDocuments({})).toBe(0);
+    expect(rzp.createRazorpayOrder).not.toHaveBeenCalled();
+    expect(bonton.bookFlight).not.toHaveBeenCalled();
+  });
+
+  it("blocks HOUSE workspace checkouts before payment or booking", async () => {
+    await withSupplierWritesEnabled(async () => {
+      const refs = await createBontonFixture(BOOKER, HOUSE);
+      const r = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER, HOUSE)
+        .send(bontonCheckoutBody(refs, "official"));
+
+      expect(r.status).toBe(403);
+      expect(r.body.code).toBe("SUPPLIER_WRITE_DISABLED");
+      expect(await col("sbtpayments").countDocuments({})).toBe(0);
+      expect(await col("sbtwalletledgers").countDocuments({})).toBe(0);
+      expect(rzp.createRazorpayOrder).not.toHaveBeenCalled();
+      expect(bonton.bookFlight).not.toHaveBeenCalled();
+    });
+  });
+
+  it("blocks demo checkouts before payment or booking", async () => {
+    await withSupplierWritesEnabled(async () => {
+      const refs = await createBontonFixture();
+      const r = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER, String(WS), { isDemoUser: true })
+        .send(bontonCheckoutBody(refs, "official"));
+
+      expect(r.status).toBe(403);
+      expect(r.body.code).toBe("SUPPLIER_WRITE_DISABLED");
+      expect(await col("sbtpayments").countDocuments({})).toBe(0);
+      expect(await col("sbtwalletledgers").countDocuments({})).toBe(0);
+      expect(rzp.createRazorpayOrder).not.toHaveBeenCalled();
+      expect(bonton.bookFlight).not.toHaveBeenCalled();
+    });
+  });
+
+  const invalidPassengerCases: Array<[string, {
+    mode?: "personal" | "official";
+    request?: Record<string, any>;
+    save?: Record<string, any>;
+  }]> = [
+    ["missing passenger name", { request: { pax: [{ ...bontonPax[0], fn: "" }] } }],
+    ["invalid title and gender", { request: { pax: [{ ...bontonPax[0], ttl: "Mr", gender: "Female" }] } }],
+    ["missing child date of birth", {
+      mode: "official",
+      request: { pax: [{ ...bontonPax[0], pxt: "Child", ttl: "Mstr", dob: "" }] },
+    }],
+    ["invalid PAN", { request: { pax: [{ ...bontonPax[0], panc: "INVALID" }] } }],
+    ["expired passport", {
+      request: { pax: [{ ...bontonPax[0], pno: "AB1234567", pexp: "2025-10-31" }] },
+    }],
+    ["invalid contact phone", { request: { cno: "123" } }],
+    ["missing required passport", {
+      request: { pax: [{ ...bontonPax[0], pno: "" }] },
+      save: { airlineCode: "SG", destination: { code: "DXB" } },
+    }],
+  ];
+
+  it.each(invalidPassengerCases)("rejects %s before reserving or creating payment", async (_caseName, overrides) => {
+    await withSupplierWritesEnabled(async () => {
+      const refs = await createBontonFixture();
+      const body = bontonCheckoutBody(
+        refs,
+        overrides.mode || "personal",
+        overrides.request ?? {},
+        overrides.save ?? {},
+      );
+      const r = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER).send(body);
+
+      expect(r.status).toBe(400);
+      expect(r.body.code).toBe("PASSENGER_INVALID");
+      expect(await col("sbtpayments").countDocuments({})).toBe(0);
+      expect(await col("sbtwalletledgers").countDocuments({})).toBe(0);
+      expect(rzp.createRazorpayOrder).not.toHaveBeenCalled();
+      expect(bonton.bookFlight).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refunds a paid booking when passenger sanitization fails before the supplier call", async () => {
+    await withSupplierWritesEnabled(async () => {
+      const refs = await createBontonFixture();
+      const checkout = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER)
+        .send(bontonCheckoutBody(refs, "personal"));
+      expect(checkout.status).toBe(200);
+      bonton.bookFlight.mockRejectedValueOnce(new BontonInputValidationError("Invalid passenger details"));
+
+      const result = await pay(checkout.body);
+      expect(result.status).toBe(200);
+      expect(result.body.status).toBe("REFUNDED");
+      expect(result.body.failureCode).toBe("PASSENGER_INVALID");
+      expect(result.body.message).not.toMatch(/bonton/i);
+      expect(rzp.refundRazorpayPayment).toHaveBeenCalledTimes(1);
+      expect(bonton.bookFlight).toHaveBeenCalledTimes(1);
     });
   });
 });

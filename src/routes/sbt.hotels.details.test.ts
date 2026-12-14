@@ -41,6 +41,7 @@ vi.mock("../utils/tboFileLogger.js", () => ({ logTBOCall: () => {}, listTBOLogs:
 vi.mock("../services/tbo.hotel.shared.js", async (orig) => ({ ...(await orig<any>()), hotelStaticAuthHeader: () => "Basic static" }));
 
 const { default: hotelsRouter } = await import("./sbt.hotels.js");
+const { TBOHotelDetail } = await import("../jobs/static-data-refresh.js");
 
 const app = express();
 app.use(express.json());
@@ -58,6 +59,7 @@ const tboHotel = (code: string, images: any[]) => ({
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();
   await mongoose.connect(mongod.getUri("sbt-hotel-details-test"));
+  await (TBOHotelDetail as any).init();
   vi.stubGlobal("fetch", async (url: any, init?: any) => {
     // The hotel module's own startup preloads also fetch; only HotelDetails is scripted.
     if (!/\/HotelDetails$/.test(String(url))) return new Response("{}", { status: 200 });
@@ -84,6 +86,20 @@ const images = (codes: string, h: Record<string, string> = {}) => request(app).g
 const details = (codes: string, h: Record<string, string> = {}) => request(app).get(`/api/sbt/hotels/details?hotelCodes=${codes}`).set(h);
 
 describe("GET /images", () => {
+  it("uses stored hotel images before calling TBO", async () => {
+    await (TBOHotelDetail as any).create({
+      hotelCode: "LOCAL-IMAGE",
+      hotelName: "Local hotel",
+      images: ["https://images.test/local-hotel.jpg"],
+    });
+
+    const r = await images("LOCAL-IMAGE");
+
+    expect(r.status).toBe(200);
+    expect(r.body.images).toEqual({ "LOCAL-IMAGE": "https://images.test/local-hotel.jpg" });
+    expect(tbo.calls).toHaveLength(0);
+  });
+
   it("first image per hotel (string or {Url}); hotels without one are left out", async () => {
     tbo.reply = () => ({
       HotelDetails: [
@@ -139,6 +155,38 @@ describe("GET /images", () => {
 });
 
 describe("GET /details", () => {
+  it("serves persisted hotel details from Mongo without calling TBO", async () => {
+    await (TBOHotelDetail as any).create({
+      hotelCode: "LOCAL-DETAIL",
+      hotelName: "Local hotel",
+      description: "Local description",
+      hotelFacilities: "Pool, Gym",
+      attractions: "Nearby market",
+      images: ["https://images.test/local-detail.jpg"],
+      locality: "Nehru Enclave",
+      address: "Nehru Enclave, Delhi",
+      cityId: "DELHI1",
+      cityName: "Delhi",
+      countryName: "India",
+      countryCode: "IN",
+    });
+
+    const r = await details("LOCAL-DETAIL");
+
+    expect(r.status).toBe(200);
+    expect(r.body.HotelDetails).toEqual([expect.objectContaining({
+      HotelCode: "LOCAL-DETAIL",
+      HotelName: "Local hotel",
+      Description: "Local description",
+      HotelFacilities: ["Pool", "Gym"],
+      Images: ["https://images.test/local-detail.jpg"],
+      Locality: "Nehru Enclave",
+      CityName: "Delhi",
+      CountryName: "India",
+    })]);
+    expect(tbo.calls).toHaveLength(0);
+  });
+
   it("TBO's body as is, Images flattened to URLs; cached per hotelCodes string", async () => {
     tbo.reply = () => ({ Status: { Code: 200 }, HotelDetails: [tboHotel("T1", [{ Url: "https://img/t1.jpg" }, "https://img/t1-b.jpg", { url: "" }])] });
     const r = await details("T1");

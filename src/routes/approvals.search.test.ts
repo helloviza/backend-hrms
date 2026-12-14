@@ -689,8 +689,8 @@ describe("hotel picker: GET /search/hotel-cities and a picked city or hotel", ()
     as(request(app).post("/api/approvals/search/hotels"), oid(), WS).send({ checkIn: "2027-04-12", checkOut: "2027-04-14", adults: 2, rooms: 1, ...body });
 
   beforeAll(async () => {
-    const { TBOCity, TBOHotelMaster, TBOCountry } = await import("../jobs/static-data-refresh.js");
-    await Promise.all([(TBOCity as any).init(), (TBOHotelMaster as any).init(), (TBOCountry as any).init()]);
+    const { TBOCity, TBOHotelMaster, TBOHotelDetail, TBOCountry } = await import("../jobs/static-data-refresh.js");
+    await Promise.all([(TBOCity as any).init(), (TBOHotelMaster as any).init(), (TBOHotelDetail as any).init(), (TBOCountry as any).init()]);
     await col("tbocountries").insertMany([
       { code: "IN", name: "India", searchName: "india" },
       { code: "AE", name: "United Arab Emirates", searchName: "united arab emirates" },
@@ -706,6 +706,7 @@ describe("hotel picker: GET /search/hotel-cities and a picked city or hotel", ()
       // No countryCode on the row: the picker takes the hotel's city's country.
       { hotelCode: "A1", hotelName: "Atlantis The Palm", searchName: "atlantis the palm", cityCode: DXB, countryCode: "", rating: "FiveStar", address: "Palm Jumeirah" },
     ]);
+    await col("tbohoteldetails").insertOne({ hotelCode: "T1", locality: "Sinquerim", localitySearchName: "sinquerim" });
   });
   beforeEach(() => {
     tbo.hotels.mockReset();
@@ -718,7 +719,7 @@ describe("hotel picker: GET /search/hotel-cities and a picked city or hotel", ()
     expect(r.headers["cache-control"]).toBe("no-store");
     expect(r.body.results).toEqual([
       // same match tier → India first (a ranking hint, never a filter)
-      { type: "hotel", name: "Taj Fort Aguada", city: "Goa", country: "India", countryCode: "IN", cityCode: GOA, hotelCode: "T1", stars: 5 },
+      { type: "hotel", name: "Taj Fort Aguada", locality: "Sinquerim", city: "Goa", country: "India", countryCode: "IN", cityCode: GOA, hotelCode: "T1", stars: 5 },
       { type: "hotel", name: "Taj Dubai", city: "Dubai", country: "United Arab Emirates", countryCode: "AE", cityCode: DXB, hotelCode: "T2", stars: 4 },
     ]);
 
@@ -729,6 +730,9 @@ describe("hotel picker: GET /search/hotel-cities and a picked city or hotel", ()
       ["hotel", "Taj Dubai", "AE"],
     ]);
     expect((await typeahead("atlantis")).body.results[0]).toMatchObject({ type: "hotel", country: "United Arab Emirates", countryCode: "AE" });
+    expect((await typeahead("sinquerim")).body.results[0]).toMatchObject({
+      type: "hotel", name: "Taj Fort Aguada", locality: "Sinquerim", city: "Goa",
+    });
 
     expectNoPrices(r.body);
     expect(tbo.hotels).not.toHaveBeenCalled();

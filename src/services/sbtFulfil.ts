@@ -45,6 +45,16 @@ import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import UnifiedFlightSearchSession from "../models/UnifiedFlightSearchSession.js";
 import { getUnifiedFlightProviderAdapter } from "./unifiedFlightProviders.js";
 import { getBookingDetails } from "../bonton/component/flightService.js";
+import { HOUSE_WORKSPACE_ID } from "../middleware/requirePlatformAdmin.js";
+import {
+  isBontonInputValidationError,
+  sanitizeBontonCheckoutInput,
+  validateAirlineSpecific,
+} from "../bonton/component/flightSanitizers.js";
+import {
+  isSupplierWriteDisabledError,
+  isSupplierWriteTestMode,
+} from "../bonton/component/supplierWriteGuard.js";
 
 type AnyObj = Record<string, any>;
 type Handler = (req: any, res: any) => unknown;
@@ -289,16 +299,23 @@ export async function checkoutView(rowId: unknown): Promise<FulfilResult> {
   const messages: Record<string, string> = {
     FARE_CHANGED: "The fare changed before your ticket could be issued. You have been refunded — please search again.",
     SUPPLIER_FAILED: "The airline or hotel could not confirm this booking. You have been refunded.",
+    PASSENGER_INVALID: "Traveller or contact details could not be validated. Your payment has been refunded; please review the details and try again.",
+    SUPPLIER_WRITE_DISABLED: "This booking was not completed in the current booking mode. Your payment has been refunded.",
     BOOKING_TERMS_CHANGED: "The cancellation policy changed. Please review it to continue.",
   };
+  const result = row.result && typeof row.result === "object" ? { ...row.result } : row.result;
+  if (result && typeof result === "object") {
+    delete result.provider;
+    if (row.provider === "BONTON") result.bookingReferenceOnly = true;
+  }
   return {
     checkoutId: String(row._id),
     status: row.status,
     failureCode: row.failureCode,
     message: row.status === "NEEDS_OPS"
       ? "We could not confirm your booking automatically. Our Travel Desk has been alerted and will contact you."
-      : row.failureCode ? messages[row.failureCode] || row.failureReason : undefined,
-    result: row.result,
+      : row.failureCode ? messages[row.failureCode] || "Your booking could not be completed. Please contact the Travel Desk if you need help." : undefined,
+    result,
     refundedAmount: Number(row.refundedPaise || 0) / 100,
     pendingDecision: row.status === "PAID" ? row.pendingDecision : undefined,
   };
@@ -413,6 +430,14 @@ export async function fulfilCheckout(
           body: request,
         });
       } catch (err: any) {
+        if (isBontonInputValidationError(err)) {
+          await refundAll(row, "PASSENGER_INVALID", String(err.message || "Invalid traveller details"), opsCtx);
+          return checkoutView(row._id);
+        }
+        if (isSupplierWriteDisabledError(err)) {
+          await refundAll(row, "SUPPLIER_WRITE_DISABLED", "Supplier writes are disabled in this booking mode", opsCtx);
+          return checkoutView(row._id);
+        }
         const reason = String(err?.message || err || "Bonton booking outcome is unknown").slice(0, 300);
         await SBTPayment.updateOne({ _id: row._id }, {
           $set: { status: "NEEDS_OPS", failureCode: "SUPPLIER_UNCERTAIN", failureReason: reason },
@@ -693,6 +718,15 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       if (!FULFIL_KINDS.includes(kind) || kind.startsWith("FLIGHT") !== (product === "FLIGHT")) {
         return res.status(400).json({ error: "Unknown booking kind", code: "BAD_KIND" });
       }
+      if (product === "FLIGHT" && kind === "FLIGHT_UNIFIED"
+        && (isSupplierWriteTestMode()
+          || (req as AnyObj).user?.isDemoUser === true
+          || String(scope.workspaceId) === HOUSE_WORKSPACE_ID)) {
+        return res.status(403).json({
+          error: "This booking option is unavailable in the current booking mode. Please choose another flight.",
+          code: "SUPPLIER_WRITE_DISABLED",
+        });
+      }
       const request = (b.request && typeof b.request === "object") ? b.request : {};
       const save = (b.save && typeof b.save === "object") ? b.save : {};
       // Booking an L1's request: only its assigned booker / a Workspace Leader,
@@ -730,12 +764,39 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
             || !detailId
             || !((quote.resultIndexes || []) as string[]).includes(detailId)
           ) {
-            return res.status(410).json({ error: "The Bonton fare has expired. Please search again.", code: "FARE_EXPIRED" });
+            return res.status(410).json({ error: "The selected fare has expired. Please search again.", code: "FARE_EXPIRED" });
           }
           request.ResultIndex = detailId;
           request.dId = detailId;
           request.providerContext = providerContext;
           request.quoteContext = quoteEntry.context || {};
+          const nativeFlight = providerContext.context?.flight as AnyObj | undefined;
+          const nativeSegments = Array.isArray(nativeFlight?.fltseg) ? nativeFlight.fltseg : [];
+          try {
+            const sanitized = sanitizeBontonCheckoutInput({
+              pax: request.pax,
+              email: String(request.email || ""),
+              cno: String(request.cno || ""),
+              cc: typeof request.cc === "string" ? request.cc : undefined,
+              departureDate: String(nativeSegments[0]?.deptm || save.departureTime || ""),
+            });
+            validateAirlineSpecific(
+              String(nativeSegments[0]?.airco || save.airlineCode || ""),
+              sanitized.pax,
+              String(nativeSegments[nativeSegments.length - 1]?.desapco || save.destination?.code || ""),
+            );
+            request.pax = sanitized.pax;
+            request.email = sanitized.email;
+            request.cno = sanitized.cno;
+            request.cc = sanitized.cc;
+          } catch (error) {
+            if (!isBontonInputValidationError(error)) throw error;
+            sbtLogger.warn("Unified flight checkout passenger validation failed", { code: error.code });
+            return res.status(400).json({
+              error: "Traveller or contact details are invalid. Please review them and try again.",
+              code: "PASSENGER_INVALID",
+            });
+          }
           row = { product, ...scope, provider: "BONTON" };
         }
         const lists = kind === "FLIGHT_MULTI"

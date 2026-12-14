@@ -4,6 +4,7 @@ import zlib from "zlib";
 import readline from "readline";
 import {bontonAuthenticate } from "../service+lib/bonton.auth.js";
 import { httpFlight, httpFlightStream } from "../service+lib/http.js";
+import { assertSupplierWriteAllowed } from "./supplierWriteGuard.js";
 import type {
   BontonSearchRequest,
   BontonSearchChunk,
@@ -188,6 +189,16 @@ export async function rawFareQuote(params: BontonFareQuoteRequest): Promise<Bont
       console.error("[rawFareQuote] Bonton request failed", {
         status: e.response.status,
         errorCode: e.response.data?.errorCode,
+        responseMessage: e.response.data?.message ?? e.response.data?.Message ?? e.response.data?.error,
+        requestShape: {
+          hasFlightId: !!params.id,
+          hasSearchId: !!params.sId,
+          hasOnwardTripId: !!params.owtId,
+          hasReturnFlightId: !!params.rId,
+          hasReturnTripId: !!params.rwtId,
+          returnFlightIdEmpty: params.rId === "",
+          returnTripIdEmpty: params.rwtId === "",
+        },
       });
       const responseCode = e.response.data?.errorCode;
       if (responseCode && !e.bontonErrorCode) {
@@ -196,6 +207,17 @@ export async function rawFareQuote(params: BontonFareQuoteRequest): Promise<Bont
     }
     throw e;
   }
+}
+
+export function isBontonSearchExpiredError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as {
+    bontonErrorCode?: unknown;
+    response?: { data?: { errorCode?: unknown; message?: unknown; Message?: unknown } };
+  };
+  const errorCode = failure.bontonErrorCode ?? failure.response?.data?.errorCode;
+  const message = failure.response?.data?.message ?? failure.response?.data?.Message;
+  return String(errorCode || "") === "REQ002" || /please search again/i.test(String(message || ""));
 }
 
 export async function rawSeatMap(params: BontonSeatMapRequest): Promise<BontonSeatMapResponse["data"]> {
@@ -223,6 +245,7 @@ export async function rawMealBaggage(params: BontonMealBaggageRequest): Promise<
 }
 
 export async function rawBook(params: BontonBookRequest): Promise<BontonBookResponse["data"]> {
+  assertSupplierWriteAllowed();
   try {
     const { data } = await httpFlight.post<BontonBookResponse>("/flightapi/book", params, {
       headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -269,6 +292,7 @@ export async function rawInitiateAmend(bookingCode: string): Promise<BontonRetri
 export async function rawCreateAmendment(
   params: BontonCreateAmendmentRequest,
 ): Promise<BontonCreateAmendmentResponse["data"]> {
+  assertSupplierWriteAllowed();
   try {
     const { data } = await httpFlight.post<BontonCreateAmendmentResponse>("/amendmentapi/amendment-raise", params, {
       headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -339,6 +363,7 @@ function attachBontonError(tag: string, e: any) {
 }
 
 export async function rawAcceptAmendment(referenceCode: string): Promise<BontonAcceptAmendmentData> {
+  assertSupplierWriteAllowed();
   const url = `/amendmentapi/accept/${encodeURIComponent(referenceCode)}`;
 
   try {
@@ -361,6 +386,7 @@ export async function rawAcceptAmendment(referenceCode: string): Promise<BontonA
 export async function rawCancelAmendment(
   params: BontonCancelAmendmentRequest,
 ): Promise<BontonCancelAmendmentData> {
+  assertSupplierWriteAllowed();
   try {
     const { data } = await httpFlight.post<BontonCancelAmendmentResponse>("/amendmentapi/cancel", params, {
       headers: { "Content-Type": "application/json", Accept: "application/json" },
