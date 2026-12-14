@@ -163,6 +163,17 @@ export interface ISBTBooking extends Document {
     lastCheckedAt?: Date; nextCheckAt?: Date; errorCount?: number; lastError?: string;
     lastState?: "NONE" | "PARTIAL" | "FULL" | "UNREADABLE"; done?: boolean;
   };
+  /** Flight supplier; absent = TBO. See the schema note. */
+  provider?: "TBO" | "BONTON";
+  bonton?: {
+    bookingCode?: string; dId?: string; status?: string; statusReadAt?: Date; pendingSince?: Date;
+    sync?: { nextCheckAt?: Date; lastCheckedAt?: Date; errorCount?: number; lastError?: string; done?: boolean };
+    amendment?: {
+      state?: "REQUESTED" | "QUOTED" | "ACCEPTED" | "COMPLETED" | "DECLINED" | "REJECTED" | "NEEDS_OPS";
+      code?: string; bookingRef?: string; requestedAt?: Date; quotedAt?: Date; charge?: number; refund?: number;
+      acceptedAt?: Date; completedAt?: Date; lastStatus?: string; checkCount?: number; note?: string;
+    };
+  };
   reissuedFromBookingId?: Schema.Types.ObjectId;
   isReissued?: boolean;
   originalPNR?: string;
@@ -218,6 +229,49 @@ const SBTBookingSchema = new Schema(
     // row (a real ticket marked for reporting) still cancels for real.
     testSimulated: { type: Boolean, default: false },
     returnTraceId: { type: String, default: "" },
+    // Flight supplier: "TBO" on TBO bookings saved from now on; absent (every
+    // booking before Bonton) = TBO too.
+    // "BONTON" bookings never reach TBO's cancel, status sync, reissue or
+    // release: they cancel through Bonton's amendments and sync through
+    // Bonton's retrieve (services/bonton/*). Set from the server's checkout
+    // row only — never from the browser.
+    provider: { type: String, enum: ["TBO", "BONTON"], default: undefined, index: true },
+    // BONTON only: the supplier's own references and state, server-side.
+    bonton: {
+      type: new Schema({
+        bookingCode: { type: String }, // Bonton booking code (book reply `code`)
+        dId: { type: String }, // fare-quote id the booking was made on
+        status: { type: String }, // Bonton's last booking status, as read
+        statusReadAt: { type: Date },
+        pendingSince: { type: Date }, // booked, not yet confirmed by Bonton
+        sync: {
+          type: new Schema({
+            nextCheckAt: { type: Date }, lastCheckedAt: { type: Date }, errorCount: { type: Number },
+            lastError: { type: String }, done: { type: Boolean },
+          }, { _id: false }),
+          default: undefined,
+        },
+        // Cancellation through a Bonton amendment: quote → accept → refund once.
+        amendment: {
+          type: new Schema({
+            state: { type: String, enum: ["REQUESTED", "QUOTED", "ACCEPTED", "COMPLETED", "DECLINED", "REJECTED", "NEEDS_OPS"] },
+            code: { type: String }, // Bonton amendment reference
+            bookingRef: { type: String }, // initiate reply's booking id (bid)
+            requestedAt: { type: Date },
+            quotedAt: { type: Date },
+            charge: { type: Number }, // Bonton's amendment charge (our cost)
+            refund: { type: Number }, // Bonton's refund to us
+            acceptedAt: { type: Date },
+            completedAt: { type: Date },
+            lastStatus: { type: String },
+            checkCount: { type: Number },
+            note: { type: String },
+          }, { _id: false }),
+          default: undefined,
+        },
+      }, { _id: false }),
+      default: undefined,
+    },
     status: {
       type: String,
       enum: ["CONFIRMED", "CANCELLED", "PENDING", "FAILED", "REISSUED"],

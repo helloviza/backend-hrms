@@ -148,9 +148,10 @@ export interface ManualBookingSbtLink {
   /**
    * TBO_NET = TBO's offered fare (what we pay) + add-ons; MARGIN_RECORD =
    * totalFare − recorded margin (the net was missing or not believable);
-   * NET_FALLBACK = no margin record.
+   * NET_FALLBACK = no margin record; SUPPLIER_NET = a Bonton booking: Bonton's
+   * purchase price (what we pay Bonton) + add-ons.
    */
-  pricingBasis: "MARGIN_RECORD" | "TBO_NET" | "NET_FALLBACK";
+  pricingBasis: "MARGIN_RECORD" | "TBO_NET" | "NET_FALLBACK" | "SUPPLIER_NET";
   /** HOUSE_STAFF = booked in SBT by Plumtrips staff (HOUSE workspace); absent on rows linked before it existed. */
   bookerKind?: "CLIENT" | "HOUSE_STAFF";
   /** Set when refundedAmount / cancellationCharge were recorded by hand (the actuals): the SBT sync no longer overwrites them. */
@@ -670,7 +671,7 @@ const ManualBookingSchema = new Schema<IManualBooking>(
           cancellationCharge: Number,
           syncedAt: Date,
           createdVia: { type: String, enum: ["AUTO", "IMPORT", "BACKFILL"], required: true },
-          pricingBasis: { type: String, enum: ["MARGIN_RECORD", "TBO_NET", "NET_FALLBACK"], required: true },
+          pricingBasis: { type: String, enum: ["MARGIN_RECORD", "TBO_NET", "NET_FALLBACK", "SUPPLIER_NET"], required: true },
           bookerKind: { type: String, enum: ["CLIENT", "HOUSE_STAFF"] },
           figuresBy: String,
         },

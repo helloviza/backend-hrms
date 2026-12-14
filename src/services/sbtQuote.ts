@@ -448,6 +448,18 @@ export function customerFlightBooking(doc: any): AnyObj {
     };
   }
   delete d.tboSync;
+  // The supplier is never named to customers: a Bonton booking shows only how
+  // it cancels (an airline quote first) and that date changes go to the desk.
+  if (d.provider === "BONTON") {
+    d.cancelFlow = "QUOTE";
+    d.onlineReissueAllowed = false;
+    if (isObj(d.raw)) {
+      const { provider: _p, bontonPrice: _bp, bontonBookingRef: _br, ...raw } = d.raw as AnyObj;
+      d.raw = raw;
+    }
+  }
+  delete d.provider;
+  delete d.bonton;
   if (typeof d.totalFare === "number") {
     d.baseFare = round2(Math.max(0, d.totalFare - num(d.taxes) - num(d.extras)));
   }

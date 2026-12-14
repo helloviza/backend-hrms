@@ -47,6 +47,10 @@ import { hasPricedAddOns, legFlightOfSave, ownLegAddOns, type LegFlight } from "
 import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import { flightLegsExpired, hotelQuoteExpired, FLIGHT_SESSION_EXPIRED, HOTEL_SESSION_EXPIRED } from "./sbtSessionAge.js";
+import { isBontonResultIndex } from "./bonton/bontonShape.js";
+import { fulfilBontonLeg } from "./bonton/bontonFulfil.js";
+import { bontonCheckoutRefusal, bontonFloatRefusal } from "./bonton/bontonCheckout.js";
+import { supplierBalance, supplierBuffer, tboBalanceGateOn } from "./supplierBalance.js";
 
 type AnyObj = Record<string, any>;
 type Handler = (req: any, res: any) => unknown;
@@ -181,7 +185,7 @@ async function refundAll(row: AnyObj, failureCode: string, reason: string, opsNo
 /** A ticketed checkout that booked an L1's request moves it to BOOKED. The
  *  request id is the one the booking save validated and stored — never the
  *  body's. */
-async function markCheckoutRequestBooked(product: "FLIGHT" | "HOTEL", bookingDocIds: string[], workspaceId: unknown) {
+export async function markCheckoutRequestBooked(product: "FLIGHT" | "HOTEL", bookingDocIds: string[], workspaceId: unknown) {
   const id = bookingDocIds.find(Boolean);
   if (!id) return;
   const Model: any = product === "FLIGHT" ? SBTBooking : SBTHotelBooking;
@@ -191,10 +195,56 @@ async function markCheckoutRequestBooked(product: "FLIGHT" | "HOTEL", bookingDoc
     product === "FLIGHT" ? { bookingId: doc._id } : { hotelBookingId: doc._id }, doc);
 }
 
+/* ───────────────────────── TBO balance at checkout ───────────────────────── */
+
+const TBO_BALANCE_LOW = {
+  status: 503, code: "FARE_UNAVAILABLE",
+  error: "This fare can't be booked right now. Please choose another flight or try again shortly; nothing has been charged.",
+};
+
+/**
+ * Real flight checkouts: what TBO will take for the TBO legs (each leg's net
+ * from its quote + the add-ons booked with TBO) must be covered by our TBO
+ * balance less TBO_BALANCE_BUFFER — refused BEFORE the wallet reservation or
+ * Razorpay order. A balance that can't be read lets the checkout through
+ * (fail OPEN: today's behaviour); Bonton's own float check fails closed.
+ * The balance is logged for ops, never shown to the customer.
+ */
+export async function tboBalanceRefusal(
+  kind: string, request: AnyObj, row: AnyObj, tboLegs: Array<{ resultIndexes: string[]; netFare?: number }>,
+): Promise<typeof TBO_BALANCE_LOW | null> {
+  if (!tboLegs.length || !tboBalanceGateOn()) return null;
+  let need = tboLegs.reduce((s, l) => s + (Number(l.netFare) || 0), 0);
+  if (kind === "FLIGHT_MULTI" && request?.tripType === "RETURN") {
+    const tboRis = new Set(tboLegs.flatMap((l) => l.resultIndexes));
+    for (const share of (row.legAmounts || []) as AnyObj[]) {
+      if (((share.resultIndexes || []) as string[]).some((ri) => tboRis.has(ri))) need += Number(share.addOn) || 0;
+    }
+  } else if (!bontonLegsIn(kind, request)) {
+    need += Number(row.addOnAmount) || 0;
+  }
+  if (!(need > 0)) return null;
+  const balance = await supplierBalance("TBO", { fresh: true });
+  if (balance == null) {
+    sbtLogger.warn("[sbt-fulfil] TBO balance unreadable — checkout allowed (fail open)", { userId: row.userId, need: Math.ceil(need) });
+    return null;
+  }
+  const buffer = supplierBuffer("TBO");
+  if (balance - buffer < need) {
+    sbtLogger.error("[sbt-fulfil] TBO balance too low — checkout refused before payment", { need: Math.ceil(need), balance, buffer, userId: row.userId });
+    return TBO_BALANCE_LOW;
+  }
+  return null;
+}
+
+const bontonLegsIn = (kind: string, request: AnyObj) => kind === "FLIGHT_MULTI"
+  ? (Array.isArray(request?.legs) ? request.legs : []).some((l: AnyObj) => isBontonResultIndex(l?.request?.ResultIndex))
+  : isBontonResultIndex(request?.ResultIndex) || isBontonResultIndex(request?.returnResultIndex);
+
 /* ───────────────────────── fulfil ───────────────────────── */
 
 type LegOutcome =
-  | { outcome: "SUCCESS"; facts: AnyObj; raw: AnyObj; ssrStripped?: string; partial?: AnyObj }
+  | { outcome: "SUCCESS"; facts: AnyObj; raw: AnyObj; ssrStripped?: string; partial?: AnyObj; pending?: boolean; bonton?: AnyObj }
   | { outcome: "FAILED"; code: string; reason: string; heldPnr?: { pnr: string; bookingId: string; traceId: string } }
   | { outcome: "UNCERTAIN"; reason: string };
 
@@ -209,8 +259,10 @@ const reasonOf = (body: AnyObj, status: number) =>
   String(body?.error || body?.message || body?.Response?.Error?.ErrorMessage
     || body?.Response?.Response?.Error?.ErrorMessage || `HTTP ${status}`).slice(0, 300);
 
-/** One flight leg: LCC → ticket-lcc; GDS → Book then Ticket. */
-async function fulfilFlightLeg(row: AnyObj, request: AnyObj, isLCC: boolean): Promise<LegOutcome> {
+/** One flight leg: Bonton fare → Bonton (services/bonton/bontonFulfil.ts);
+ *  LCC → ticket-lcc; GDS → Book then Ticket. */
+async function fulfilFlightLeg(row: AnyObj, request: AnyObj, isLCC: boolean, legIndex = 0): Promise<LegOutcome> {
+  if (isBontonResultIndex(request?.ResultIndex)) return fulfilBontonLeg(row, request, legIndex);
   if (isLCC) {
     const r = await invokeHandler("flightTicketLcc", await fakeRequest(row, request));
     const k = classifyHttp(r.status, r.body);
@@ -342,6 +394,8 @@ export async function checkoutView(rowId: unknown): Promise<FulfilResult> {
     failureCode: row.failureCode,
     message: row.status === "NEEDS_OPS"
       ? "We could not confirm your booking automatically. Our Travel Desk has been alerted and will contact you."
+      : row.status === "SUPPLIER_PENDING"
+      ? "Your booking has been placed and the airline is confirming it. Your PNR will appear in My Bookings shortly; nothing more is charged."
       : row.failureCode ? messages[row.failureCode] || row.failureReason : undefined,
     result: row.result,
     refundedAmount: Number(row.refundedPaise || 0) / 100,
@@ -475,7 +529,7 @@ async function fulfilClaimedRow(
 
     for (let i = 0; i < legs.length; i++) {
       const leg = legs[i];
-      const out = await fulfilFlightLeg(row, leg.request, leg.isLCC);
+      const out = await fulfilFlightLeg(row, leg.request, leg.isLCC, i);
       if (out.outcome === "UNCERTAIN") { uncertain = out.reason; break; }
       if (out.outcome === "FAILED") {
         await releaseHeldPnr(out.heldPnr);
@@ -489,13 +543,18 @@ async function fulfilClaimedRow(
         partialRefund += ibAmount;
         partialNotes.push(`Return leg NOT ticketed (${out.partial?.returnFareChanged ? "fare changed" : "supplier failure"}) — refunded ₹${ibAmount}.`);
       }
-      booked.push({ i, leg, facts: out.facts, raw: out.raw, partial: out.partial });
+      booked.push({ i, leg, facts: out.facts, raw: out.raw, partial: out.partial, pending: out.pending === true, bonton: out.bonton });
     }
 
+    // Ops alerts name the supplier to check (internal only).
+    const bontonTrip = legs.some((l) => isBontonResultIndex(l.request?.ResultIndex));
+    const checkSupplier = bontonTrip
+      ? "Check the booking with Bonton (Ops > Bonton, or Bonton's portal) before refunding."
+      : "Check TBO (Booking Details by TraceId) before refunding.";
     if (booked.length === 0) {
       if (uncertain) {
         await SBTPayment.updateOne({ _id: row._id }, { $set: { status: "NEEDS_OPS", failureCode: "SUPPLIER_UNCERTAIN", failureReason: uncertain } });
-        await alertOps(row, "Flight ticketing outcome unknown after payment", ["Check TBO (Booking Details by TraceId) before refunding.", ...opsCtx, `TraceId: ${legs[0]?.request?.TraceId || ""}`]);
+        await alertOps(row, "Flight ticketing outcome unknown after payment", [checkSupplier, uncertain, ...opsCtx, `TraceId: ${legs[0]?.request?.TraceId || ""}`]);
         return checkoutView(row._id);
       }
       await refundAll(row, failure?.code || "SUPPLIER_FAILED", failure?.reason || "Ticketing failed", opsCtx);
@@ -547,7 +606,10 @@ async function fulfilClaimedRow(
         pnr: b.facts.pnr,
         bookingId: b.facts.bookingId,
         ticketId: b.facts.ticketId,
-        ticketingStatus: "TICKETED",
+        // A Bonton booking still being confirmed is saved as pending (bontonSync.ts finishes it).
+        ticketingStatus: b.pending ? "PENDING" : "TICKETED",
+        ...(b.pending ? { status: "PENDING" } : {}),
+        ...(b.bonton ? { isLCC: b.raw?.FlightItinerary?.IsLCC === true } : {}),
         traceId: b.leg.request.TraceId,
         resultIndex: b.leg.request.ResultIndex,
         returnPnr: b.partial?.returnPnr || "",
@@ -556,12 +618,14 @@ async function fulfilClaimedRow(
       }, { sbtFulfil: {
         paymentRowId: String(row._id), legAmount, multiCityGroupId: groupId, legIndex: b.i, legCount: legs.length,
         coveredResultIndexes, ...(returnTrip ? { tripType: "RETURN" } : {}),
+        // Supplier facts set in-process only (never from a request body).
+        ...(b.bonton ? { provider: "BONTON", bonton: b.bonton } : {}),
       } }));
       const docId = String(saved.body?.booking?._id || "");
       if (docId) bookingDocIds.push(docId);
       legResults.push({ legIndex: b.i, pnr: b.facts.pnr, bookingId: b.facts.bookingId, ticketId: b.facts.ticketId,
         returnPnr: b.partial?.returnPnr || "", returnBookingId: b.partial?.returnBookingId || "", bookingDocId: docId,
-        saveFailed: !docId });
+        saveFailed: !docId, ...(b.pending ? { pending: true } : {}) });
     }
 
     // Legs after a failure were never ticketed → their share is refunded.
@@ -586,9 +650,12 @@ async function fulfilClaimedRow(
 
     const saveFailed = legResults.some((l) => l.saveFailed);
     const needsOps = saveFailed || refundFailed || !!uncertain;
+    // A Bonton leg still being confirmed: no refund, no charge change; the
+    // Bonton sync moves the row on (TICKETED, or a refund of that leg).
+    const supplierPending = legResults.some((l) => l.pending);
     const first = legResults[0];
     await SBTPayment.updateOne({ _id: row._id }, { $set: {
-      status: needsOps ? "NEEDS_OPS" : "TICKETED",
+      status: needsOps ? "NEEDS_OPS" : supplierPending ? "SUPPLIER_PENDING" : "TICKETED",
       completedAt: new Date(),
       tboBookingId: first?.bookingId,
       bookingDocIds,
@@ -599,7 +666,7 @@ async function fulfilClaimedRow(
         ...(returnTrip ? { tripType: "RETURN", returnPnr: legResults[1]?.pnr || "", returnBookingId: legResults[1]?.bookingId || "" } : {}),
       },
     } });
-    if (!needsOps) await markCheckoutRequestBooked("FLIGHT", bookingDocIds, row.workspaceId);
+    if (!needsOps && !supplierPending) await markCheckoutRequestBooked("FLIGHT", bookingDocIds, row.workspaceId);
     if (needsOps || partialNotes.length) {
       const returnMissing = returnTrip && booked.length === 1;
       await alertOps(row, returnMissing
@@ -609,7 +676,7 @@ async function fulfilClaimedRow(
         ...partialNotes,
         ...(saveFailed ? ["A ticketed leg failed to save in our records — do NOT refund it."] : []),
         ...(refundFailed ? ["The partial refund FAILED — refund manually."] : []),
-        ...(uncertain ? [`A leg's outcome is unknown (${uncertain}) — check TBO.`] : []),
+        ...(uncertain ? [`A leg's outcome is unknown (${uncertain}) — check ${bontonTrip ? "Bonton" : "TBO"}.`] : []),
         `PNRs: ${legResults.map((l) => l.pnr).filter(Boolean).join(", ")}`,
         ...opsCtx,
       ]);
@@ -670,8 +737,11 @@ const withoutSsr = (list: unknown) => (Array.isArray(list) ? list : []).map((p: 
  * none; add-ons priced for a GDS leg are refused at checkout.
  */
 export function splitReturnAsLegs(kind: string, request: AnyObj, save: AnyObj, quotedReturnIsLCC?: boolean) {
-  const obIsLCC = kind === "FLIGHT_LCC";
-  const ibIsLCC = typeof quotedReturnIsLCC === "boolean" ? quotedReturnIsLCC
+  // A Bonton fare carries its own seats / meals / bags (Bonton's Book takes
+  // them) and is booked by its ResultIndex — routed like an LCC leg here.
+  const obIsLCC = kind === "FLIGHT_LCC" || isBontonResultIndex(request.ResultIndex);
+  const ibIsLCC = isBontonResultIndex(request.returnResultIndex) ? true
+    : typeof quotedReturnIsLCC === "boolean" ? quotedReturnIsLCC
     : typeof request.returnIsLCC === "boolean" ? request.returnIsLCC
     : obIsLCC && request.isReturnGDS !== true;
 
@@ -775,9 +845,14 @@ const SSR_KEYS = ["SeatDynamic", "MealDynamic", "Baggage", "Meal", "Seat"];
 const carriesAddOns = (list: unknown) => Array.isArray(list) && list.some((p: AnyObj) =>
   SSR_KEYS.some((k) => (Array.isArray(p?.[k]) ? p[k].length > 0 : !!p?.[k] && typeof p[k] === "object")));
 function addOnsOnGdsLeg(kind: string, request: AnyObj): boolean {
-  if (kind === "FLIGHT_GDS") return carriesAddOns(request.Passengers) || carriesAddOns(request.returnPassengers);
+  if (kind === "FLIGHT_GDS") {
+    // A Bonton fare's Book carries add-ons whatever the airline type.
+    return (!isBontonResultIndex(request.ResultIndex) && carriesAddOns(request.Passengers))
+      || (!isBontonResultIndex(request.returnResultIndex) && carriesAddOns(request.returnPassengers));
+  }
   if (kind === "FLIGHT_MULTI") {
-    return (Array.isArray(request.legs) ? request.legs : []).some((l: AnyObj) => l?.isLCC === false && carriesAddOns(l?.request?.Passengers));
+    return (Array.isArray(request.legs) ? request.legs : []).some((l: AnyObj) =>
+      l?.isLCC === false && !isBontonResultIndex(l?.request?.ResultIndex) && carriesAddOns(l?.request?.Passengers));
   }
   return false;
 }
@@ -911,6 +986,7 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       if ("error" in invoiceTo) return res.status(invoiceTo.status).json({ error: invoiceTo.error, code: invoiceTo.code });
       let row: AnyObj;
       let heldIsTest = false;
+      let tboLegsPriced: Array<{ resultIndexes: string[]; netFare?: number }> = [];
 
       if (product === "FLIGHT") {
         const lists = kind === "FLIGHT_MULTI"
@@ -931,6 +1007,10 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
           });
           return send(res, FLIGHT_SESSION_EXPIRED);
         }
+        // Bonton legs: still on, quoted by this user, passengers valid for
+        // Bonton's Book (services/bonton/bontonCheckout.ts) — before money.
+        const bontonRefused = await bontonCheckoutRefusal(req as AnyObj, kind, request, p.legs);
+        if (bontonRefused) return res.status(bontonRefused.status).json({ error: bontonRefused.error, code: bontonRefused.code });
         if (kind === "FLIGHT_MULTI" && (request.legs || []).length !== (b.quoteIds || []).length) {
           return res.status(400).json({ error: "Every leg needs its own fare quote", code: "LEG_NOT_QUOTED" });
         }
@@ -949,7 +1029,7 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
           // refund if it fails). A GDS leg can carry none.
           const legRis = (request.legs as AnyObj[]).map((l) => [String(l?.request?.ResultIndex || "")]);
           const split = await addOnsByLeg(scope, legRis, lists, p.addOnBreakdown);
-          if ((request.legs as AnyObj[]).some((l, i) => l?.isLCC === false && split[i].amount > 0)) {
+          if ((request.legs as AnyObj[]).some((l, i) => l?.isLCC === false && !isBontonResultIndex(l?.request?.ResultIndex) && split[i].amount > 0)) {
             return res.status(400).json({ error: GDS_ADDONS_MESSAGE, code: "ADDONS_NOT_BOOKABLE" });
           }
           legAmounts = legAmounts.map((share) => {
@@ -963,6 +1043,7 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
           amount: p.amount, baseAmount: p.base, addOnAmount: p.addOn, addOnBreakdown: p.addOnBreakdown,
           legAmounts, margin: p.margin,
         };
+        tboLegsPriced = p.legs.filter((l) => l.provider !== "BONTON");
       } else if (kind === "HOTEL_VOUCHER") {
         const p = await priceHeldHotel(scope, b.heldBookingId);
         if (isRefusal(p)) return send(res, p);
@@ -1001,6 +1082,16 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       if (invoiceTo.billTo) row.billTo = invoiceTo.billTo;
       if (mode === "official" && !isTest) row.walletMode = await billingModeOfWorkspace(scope.workspaceId);
       row.amountPaise = Math.round(row.amount * 100);
+
+      // Real Bonton bookings: our Bonton float must cover them — checked
+      // before the wallet reservation or Razorpay order (test checkouts never
+      // call Bonton; demo users never reach a Bonton fare).
+      if (product === "FLIGHT" && !isTest && (req as AnyObj).user?.isDemoUser !== true) {
+        const floatRefused = await bontonFloatRefusal(req as AnyObj, kind, request, row);
+        if (floatRefused) return res.status(floatRefused.status).json({ error: floatRefused.error, code: floatRefused.code });
+        const tboRefused = await tboBalanceRefusal(kind, request, row, tboLegsPriced);
+        if (tboRefused) return res.status(tboRefused.status).json({ error: tboRefused.error, code: tboRefused.code });
+      }
 
       if (isTest) {
         // No wallet reservation, no Razorpay order: nothing is charged. The

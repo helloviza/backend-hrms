@@ -306,7 +306,7 @@ function logUnfamiliar(doc: AnyObj, reply: unknown): unknown {
 
 function canAskTbo(doc: AnyObj): boolean {
   const id = Number(doc?.bookingId);
-  return Number.isFinite(id) && id > 0 && doc?.ticketingStatus === "TICKETED"
+  return Number.isFinite(id) && id > 0 && doc?.ticketingStatus === "TICKETED" && doc?.provider !== "BONTON"
     && doc?.isDemo !== true && doc?.isTest !== true && doc?.testSimulated !== true;
 }
 
@@ -426,6 +426,9 @@ export async function runTboStatusSync(opts: {
     status: "CONFIRMED", ticketingStatus: "TICKETED",
     bookingId: { $nin: [null, "", "0"] },
     isDemo: { $ne: true }, isTest: { $ne: true }, testSimulated: { $ne: true },
+    // TBO bookings only: a Bonton booking syncs through Bonton's retrieve
+    // (services/bonton/bontonSync.ts) — its ids mean nothing to TBO.
+    provider: { $ne: "BONTON" },
     cancellation: { $exists: false },
     "tboSync.done": { $ne: true },
     departureTime: { $gte: istIso(new Date(now.getTime() - LOOKBACK_DAYS * 24 * H)) },

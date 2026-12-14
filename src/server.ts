@@ -1533,6 +1533,11 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
         const { startSbtFlightTboSyncCron } = await import("./jobs/sbt-flight-tbo-sync.js");
         startSbtFlightTboSyncCron();
 
+        // SBT Bonton bookings vs Bonton: pending bookings confirmed / refunded, cancellation
+        // quotes followed (every 5 min; no-op while SBT_BONTON_ENABLED is off)
+        const { startSbtBontonSyncCron } = await import("./jobs/sbt-bonton-sync.js");
+        startSbtBontonSyncCron();
+
         // SBT hotel bookings vs TBO: cancellations made outside Plumbox (TBO portal / hotel) and
         // our own cancels followed to a refund (every 30 min; GetBookingDetail / GetChangeRequestStatus only)
         const { startSbtHotelTboSyncCron } = await import("./jobs/sbt-hotel-tbo-sync.js");

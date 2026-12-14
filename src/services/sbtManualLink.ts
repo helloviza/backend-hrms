@@ -187,7 +187,7 @@ function paxTypeOf(v: unknown): "ADULT" | "CHILD" | "INFANT" {
 /** The most of the published fare TBO's commission can be; above it the figures are not trusted. */
 export const MAX_COMMISSION_SHARE = 0.1;
 
-export type SbtPricingBasis = "MARGIN_RECORD" | "TBO_NET" | "NET_FALLBACK";
+export type SbtPricingBasis = "MARGIN_RECORD" | "TBO_NET" | "NET_FALLBACK" | "SUPPLIER_NET";
 
 const fareOf = (r: AnyObj | null | undefined): AnyObj | null =>
   r?.Response?.Response?.FlightItinerary?.Fare ?? r?.Response?.FlightItinerary?.Fare ?? r?.FlightItinerary?.Fare ?? null;
@@ -227,6 +227,12 @@ export function tboFlightFares(sbt: AnyObj): { published: number; commission: nu
  */
 export function sbtLinkPricing(sbt: AnyObj): { actualPrice: number; quotedPrice: number; basis: SbtPricingBasis } {
   const quoted = r2(Number(sbt.totalFare) || 0);
+  // Bonton booking: the cost is Bonton's own fare — its purchase price kept on
+  // the booking (raw FlightItinerary.Fare.OfferedFare) + the add-ons charged.
+  if (sbt.provider === "BONTON") {
+    const net = Number(fareOf(sbt?.raw)?.OfferedFare);
+    if (net > 0) return { actualPrice: r2(net + (Number(sbt.extras) || 0)), quotedPrice: quoted, basis: "SUPPLIER_NET" };
+  }
   const recorded = typeof sbt.marginSource === "string" && sbt.marginSource !== "";
   if (recorded) {
     const margin = Number(sbt.marginAmount) || 0;
@@ -336,7 +342,7 @@ export function mapSbtToManualBooking(model: SbtLinkModel, sbt: AnyObj, ctx: Lin
           type: paxTypeOf(p.paxType),
         };
       }),
-      supplierName: sbt.airlineName || "TBO",
+      supplierName: sbt.provider === "BONTON" ? "Bonton" : sbt.airlineName || "TBO",
       supplierPNR: sbt.pnr || sbt.bookingId,
       sbtLink: link,
     };

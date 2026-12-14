@@ -28,7 +28,7 @@ import { BillToSchema, type BillTo } from "./billToSchema.js";
  */
 export type SBTPaymentStatus =
   | "CREATED" | "PAID" | "CLAIMED" | "BOOKED" | "TICKETED" | "RELEASED" | "UNCERTAIN"
-  | "REFUNDED" | "NEEDS_OPS";
+  | "REFUNDED" | "NEEDS_OPS" | "SUPPLIER_PENDING";
 
 export type FulfilmentKind = "FLIGHT_LCC" | "FLIGHT_GDS" | "FLIGHT_MULTI" | "HOTEL_BOOK" | "HOTEL_VOUCHER";
 
@@ -92,6 +92,16 @@ export interface ISBTPayment extends Document {
   fulfilledVia?: "browser" | "webhook" | "retry";
   lastPaymentFailure?: string;
   opsAlertedAt?: Date;
+  // Bonton legs (services/bonton/bontonFulfil.ts): one entry per leg booked
+  // with Bonton — written BEFORE the book call (attemptedAt), so a retry never
+  // books twice; the code once Bonton answers. SUPPLIER_PENDING = Bonton
+  // accepted a booking but has not confirmed it yet: nothing refunded, nothing
+  // charged again; the Bonton sync settles it (confirmed → TICKETED, failed →
+  // refund of that leg, too long → NEEDS_OPS).
+  bontonLegs?: Array<{
+    legIndex: number; resultIndex: string; dId: string; attemptedAt: Date; bookingCode?: string;
+    status?: string; bookingDocId?: string; settledAt?: Date; outcome?: "CONFIRMED" | "FAILED" | "UNCERTAIN" | "PENDING";
+  }>;
   // Demo Platform checkout: the simulator moves the demo wallet itself, so the
   // server never reserves or credits the limit for these rows.
   isDemo?: boolean;
@@ -111,7 +121,7 @@ const SBTPaymentSchema = new Schema<ISBTPayment>(
     mode: { type: String, enum: ["RAZORPAY", "OFFICIAL"], required: true },
     status: {
       type: String,
-      enum: ["CREATED", "PAID", "CLAIMED", "BOOKED", "TICKETED", "RELEASED", "UNCERTAIN", "REFUNDED", "NEEDS_OPS"],
+      enum: ["CREATED", "PAID", "CLAIMED", "BOOKED", "TICKETED", "RELEASED", "UNCERTAIN", "REFUNDED", "NEEDS_OPS", "SUPPLIER_PENDING"],
       required: true,
     },
     userId: { type: String, required: true },
@@ -149,6 +159,7 @@ const SBTPaymentSchema = new Schema<ISBTPayment>(
     fulfilledVia: { type: String },
     lastPaymentFailure: { type: String },
     opsAlertedAt: { type: Date },
+    bontonLegs: { type: [Schema.Types.Mixed], default: undefined } as any, // free-form entries (see the interface)
     isDemo: { type: Boolean, default: false },
     isTest: { type: Boolean, default: false, index: true },
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },

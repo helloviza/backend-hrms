@@ -66,6 +66,14 @@ export interface ISBTQuote extends Document {
   // Checkout refuses an expired session before money moves (services/sbtSessionAge.ts).
   // Absent on quotes taken before 2026-12-14, or when the search time was not stored.
   searchedAt?: Date;
+  // FLIGHT — the supplier ("TBO" on every TBO quote; absent on older ones = TBO). A BONTON quote carries Bonton's own
+  // fare-quote reference (bontonDId) and its search offer; checkout books it
+  // through services/bonton/bontonFulfil.ts, never TBO.
+  provider?: "TBO" | "BONTON";
+  bontonDId?: string;
+  bontonOfferKey?: string;
+  /** The supplier session length for this quote (Bonton: its own; TBO: unset = 12 min). */
+  sessionTtlMs?: number;
   createdAt: Date;
 }
 
@@ -102,6 +110,10 @@ const SBTQuoteSchema = new Schema<ISBTQuote>({
   isInternational: { type: Boolean },
   marginAmount: { type: Number },
   searchedAt: { type: Date },
+  provider: { type: String, enum: ["TBO", "BONTON"], default: undefined },
+  bontonDId: { type: String },
+  bontonOfferKey: { type: String },
+  sessionTtlMs: { type: Number },
   // TTL: rows self-expire 60 min after creation. This exceeds the
   // quote→pay→book window with margin; tunable if that window ever grows.
   createdAt: { type: Date, default: Date.now, expires: 3600 },

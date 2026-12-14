@@ -11,9 +11,13 @@ import { walletState, statement, statementCsv, statementXlsx } from "../services
 import { dateRangeOr400 } from "../utils/dateRange.js";
 import { companyNameFor } from "../services/companyNames.js";
 import { canManageWalletBilling, sbtBillingOf } from "../services/sbtWalletMode.js";
+import { isBontonResultIndex } from "../services/bonton/bontonShape.js";
+import { loadOffer } from "../services/bonton/bontonFlights.js";
+import { supplierBalance, supplierBuffer } from "../services/supplierBalance.js";
 
 // The company's SBT Business Wallet — a credit line (services/sbtWallet.ts).
-//   GET /check?amount=     can this booking be paid from the wallet?
+//   POST /check            can this booking be paid from the wallet? (fares in the body)
+//   GET /check?amount=     the same, kept for tabs opened before POST existed
 //   GET /summary           credit limit · used · available
 //   GET /statement         the ledger as a statement (?from&to, ?types, ?q,
 //                          ?format=csv|xlsx). Workspace Leaders (and Plumtrips
@@ -53,13 +57,57 @@ function seesWholeCompany(req: any): boolean {
     roles.includes("SUPERADMIN") || roles.includes("ADMIN") || roles.includes("HRADMIN");
 }
 
-// GET /api/sbt/wallet/check?amount=XXXX
-// Read-only availability check; the reservation itself happens at checkout
+// Wallet check — read-only; the reservation itself happens at checkout
 // (services/sbtPaymentGate.ts reserveOfficial, conditional on available).
-router.get("/check", requireSBT, ...sbtBookerGuards, async (req: any, res: any) => {
+//
+//   POST /api/sbt/wallet/check  { amount, product: "flight"|"hotel",
+//                                 legCount, legs: [{ resultIndex }] }
+//     The chosen fares travel in the BODY: a TBO ResultIndex is 700–960 bytes,
+//     so a multi-city list in the query string passes the WAF's 2,048-byte
+//     limit (reference: WAF query-string limit, 2026-11-30). A flight must name
+//     every leg — legCount must equal legs.length and no resultIndex may be
+//     empty — or the answer is 400 incomplete_legs, never "sufficient".
+//     A Bonton leg checks our Bonton float (unreadable → not sufficient); TBO
+//     legs (and hotels) check TBO's agency balance exactly as before.
+//
+//   GET /api/sbt/wallet/check?amount=XXXX
+//     Kept for tabs opened before POST existed — the same as main: the whole
+//     amount against TBO's agency balance. A GET that carries ri= is refused
+//     (400 legs_in_body): a query string can be cut, so it cannot prove it
+//     named every leg. Money is still guarded at checkout (the float is
+//     checked there before any payment).
+//
+// Balances never leave the server.
+const MAX_LEGS = 6;
+const MAX_RI_LENGTH = 4096;
+
+type CheckLegs = { ok: true; ris: string[] } | { ok: false; error: string };
+
+/** The POST body's legs: every leg named, or not usable at all. */
+export function checkLegsFromBody(body: any): CheckLegs {
+  const product = body?.product === "hotel" ? "hotel" : body?.product === "flight" ? "flight" : null;
+  if (!product) return { ok: false, error: "invalid_product" };
+  const legs = body?.legs ?? [];
+  if (!Array.isArray(legs)) return { ok: false, error: "incomplete_legs" };
+  if (product === "hotel") {
+    return legs.length === 0 ? { ok: true, ris: [] } : { ok: false, error: "incomplete_legs" };
+  }
+  const legCount = Number(body?.legCount);
+  if (!Number.isInteger(legCount) || legCount < 1 || legCount > MAX_LEGS || legs.length !== legCount) {
+    return { ok: false, error: "incomplete_legs" };
+  }
+  const ris: string[] = [];
+  for (const leg of legs) {
+    const ri = leg?.resultIndex;
+    if (typeof ri !== "string" || ri.trim() === "" || ri.length > MAX_RI_LENGTH) return { ok: false, error: "incomplete_legs" };
+    ris.push(ri);
+  }
+  return { ok: true, ris };
+}
+
+async function walletCheck(req: any, res: any, amount: number, ris: string[]) {
   try {
-    const amount = parseFloat(req.query.amount as string);
-    if (!amount || amount <= 0) {
+    if (!Number.isFinite(amount) || amount <= 0) {
       return res.status(400).json({ error: "Invalid amount" });
     }
 
@@ -93,10 +141,29 @@ router.get("/check", requireSBT, ...sbtBookerGuards, async (req: any, res: any) 
     // Demo users never reach TBO.
     if (req.user?.isDemoUser === true) return res.json({ sufficient: true, bookingAmount: amount, isDemo: true });
 
+    const bontonRis = ris.filter((ri) => isBontonResultIndex(ri));
+    let tboAmount = amount;
+    if (bontonRis.length) {
+      // Bonton float: what Bonton will take (its quoted purchase price, from our
+      // own offer record — never the browser's figure). Fail closed.
+      let need = 0;
+      for (const ri of bontonRis) {
+        const offer = await loadOffer(req, ri);
+        if (!offer) return res.json({ sufficient: false, reason: "low_balance", bookingAmount: amount });
+        need += Number(offer.quotedPurpr ?? offer.purpr) || 0;
+      }
+      const float = await supplierBalance("BONTON", { fresh: true });
+      if (float == null || float - supplierBuffer("BONTON") < need) {
+        return res.json({ sufficient: false, reason: "low_balance", bookingAmount: amount });
+      }
+      if (bontonRis.length === ris.length) return res.json({ sufficient: true, bookingAmount: amount });
+      tboAmount = Math.max(0, amount - need);
+    }
+
     // TBO agency balance — Plumtrips' own deposit with the supplier.
     const balanceRes = (await getAgencyBalance()) as any;
     const cashBalance: number = balanceRes?.CashBalance ?? 0;
-    if (cashBalance < amount) {
+    if (cashBalance < tboAmount) {
       return res.json({ sufficient: false, reason: "low_balance", bookingAmount: amount });
     }
 
@@ -105,6 +172,17 @@ router.get("/check", requireSBT, ...sbtBookerGuards, async (req: any, res: any) 
     console.error("[SBT Wallet Check]", err.message);
     res.status(500).json({ error: err.message });
   }
+}
+
+router.post("/check", requireSBT, ...sbtBookerGuards, async (req: any, res: any) => {
+  const legs = checkLegsFromBody(req.body);
+  if ("error" in legs) return res.status(400).json({ error: legs.error });
+  return walletCheck(req, res, Number(req.body?.amount), legs.ris);
+});
+
+router.get("/check", requireSBT, ...sbtBookerGuards, async (req: any, res: any) => {
+  if (req.query.ri !== undefined) return res.status(400).json({ error: "legs_in_body" });
+  return walletCheck(req, res, parseFloat(req.query.amount as string), []);
 });
 
 // GET /api/sbt/wallet/summary

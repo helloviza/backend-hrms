@@ -334,7 +334,7 @@ export interface FlightPrice {
   addOnBreakdown: { seat: number; meal: number; baggage: number };
   // One entry per quote (leg): what it covers, its selling fare, and its TBO
   // session (search time + TraceIds) for the checkout's expiry check.
-  legs: Array<{ resultIndexes: string[]; sellingFare: number; searchedAt?: Date | null; traceIds?: string[] }>;
+  legs: Array<{ resultIndexes: string[]; sellingFare: number; netFare?: number; searchedAt?: Date | null; traceIds?: string[]; ttlMs?: number; provider?: "TBO" | "BONTON"; bontonOfferKey?: string }>;
   // The margin the quotes recorded (null for a quote taken before margins were recorded).
   margin: PaymentMargin | null;
 }
@@ -401,7 +401,14 @@ export async function priceFlight(
     if (q.isMultiCity === true) isMultiCity = true;
     legs.push({
       resultIndexes: ((q.resultIndexes || []) as string[]).map(String), sellingFare: Number(q.sellingFare),
+      // What the supplier takes from our balance for this leg (the checkout balance checks).
+      netFare: Number(q.serverNetFare) || 0,
       searchedAt: q.searchedAt ? new Date(q.searchedAt) : null, traceIds: ((q.traceIds || []) as string[]).map(String),
+      // A Bonton leg: its own session length (never looked up by TBO TraceId).
+      ...(q.provider === "BONTON" ? {
+        provider: "BONTON" as const, bontonOfferKey: String(q.bontonOfferKey || ""),
+        ttlMs: Number(q.sessionTtlMs) > 0 ? Number(q.sessionTtlMs) : 15 * 60 * 1000,
+      } : {}),
     });
     for (const ri of (q.resultIndexes || []) as string[]) if (ri) resultIndexes.add(String(ri));
   }

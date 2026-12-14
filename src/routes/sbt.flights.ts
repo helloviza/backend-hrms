@@ -116,6 +116,17 @@ import { tboCancelGuard, confirmExternalRefund, externalRefundCalc, ALREADY_CANC
 import { flightExpectedRefund } from "../services/sbtRefundExpected.js";
 import SBTFlightRefund from "../models/SBTFlightRefund.js";
 import { searchedAtOfAny, sessionAgeMs } from "../services/sbtSessionAge.js";
+import { isBontonResultIndex } from "../services/bonton/bontonShape.js";
+import { bontonCancelPreview, bontonCancelHandler } from "../services/bonton/bontonCancel.js";
+import {
+  bontonFareQuoteHandler, bontonFareRuleHandler, bontonSsrHandler, mergeIntoOneWay, bontonTraceId,
+} from "../services/bonton/bontonRoutes.js";
+import { bontonEnabledFor } from "../services/bonton/bontonSwitch.js";
+import { searchBontonOneWay } from "../services/bonton/bontonFlights.js";
+import {
+  searchBalances, gateList, gateResults, noneDropped, sellingPriceOf, balanceFlightLists, bontonPgByResultIndex,
+  addPgToSelling, bontonGraceMs, withinGrace, logSearchMix, type SearchBalances,
+} from "../services/sbtFlightBalancer.js";
 
 const router = express.Router();
 
@@ -501,6 +512,13 @@ async function searchOneWayLegs(payloads: OneWayPayload[]): Promise<OneWayLeg[]>
 export const APP_UPDATED_MESSAGE =
   "Plumbox has been updated. Please reload this page (press F5 or Ctrl+R) and search again.";
 
+/** The lists of flights in a search Results node (for the search log line). */
+function resultLists(results: unknown): any[][] {
+  if (!Array.isArray(results)) return [];
+  if (results.every((r) => Array.isArray(r))) return results as any[][];
+  return [results as any[]];
+}
+
 /** Results shaped [[outbound…], [return…]] — TBO's split (domestic) return. */
 const isSplitReturnResults = (results: unknown) =>
   Array.isArray(results) && results.length >= 2 && Array.isArray(results[0]) && Array.isArray(results[1]);
@@ -526,7 +544,12 @@ router.post("/search-multi-city", requireSBT, requireFlightAccess, async (req: a
       cabinClass: leg.FlightCabinClass ?? leg.cabinClass,
     }));
 
+    const mcBalances = searchBalances(false);
     const legResults = await searchOneWayLegs(tboPayloads);
+    // Fares our TBO balance can't cover are dropped (unreadable balance: all kept).
+    const mcBal = await mcBalances;
+    const mcDropped = noneDropped();
+    for (const r of legResults) r.results = gateList(r.results, mcBal, mcDropped);
 
     // Multi-city is Travel Desk only for self-service: remember these traces so
     // a booking on them is recognised without trusting the browser.
@@ -536,6 +559,8 @@ router.post("/search-multi-city", requireSBT, requireFlightAccess, async (req: a
     // FareQuote will charge: this workspace's percent, domestic or international
     // by each result's own route (services/sbtMargin.ts).
     const mcMargins = await flightRouteMargins(req.workspaceObjectId);
+    logSearchMix({ journey: "MULTI_CITY_LEGS", route: tboPayloads.map((p: any) => `${p.origin}-${p.destination}`).join(","),
+      lists: legResults.map((r) => r.results), dropped: mcDropped, bontonOn: false }, sellingPriceOf(mcMargins));
     const mcLegs = legResults.map((r) => ({ ...r, results: sellingFlightResults(r.results, mcMargins) }));
     res.json({ legs: mcLegs });
   } catch (err: any) {
@@ -615,7 +640,10 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
     }
 
     if (JourneyType === 3 || JourneyType === "3") {
+      const mcBalances = searchBalances(false);
       const result: any = await searchMultiCity({ segments, adults: rest.adults, children: rest.children, infants: rest.infants });
+      const mcDropped = noneDropped();
+      if (result?.Response?.Results) result.Response.Results = gateResults(result.Response.Results, await mcBalances, mcDropped);
       const mcStatus = result?.Response?.ResponseStatus ?? result?.Response?.Status;
       if (mcStatus !== undefined && mcStatus !== 1) {
         const errMsg = result?.Response?.Error?.ErrorMessage || "Unknown error";
@@ -626,7 +654,10 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
           tboStatus: mcStatus,
         });
       }
-      return res.json(sellingFlightResults(result, await flightRouteMargins(req.workspaceObjectId)));
+      const mcMargins = await flightRouteMargins(req.workspaceObjectId);
+      logSearchMix({ journey: "MULTI_CITY", route: (Array.isArray(segments) ? segments : []).map((s: any) => `${s?.Origin ?? s?.origin}-${s?.Destination ?? s?.destination}`).join(","),
+        lists: resultLists(result?.Response?.Results), dropped: mcDropped, bontonOn: false }, sellingPriceOf(mcMargins));
+      return res.json(sellingFlightResults(result, mcMargins));
     }
     const jt = Number(JourneyType) || 1;
     // JT=4 (AdvanceSearch): don't force Sources — let TBO return all results,
@@ -664,17 +695,49 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
       const outboundLeg = leg(rest.origin, rest.destination, rest.departDate);
       const returnLeg = leg(rest.destination, rest.origin, rest.returnDate);
       if (domesticReturn()) {
+        // Bonton (when on for this workspace): one one-way search per
+        // direction too, in parallel with TBO's, balanced into the same lists
+        // (services/sbtFlightBalancer.ts). Bonton gets bontonGraceMs() once
+        // TBO has answered; after that TBO's results go out alone.
+        const bontonOn = await bontonEnabledFor(req);
+        const pax = { adults: rest.adults, children: rest.children, infants: rest.infants, cabinClass: rest.cabinClass };
+        const bontonLegs: Promise<any[][]> = bontonOn
+          ? Promise.all([
+              searchBontonOneWay(req, { origin: rest.origin, destination: rest.destination, departDate: rest.departDate, ...pax }),
+              searchBontonOneWay(req, { origin: rest.destination, destination: rest.origin, departDate: rest.returnDate, ...pax }),
+            ])
+          : Promise.resolve([[], []]);
+        const balances = searchBalances(bontonOn);
         const [ob, ib] = await searchOneWayLegs([outboundLeg, returnLeg]);
-        if (!ob.traceId && !ib.traceId) {
+        const late = bontonOn ? await withinGrace(bontonLegs, bontonGraceMs(), [[], []] as any[][]) : { value: [[], []] as any[][], timedOut: false };
+        const bal: SearchBalances = await balances;
+        const dropped = noneDropped();
+        const [bOb, bIb] = late.value.map((l) => gateList(l, bal, dropped));
+        const tOb = gateList(ob.results, bal, dropped);
+        const tIb = gateList(ib.results, bal, dropped);
+        if (!ob.traceId && !ib.traceId && !bOb.length && !bIb.length) {
           sbtLogger.error("Round-trip one-way searches failed", { obError: ob.error, ibError: ib.error });
           return res.status(502).json({ error: "Flight search failed. Please try different dates or contact Plumtrips support." });
         }
-        return res.json(sellingFlightResults({ Response: {
-          ResponseStatus: 1, TraceId: ob.traceId, ReturnTraceId: ib.traceId,
-          Results: [ob.results, ib.results],
+        const priceOf = sellingPriceOf(routeMargins);
+        const mOb = balanceFlightLists(tOb, bOb, priceOf);
+        const mIb = balanceFlightLists(tIb, bIb, priceOf);
+        logSearchMix({
+          journey: "RETURN_SPLIT", route: `${rest.origin}-${rest.destination}`, lists: [mOb.list, mIb.list],
+          replaced: mOb.replaced + mIb.replaced, tboKept: mOb.tboKept + mIb.tboKept, dropped, bontonOn, bontonTimedOut: late.timedOut,
+        }, priceOf);
+        const pg = bontonPgByResultIndex([bOb, bIb]);
+        return res.json(addPgToSelling(sellingFlightResults({ Response: {
+          ResponseStatus: 1,
+          // Each direction keeps its own trace id. A made-up one only for a
+          // direction that Bonton alone answered (switch off: exactly TBO's).
+          TraceId: ob.traceId || (bOb.length ? bontonTraceId() : ob.traceId),
+          ReturnTraceId: ib.traceId || (bIb.length ? bontonTraceId() : ib.traceId),
+          Results: [mOb.list, mIb.list],
           ...(ob.error || ib.error ? { LegErrors: [ob.error || "", ib.error || ""] } : {}),
-        } }, routeMargins));
+        } }, routeMargins), pg));
       }
+      const rtBalances = searchBalances(false);
       const rt: any = await searchFlights(tboSearchPayload);
       if (isSplitReturnResults(rt?.Response?.Results)) {
         const ib = await searchOneWayLeg(returnLeg);
@@ -682,16 +745,63 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
         rt.Response.ReturnTraceId = ib.traceId;
         if (ib.error) rt.Response.LegErrors = ["", ib.error];
       }
+      const rtDropped = noneDropped();
+      if (rt?.Response?.Results) rt.Response.Results = gateResults(rt.Response.Results, await rtBalances, rtDropped);
       const rtStatus = rt?.Response?.ResponseStatus ?? rt?.Response?.Status;
       const rtHasResults = Array.isArray(rt?.Response?.Results) && rt.Response.Results.length > 0;
       if (rtStatus !== undefined && rtStatus !== 1 && !rtHasResults) {
         sbtLogger.error("TBO search failed", { errCode: rt?.Response?.Error?.ErrorCode ?? "unknown", errMsg: rt?.Response?.Error?.ErrorMessage });
         return res.status(502).json({ error: "Flight search failed. Please try different dates or contact Plumtrips support.", tboStatus: rtStatus });
       }
+      logSearchMix({ journey: "RETURN", route: `${rest.origin}-${rest.destination}`, lists: resultLists(rt?.Response?.Results),
+        dropped: rtDropped, bontonOn: false }, sellingPriceOf(routeMargins));
       return res.json(sellingFlightResults(rt, routeMargins));
     }
 
-    const result: any = await searchFlights(tboSearchPayload);
+    // Bonton one-way (when on for this workspace), in parallel with TBO's.
+    // Reissue searches, Advance Search and Special Return stay TBO-only.
+    const isReissueSearch = tboSearchPayload.SearchType != null;
+    const bontonOn = jt === 1 && !isReissueSearch && await bontonEnabledFor(req);
+    const bontonOneWay: Promise<any[]> = bontonOn
+      ? searchBontonOneWay(req, {
+          origin: rest.origin, destination: rest.destination, departDate: rest.departDate,
+          adults: rest.adults, children: rest.children, infants: rest.infants, cabinClass: rest.cabinClass,
+        })
+      : Promise.resolve([]);
+    // Balance gating (services/sbtFlightBalancer.ts); never on a reissue search
+    // (its fares are differences, not what TBO takes from our balance).
+    const balances: Promise<SearchBalances> = isReissueSearch ? Promise.resolve({ tbo: null, bonton: null }) : searchBalances(bontonOn);
+    let result: any;
+    let tboErr: unknown = null;
+    try {
+      result = await searchFlights(tboSearchPayload);
+    } catch (err) {
+      if (!bontonOn) throw err;
+      tboErr = err;
+    }
+    // Bonton gets bontonGraceMs() once TBO has answered; then TBO's results go out alone.
+    const late = bontonOn ? await withinGrace(bontonOneWay, bontonGraceMs(), [] as any[]) : { value: [] as any[], timedOut: false };
+    const bal = await balances;
+    const dropped = noneDropped();
+    const bontonResults = gateList(late.value, bal, dropped);
+    if (tboErr) {
+      // TBO down: Bonton's results alone, if it has any.
+      if (!bontonResults.length) throw tboErr;
+      sbtLogger.warn("TBO search failed — Bonton results only", { error: (tboErr as Error)?.message });
+      result = { Response: {} };
+    }
+    if (result?.Response?.Results) result.Response.Results = gateResults(result.Response.Results, bal, dropped);
+    const margins = await flightRouteMargins(req.workspaceObjectId);
+    const priceOf = sellingPriceOf(margins);
+    const merged = mergeIntoOneWay(result, bontonResults, priceOf);
+    const pg = bontonPgByResultIndex([bontonResults]);
+    if (!isReissueSearch) {
+      logSearchMix({
+        journey: jt === 1 ? "ONE_WAY" : `JT${jt}`, route: `${rest.origin}-${rest.destination}`,
+        lists: resultLists(result?.Response?.Results), replaced: merged.replaced, tboKept: merged.tboKept,
+        dropped, bontonOn, bontonTimedOut: late.timedOut,
+      }, priceOf);
+    }
 
     // Temporary logging for Advance Search debugging
     if (jt === 4) {
@@ -714,11 +824,10 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
       const hasResults = Array.isArray(result?.Response?.Results) && result.Response.Results.length > 0;
       if (hasResults) {
         sbtLogger.warn("TBO search returned results with non-success status", { tboStatus });
-        return res.json(sellingFlightResults(result, await flightRouteMargins(req.workspaceObjectId)));
+        return res.json(addPgToSelling(sellingFlightResults(result, margins), pg));
       }
       const errMsg = result?.Response?.Error?.ErrorMessage || "Unknown error";
       const errCode = result?.Response?.Error?.ErrorCode ?? "unknown";
-      const isReissueSearch = tboSearchPayload.SearchType != null;
       sbtLogger.error("TBO search failed", { errCode, errMsg, isReissueSearch });
       const userMsg = isReissueSearch
         ? "Unable to find alternative flights for this booking. Please try different dates or contact Plumtrips support."
@@ -732,7 +841,7 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
     // Customer-facing: selling price only — no net, commission or margin fields
     // (services/sbtQuote.ts). The net is read again by /farequote and stored.
     // The workspace's percent, domestic or international by each result's route.
-    res.json(sellingFlightResults(result, await flightRouteMargins(req.workspaceObjectId)));
+    res.json(addPgToSelling(sellingFlightResults(result, margins), pg));
     return;
   } catch (err: any) {
     sbtLogger.error("Flight search failed", { userId: req.user?.id, error: err.message });
@@ -796,6 +905,8 @@ router.post("/special-return-check", requireSBT, requireFlightAccess, async (req
 // POST /api/sbt/flights/farequote
 router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) => {
   try {
+    // A Bonton result (second supplier, services/bonton/): quoted by Bonton.
+    if (isBontonResultIndex(req.body?.ResultIndex)) return await bontonFareQuoteHandler(req, res);
     if (process.env.TBO_ENV === "mock") {
       return res.json({
         Response: {
@@ -874,6 +985,8 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
           // LCC (ticket-lcc) or GDS (Book → Ticket): a round trip's return leg is booked by this.
           ...(typeof fareResults?.IsLCC === "boolean" ? { isLCC: fareResults.IsLCC } : {}),
           ...(fqSearchedAt ? { searchedAt: fqSearchedAt } : {}),
+          // The supplier, recorded on every quote (Bonton quotes: services/bonton/bontonRoutes.ts).
+          provider: "TBO",
         });
       } catch (qErr: any) {
         // Booking needs this quote (the net lives only here): no quote, no fare.
@@ -909,6 +1022,9 @@ router.post("/farequote", requireAuth, requireSBT, async (req: any, res: any) =>
 // POST /api/sbt/flights/price-rbd
 router.post("/price-rbd", requireAuth, requireSBT, async (req: any, res: any) => {
   try {
+    if ((req.body?.AirSearchResult || []).some((r: any) => isBontonResultIndex(r?.ResultIndex))) {
+      return res.status(400).json({ error: "Fare re-pricing is not available for this flight.", code: "NOT_AVAILABLE" });
+    }
     const segments = req.body?.AirSearchResult?.[0]?.Segments ?? [];
     const fareClasses = segments.flat().map((s: any) => s?.Airline?.FareClass);
     const result = await getPriceRBD(req.body);
@@ -928,6 +1044,7 @@ router.post("/price-rbd", requireAuth, requireSBT, async (req: any, res: any) =>
 // POST /api/sbt/flights/farerule
 router.post("/farerule", requireAuth, requireSBT, async (req: any, res: any) => {
   try {
+    if (isBontonResultIndex(req.body?.ResultIndex)) return await bontonFareRuleHandler(req, res);
     if (process.env.TBO_ENV === "mock") {
       return res.json({
         Response: {
@@ -960,8 +1077,18 @@ router.post("/farerule", requireAuth, requireSBT, async (req: any, res: any) => 
   }
 });
 
+/** A Bonton fare is booked through checkout only (services/bonton/bontonFulfil.ts):
+ *  the staff direct TBO routes refuse it before any payment is claimed. */
+function refuseBontonDirect(req: any, res: any, next: any) {
+  const b = req.body || {};
+  if (isBontonResultIndex(b.ResultIndex) || isBontonResultIndex(b.returnResultIndex)) {
+    return res.status(400).json({ error: "Please book this flight through checkout.", code: "CHECKOUT_REQUIRED" });
+  }
+  next();
+}
+
 // POST /api/sbt/flights/book
-router.post("/book", requireSBT, requireFlightAccess, ...sbtBookerGuards, requireSBTStaffDirect, paymentGate("flight-book"), async (req: any, res: any) => {
+router.post("/book", requireSBT, requireFlightAccess, ...sbtBookerGuards, requireSBTStaffDirect, refuseBontonDirect, paymentGate("flight-book"), async (req: any, res: any) => {
   try {
     if (isDirectSplitReturn(req.body)) return res.status(400).json(RETURN_USE_CHECKOUT_BODY);
     if (await maybeRouteToDemoSimulator(req, res, "flight-book")) return;
@@ -1174,6 +1301,7 @@ router.get("/booking/:id", requireAuth, requireSBT, async (req: any, res: any) =
 // POST /api/sbt/flights/ssr
 router.post("/ssr", requireSBT, async (req: any, res: any) => {
   try {
+    if (isBontonResultIndex(req.body?.ResultIndex)) return await bontonSsrHandler(req, res);
     // Multi-city flights have no SSR support per TBO
     if (Number(req.body?.JourneyType) === 3) {
       return res.json({
@@ -1204,7 +1332,7 @@ router.post("/ssr", requireSBT, async (req: any, res: any) => {
 });
 
 // POST /api/sbt/flights/ticket-lcc
-router.post("/ticket-lcc", requireAuth, requireSBT, requireFlightAccess, ...sbtBookerGuards, requireSBTStaffDirect, paymentGate("flight-ticket-lcc"), async (req: any, res: any) => {
+router.post("/ticket-lcc", requireAuth, requireSBT, requireFlightAccess, ...sbtBookerGuards, requireSBTStaffDirect, refuseBontonDirect, paymentGate("flight-ticket-lcc"), async (req: any, res: any) => {
   try {
     // A split round trip is booked through checkout only (both legs, own PNRs).
     if (isDirectSplitReturn(req.body)) return res.status(400).json(RETURN_USE_CHECKOUT_BODY);
@@ -1769,6 +1897,11 @@ router.post("/release", requireAuth, requireSBT, async (req: any, res: any) => {
   try {
     if (await maybeRouteToDemoSimulator(req, res, "flight-release")) return;
     const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+    // A Bonton booking is never released at TBO.
+    if (body?.BookingId != null && String(body.BookingId) !== ""
+      && await SBTBooking.exists({ bookingId: String(body.BookingId), provider: "BONTON" })) {
+      return res.status(409).json({ error: "This booking can't be released here. Please contact the travel desk.", code: "TRAVEL_DESK" });
+    }
     const result = await releasePNR(body);
     res.json(stripFlightBookingFares(result));
   } catch (err: any) {
@@ -1986,7 +2119,8 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
     // One-way / return: legAmount is the fares it ticketed + add-ons kept, and
     // coveredResultIndexes names those fares (never the whole checkout).
     const fulfilCtx = (req as any).sbtFulfil as
-      | { legAmount?: number; multiCityGroupId?: string; legIndex?: number; legCount?: number; coveredResultIndexes?: string[]; tripType?: string }
+      | { legAmount?: number; multiCityGroupId?: string; legIndex?: number; legCount?: number; coveredResultIndexes?: string[]; tripType?: string;
+          provider?: "BONTON"; bonton?: Record<string, any> }
       | undefined;
     const chargedAmount = payFacts
       ? (typeof fulfilCtx?.legAmount === "number" ? fulfilCtx.legAmount : payFacts.amount)
@@ -2080,6 +2214,12 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       createdByDemoUser: req.user?.isDemoUser === true,
       // TEST booking: from the server's payment row only (services/houseSbt.ts).
       ...(payFacts?.isTest === true ? { isTest: true, testSimulated: true } : {}),
+      // Booked with Bonton (second supplier): set by server fulfilment only, never
+      // from a request body. Keeps it out of TBO cancel / sync / reissue.
+      ...(fulfilCtx?.provider === "BONTON" ? {
+        provider: "BONTON",
+        bonton: { ...(fulfilCtx.bonton || {}), sync: { nextCheckAt: new Date(Date.now() + 5 * 60 * 1000), errorCount: 0 } },
+      } : { provider: "TBO" }),
       raw: (() => {
         const r = saveRaw as any;
         if (!r || typeof r !== 'object') return r;
@@ -2444,6 +2584,8 @@ router.get("/bookings/:id/cancel-preview", requireAuth, requireSBT, async (req: 
     const booking = await SBTBooking.findOne({ _id: req.params.id, userId }).lean();
     if (!booking) return res.status(404).json({ error: "Booking not found" });
     if (booking.status === "CANCELLED") return res.status(400).json({ error: "Already cancelled" });
+    // Bonton booking: cancelled through a Bonton amendment quote (services/bonton/bontonCancel.ts).
+    if ((booking as any).provider === "BONTON") return res.json(await bontonCancelPreview(booking as any));
     // A passenger / leg already cancelled with the airline outside Plumbox:
     // the rest is not cancelled online (services/sbtFlightTboSync.ts).
     if ((booking as any).externalCancellation?.state === "PARTIAL") {
@@ -2489,6 +2631,8 @@ router.post("/bookings/:id/cancel", requireSBT, async (req: any, res: any) => {
     const doc = await SBTBooking.findOne({ _id: req.params.id, userId });
     if (!doc) return res.status(404).json({ error: "Booking not found" });
     if (doc.status === "CANCELLED") return res.status(400).json({ error: "Already cancelled" });
+    // Bonton booking: never TBO — a Bonton amendment (quote → accept → refund once).
+    if ((doc as any).provider === "BONTON") return await bontonCancelHandler(req, res, doc.toObject(), customerFlightBooking);
 
     const totalFare = doc.totalFare || 0;
 
@@ -2758,6 +2902,19 @@ router.post("/admin/flight-refunds/:id/confirm", requirePlatformAdmin, async (re
 });
 
 // ─── Re-Issuance (Reschedule) ────────────────────────────────────────────────
+
+// A Bonton booking is never reissued at TBO: date changes go to the travel desk.
+router.all(/^\/bookings\/([^/]+)\/(reissue|manual-reissue)/, async (req: any, res: any, next: any) => {
+  try {
+    const id = String(req.params?.[0] || "");
+    if (mongoose.Types.ObjectId.isValid(id) && await SBTBooking.exists({ _id: id, provider: "BONTON" })) {
+      return res.status(409).json({ error: "Date changes for this booking are handled by the travel desk. Please contact Plumtrips support.", code: "TRAVEL_DESK" });
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/sbt/flights/bookings/:id/reissue-charges — preview reissue charges from stored MiniFareRules
 router.get("/bookings/:id/reissue-charges", requireAuth, async (req: any, res: any) => {
@@ -3461,6 +3618,8 @@ router.post("/bookings/:id/reissue", requireAuth, requireSBT, requireFlightAcces
       reissuedFromBookingId: doc._id,
       isReissued: false,
       originalPNR,
+      // Reissued at TBO (a Bonton booking is never reissued here).
+      provider: "TBO",
       raw: reissueResult,
       bookedAt: new Date(),
     };

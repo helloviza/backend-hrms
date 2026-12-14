@@ -420,7 +420,7 @@ const RULES_REFETCH_MS = 24 * 3600 * 1000;
 
 function canAskSupplier(b: AnyObj): boolean {
   const id = Number(b?.bookingId);
-  return Number.isFinite(id) && id > 0 && b?.ticketingStatus === "TICKETED"
+  return Number.isFinite(id) && id > 0 && b?.ticketingStatus === "TICKETED" && b?.provider !== "BONTON"
     && b?.isDemo !== true && b?.isTest !== true && b?.testSimulated !== true;
 }
 
@@ -725,7 +725,7 @@ export async function settleFlightCancellation(
   opts: { statusFn?: (changeRequestId: number) => Promise<AnyObj>; actorUserId?: string } = {},
 ): Promise<"SETTLED" | "PENDING" | "REJECTED" | "NEEDS_OPS" | "SKIPPED"> {
   const doc = (await SBTBooking.findById(bookingId).lean()) as AnyObj | null;
-  if (!doc || doc.cancellation?.refundStatus !== "PENDING") return "SKIPPED";
+  if (!doc || doc.cancellation?.refundStatus !== "PENDING" || doc.provider === "BONTON") return "SKIPPED";
   const statusFn = opts.statusFn ?? ((id: number) => getChangeRequestStatus({ ChangeRequestId: id }));
   const tickets: TicketSettlement[] = [];
   for (const t of (doc.cancellation.tickets ?? []) as TicketSettlement[]) {
@@ -760,7 +760,9 @@ export async function settleFlightCancellation(
 
 /** Sweep: every PENDING flight cancellation, oldest check first. */
 export async function sweepPendingFlightCancellations(limit = 50): Promise<Record<string, number>> {
-  const rows = (await SBTBooking.find({ "cancellation.refundStatus": "PENDING" })
+  // TBO change requests only: a Bonton cancellation settles from Bonton's
+  // amendment (services/bonton/bontonCancel.ts).
+  const rows = (await SBTBooking.find({ "cancellation.refundStatus": "PENDING", provider: { $ne: "BONTON" } })
     .sort({ "cancellation.lastCheckedAt": 1 }).limit(limit).select("_id").lean()) as AnyObj[];
   const tally: Record<string, number> = {};
   for (const r of rows) {

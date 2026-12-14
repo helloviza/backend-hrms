@@ -162,17 +162,32 @@ export async function hotelBookingCodeOpen(bookingCode: unknown, now = Date.now(
 }
 
 /** Checkout, flights: every leg's quote must still be inside its TraceId's
- *  session. Each leg carries its own TraceId (a round trip has two). */
+ *  session. Each leg carries its own TraceId (a round trip has two). A leg
+ *  from another supplier (Bonton) carries its own search time and its own
+ *  session length (ttlMs); it is never looked up by TBO TraceId. */
 export async function flightLegsExpired(
-  legs: Array<{ searchedAt?: Date | string | null; traceIds?: string[] }>,
+  legs: Array<{ searchedAt?: Date | string | null; traceIds?: string[]; ttlMs?: number }>,
   now = Date.now(),
 ): Promise<boolean> {
   if (!legs.length) return true;
   for (const leg of legs) {
-    const at = leg.searchedAt || (await searchedAtOfAny("FLIGHT", leg.traceIds || []));
-    if (sessionExpired(at, FLIGHT_SESSION_TTL_MS, now)) return true;
+    const own = typeof leg.ttlMs === "number" && leg.ttlMs > 0;
+    const at = leg.searchedAt || (own ? null : await searchedAtOfAny("FLIGHT", leg.traceIds || []));
+    if (sessionExpired(at, own ? leg.ttlMs! : FLIGHT_SESSION_TTL_MS, now)) return true;
   }
   return false;
+}
+
+/**
+ * The age to report to the browser for a session whose real length is ttlMs:
+ * the browser counts down FLIGHT_SESSION_TTL_MS (frontend lib/sbtSession.ts),
+ * so this shifts the age to make that countdown end when this session does.
+ * null when the start is unknown (the browser then treats it as expired).
+ */
+export function browserSessionAgeMs(searchedAt: Date | null | undefined, ttlMs: number, now = Date.now()): number | null {
+  const age = sessionAgeMs(searchedAt, now);
+  if (age == null) return null;
+  return Math.max(0, age + FLIGHT_SESSION_TTL_MS - ttlMs);
 }
 
 /** Checkout, hotels: the quote's search time, else the BookingCode's. */
