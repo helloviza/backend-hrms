@@ -149,13 +149,59 @@ describe("documented path alternatives", () => {
     expect(apiCalls().map((c) => c.url.replace(/^.*\/api/, ""))).toEqual(["/flightapi/ssr-meal-baggage", "/flightapi/ssr"]);
   });
 
-  it("wallet balance (admin only) reads a number", async () => {
-    on("/flightapi/wallet/balance", { json: ok({ balance: 125000.5, currency: "INR" }) });
+  const walletReply = { json: ok({ balance: 125000.5, symbol: "₹", short_code: "INR" }) };
+  const notOnHost = "API endpoint not available on this host";
+  const paths = () => apiCalls().map((c) => c.url.replace(/^.*\/api/, ""));
+  const WALLET = "/flightapi/getWalletBalance";
+  const WALLET_DOCS = "/flightapi/wallet/balance";
+
+  it("wallet balance: the Postman path first, one call, a number", async () => {
+    on(WALLET, walletReply);
     expect(await bontonWalletBalance()).toEqual({ balance: 125000.5, currency: "INR" });
+    expect(paths()).toEqual([WALLET]);
+  });
+
+  it.each([
+    ["with ErrorCode AUTH008", fail("AUTH008", notOnHost)],
+    ["with the message only", { success: false, message: notOnHost }],
+  ])("403 not on this host (%s) → the other path", async (_n, json) => {
+    on(WALLET, { status: 403, json });
+    on(WALLET_DOCS, walletReply);
+    expect((await bontonWalletBalance()).balance).toBe(125000.5);
+    expect(paths()).toEqual([WALLET, WALLET_DOCS]);
+    expect(tokenCalls()).toHaveLength(1);
+  });
+
+  it("every path refused: AUTH008 with Bonton's message, also when the last one is a 404", async () => {
+    on(WALLET, { status: 403, json: { success: false, message: notOnHost } });
+    await expect(bontonWalletBalance()).rejects.toMatchObject({ code: "AUTH008", httpStatus: 403, message: notOnHost });
+    expect(paths()).toEqual([WALLET, WALLET_DOCS]);
+  });
+
+  it("any other 403 (IP, account) is not a path problem: no second path", async () => {
+    on(WALLET, { status: 403, json: { success: false, message: "IP address not allowed" } });
+    on(WALLET_DOCS, walletReply);
+    await expect(bontonWalletBalance()).rejects.toMatchObject({ code: "HTTP_403", message: "IP address not allowed" });
+    expect(paths()).toEqual([WALLET]);
+  });
+
+  it("first path refused, then an expired token on the second: a new token, both tried again", async () => {
+    let n = 0;
+    on(WALLET, { status: 403, json: fail("AUTH008", notOnHost) });
+    on(WALLET_DOCS, () => (++n === 1 ? { status: 401, json: fail("AUTH003") } : walletReply));
+    expect((await bontonWalletBalance()).balance).toBe(125000.5);
+    expect(tokenCalls()).toHaveLength(2);
   });
 });
 
 describe("writes", () => {
+  it("book refused with AUTH008: one call, no other path", async () => {
+    on("/flightapi/book", { status: 403, json: fail("AUTH008", "API endpoint not available on this host") });
+    await expect(bontonBook({ dId: "FX-DETAIL-0001", pax: [], gstad: "", gstcno: "", gstcn: "", gstno: "", gste: "", isg: false, email: "a@b.co", cno: "9000000000", cc: "+91" }))
+      .rejects.toMatchObject({ code: "AUTH008" });
+    expect(apiCalls()).toHaveLength(1);
+  });
+
   it("book: async header, no retry on a timeout or network failure", async () => {
     on("/flightapi/book", () => { throw Object.assign(new Error("socket hang up"), { name: "TypeError" }); });
     await expect(bontonBook({ dId: "FX-DETAIL-0001", pax: [], gstad: "", gstcno: "", gstcn: "", gstno: "", gste: "", isg: false, email: "a@b.co", cno: "9000000000", cc: "+91" }))

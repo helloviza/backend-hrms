@@ -154,7 +154,7 @@ function bontonHappy() {
     ].join("\n"))) }),
     "/flightapi/fare-quote": () => ({ json: ok(QUOTE) }),
     "/flightapi/ssr-meal-baggage": () => ({ json: ok(MEALS) }),
-    "/flightapi/wallet/balance": () => ({ json: ok({ balance: 500000, currency: "INR" }) }),
+    "/flightapi/getWalletBalance": () => ({ json: ok({ balance: 500000, currency: "INR" }) }),
     "/flightapi/book": () => ({ json: ok({ status: true, code: "FX-BOOK-CODE", reason: "", ispf: false }) }),
     "/flightapi/retrieve": () => ({ json: retrieved(bookingStatus) }),
   };
@@ -515,7 +515,7 @@ describe("checkout and booking", () => {
   it("our float with Bonton too low: refused before money, the balance never shown", async () => {
     const q = await quoteBonton(WHO.employee);
     // The float drops after the search (a search hides fares the float can't cover).
-    handlers["/flightapi/wallet/balance"] = () => ({ json: ok({ balance: 1000, currency: "INR" }) });
+    handlers["/flightapi/getWalletBalance"] = () => ({ json: ok({ balance: 1000, currency: "INR" }) });
     const r = await checkout(WHO.employee, q);
     expect(r.status).toBe(503);
     expect(JSON.stringify(r.body)).not.toMatch(/1000|bonton|balance/i);
@@ -856,14 +856,14 @@ describe("balancer 2 — supplier balances gate the search, the checkout and the
   };
 
   it("Bonton float below a fare's net: that Bonton fare is dropped; no balance in the reply", async () => {
-    handlers["/flightapi/wallet/balance"] = () => ({ json: ok({ balance: 3000, currency: "INR" }) });
+    handlers["/flightapi/getWalletBalance"] = () => ({ json: ok({ balance: 3000, currency: "INR" }) });
     const s = await search(WHO.employee);
     expect(ris(s)).toEqual(["OB"]);
     expect(JSON.stringify(s.body)).not.toMatch(/3000|balance/i);
   });
 
   it("Bonton float unreadable: Bonton fares dropped (fail closed)", async () => {
-    handlers["/flightapi/wallet/balance"] = () => ({ status: 500, json: fail("SYS001") });
+    handlers["/flightapi/getWalletBalance"] = () => ({ status: 500, json: fail("SYS001") });
     const s = await search(WHO.employee);
     expect(s.status).toBe(200);
     expect(ris(s)).toEqual(["OB"]);
@@ -890,7 +890,7 @@ describe("balancer 2 — supplier balances gate the search, the checkout and the
     await search(WHO.employee);
     await search(WHO.employee);
     expect(tboAuth.getAgencyBalance).toHaveBeenCalledTimes(1);
-    expect(callsTo("/flightapi/wallet/balance")).toHaveLength(1);
+    expect(callsTo("/flightapi/getWalletBalance")).toHaveLength(1);
   });
 
   it("switch off, no TBO credentials: no balance read at all", async () => {
@@ -906,10 +906,10 @@ describe("balancer 2 — supplier balances gate the search, the checkout and the
     const check = (amount: number) => postCheck(WHO.employee, { amount, product: "flight", legCount: 1, legs: [{ resultIndex: q.ri }] });
     const okRes = await check(6000);
     expect(okRes.body).toEqual({ sufficient: true, bookingAmount: 6000 });
-    handlers["/flightapi/wallet/balance"] = () => ({ json: ok({ balance: 3000, currency: "INR" }) });
+    handlers["/flightapi/getWalletBalance"] = () => ({ json: ok({ balance: 3000, currency: "INR" }) });
     const low = await check(6000);
     expect(low.body).toEqual({ sufficient: false, reason: "low_balance", bookingAmount: 6000 });
-    handlers["/flightapi/wallet/balance"] = () => ({ status: 500, json: fail("SYS001") });
+    handlers["/flightapi/getWalletBalance"] = () => ({ status: 500, json: fail("SYS001") });
     expect((await check(6000)).body.reason).toBe("low_balance");
     expect(tboAuth.getAgencyBalance).not.toHaveBeenCalled();
   });
@@ -1036,7 +1036,7 @@ describe("wallet check — fares in the POST body, every leg seen", () => {
     expect((await postCheck(WHO.employee, body)).body.reason).toBe("low_balance");
     // Bonton float too low: refused without asking TBO.
     tboAuth.getAgencyBalance.mockClear();
-    handlers["/flightapi/wallet/balance"] = () => ({ json: ok({ balance: 100, currency: "INR" }) });
+    handlers["/flightapi/getWalletBalance"] = () => ({ json: ok({ balance: 100, currency: "INR" }) });
     expect((await postCheck(WHO.employee, body)).body.reason).toBe("low_balance");
     expect(tboAuth.getAgencyBalance).not.toHaveBeenCalled();
   });

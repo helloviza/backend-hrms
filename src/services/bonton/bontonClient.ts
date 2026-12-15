@@ -29,12 +29,17 @@ type AnyObj = Record<string, any>;
 /* ───────────────────────── paths ─────────────────────────
  * Where Bonton's docs page and its Postman collection disagree, the Postman
  * request (the one Bonton's own collection executes) is used for the read
- * calls below, with the docs path as a fallback on HTTP 404:
+ * calls below, with the docs path as a fallback when the host does not serve
+ * the first one: HTTP 404, or AUTH008 (HTTP 403 "API endpoint not available on
+ * this host"). Every endpoint, token included, is on one host: production
+ * refused the docs' wallet path this way on 2026-12-15, seconds after issuing
+ * a token.
  *   fare rules   docs GET /flightapi/farerule        Postman POST /flightapi/fare-rules
  *   meal/bags    docs GET /flightapi/ssr             Postman POST /flightapi/ssr-meal-baggage
  *   seat map     docs POST /flightapi/seatmap        Postman POST /flightapi/ssr-seat
  *   wallet       docs GET /flightapi/wallet/balance  Postman GET /flightapi/getWalletBalance
- * Writes have one documented path each (docs and Postman agree). */
+ * Writes have one path each. Postman spells the amendment prefix AmendmentAPI,
+ * the docs amendmentapi: the docs spelling is used (not yet tried live). */
 export const BONTON_PATHS = {
   token: "/auth/v2/auth",
   search: "/flightapi/search",
@@ -43,7 +48,7 @@ export const BONTON_PATHS = {
   fareQuote: "/flightapi/fare-quote",
   ssrMealBaggage: ["/flightapi/ssr-meal-baggage", "/flightapi/ssr"],
   ssrSeat: ["/flightapi/ssr-seat", "/flightapi/seatmap"],
-  wallet: ["/flightapi/wallet/balance", "/flightapi/getWalletBalance"],
+  wallet: ["/flightapi/getWalletBalance", "/flightapi/wallet/balance"],
   book: "/flightapi/book",
   retrieve: (code: string) => `/flightapi/retrieve/${encodeURIComponent(code)}`,
   amendmentInitiate: (code: string) => `/amendmentapi/amendment-initiate/${encodeURIComponent(code)}`,
@@ -153,6 +158,14 @@ interface CallOpts {
 
 const AUTH_RETRY = new Set(["AUTH003", "AUTH004"]);
 
+/** The host does not serve this path: a plain 404, or AUTH008. Bonton's 403s
+ *  can come without an ErrorCode, so AUTH008 is also known by its message. Any
+ *  other 403 (IP, account, domain) is NOT a path problem: null. */
+function pathRefusal(status: number, errorCode: string, message: string): "AUTH008" | "HTTP_404" | null {
+  if (errorCode === "AUTH008" || (!errorCode && status === 403 && /not available on this host/i.test(message))) return "AUTH008";
+  return status === 404 && !errorCode ? "HTTP_404" : null;
+}
+
 /** One Bonton call, JSON in / JSON out. Retries once on an expired token. */
 async function call(opts: CallOpts): Promise<AnyObj> {
   const base = env("BONTON_FLIGHT_BASE_URL");
@@ -160,7 +173,7 @@ async function call(opts: CallOpts): Promise<AnyObj> {
   const paths = typeof opts.path === "string" ? [opts.path] : opts.path;
   for (let attempt = 0; attempt < 2; attempt++) {
     const tok = await bearer();
-    let lastNotFound: BontonError | null = null;
+    let refused: BontonError | null = null;
     for (const p of paths) {
       let res: Response;
       try {
@@ -184,13 +197,20 @@ async function call(opts: CallOpts): Promise<AnyObj> {
       }
       const body = await readJson(res);
       const errorCode = String(wrap(body, "errorCode") || "");
-      if (res.status === 404 && paths.length > 1 && !errorCode) {
-        lastNotFound = new BontonError(`Bonton ${opts.op}: HTTP 404`, { code: "HTTP_404", httpStatus: 404, op: opts.op });
+      const message = String(wrap(body, "message") || "");
+      const refusal = paths.length > 1 ? pathRefusal(res.status, errorCode, message) : null;
+      if (refusal) {
+        sbtLogger.warn("[bonton] path not served by this host", { op: opts.op, url: join(base, p), httpStatus: res.status, errorCode: refusal });
+        // When every path is refused, AUTH008 says more than a 404.
+        if (!refused || refusal === "AUTH008") {
+          refused = new BontonError(message || `Bonton ${opts.op}: HTTP ${res.status}`, { code: refusal, httpStatus: res.status, op: opts.op });
+        }
         continue; // the documented alternative path
       }
       if ((res.status === 401 || AUTH_RETRY.has(errorCode)) && attempt === 0) {
         sbtLogger.warn("[bonton] token rejected — issuing a new one", { op: opts.op, httpStatus: res.status, errorCode });
         clearBontonToken();
+        refused = null; // an earlier path's refusal must not stop the retry
         break; // outer loop: new token, same request once more
       }
       const success = wrap<boolean>(body, "success");
@@ -202,7 +222,7 @@ async function call(opts: CallOpts): Promise<AnyObj> {
       }
       return body;
     }
-    if (lastNotFound) throw lastNotFound;
+    if (refused) throw refused;
   }
   throw new BontonError(`Bonton ${opts.op}: token refused twice`, { code: "AUTH003", op: opts.op });
 }
