@@ -8,6 +8,7 @@ import { callerScope } from "../sbtPaymentGate.js";
 import {
   bontonSearch, bontonNext, newSearchStats, bontonFareQuote, bontonFareRules, bontonSsrMealBaggage,
 } from "./bontonClient.js";
+import { parseBontonFareRules } from "./bontonFareRules.js";
 import { isBontonError } from "./bontonErrors.js";
 import {
   tboResultOfFlight, usableFlight, tboQuoteResults, tboSsrOfMealBaggage,
@@ -180,14 +181,36 @@ export async function quoteBontonOffer(offer: AnyObj, resultIndex: string) {
   return { results: tboQuoteResults(d, resultIndex), dId: String(d.dId), ttlMs, flags, raw: d };
 }
 
-/** Fare rules as TBO's FareRule reply (the HTML text in FareRuleDetail). */
+// One ask at a time per fare (pop-up and review page may both want it).
+const rulesInFlight = new Map<string, Promise<{ html: string; rules: unknown[] }>>();
+
+async function readFareRules(offer: AnyObj): Promise<{ html: string; rules: unknown[] }> {
+  if (offer.fareRules?.rules?.length) return offer.fareRules;
+  let p = rulesInFlight.get(offer.key);
+  if (!p) {
+    p = (async () => {
+      const raw = await bontonFareRules({ id: offer.id, sId: offer.sId, tId: offer.tId || "" });
+      const html = raw.replace(/bonton\s*(holidays?)?/gi, "the airline"); // customers never see the supplier
+      const rules = parseBontonFareRules(html, `${offer.origin}-${offer.destination}`);
+      if (rules.length) await SBTBontonOffer.updateOne({ key: offer.key }, { $set: { fareRules: { html, rules } } }).catch(() => {});
+      else sbtLogger.warn("[bonton] fare rules not understood", { text: html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").slice(0, 300) });
+      return { html, rules };
+    })().finally(() => rulesInFlight.delete(offer.key));
+    rulesInFlight.set(offer.key, p);
+  }
+  return p;
+}
+
+/** Fare rules as TBO's FareRule reply: the HTML in FareRuleDetail, and the
+ *  charges read from it as flat rules (empty = not understood). */
 export async function bontonFareRulesReply(offer: AnyObj): Promise<AnyObj> {
-  const html = await bontonFareRules({ id: offer.id, sId: offer.sId, tId: offer.tId || "" });
+  const { html, rules } = await readFareRules(offer);
   return {
     Response: {
       ResponseStatus: 1,
       Error: { ErrorCode: 0, ErrorMessage: "" },
       FareRules: [{ Origin: offer.origin, Destination: offer.destination, Airline: "", FareBasisCode: "", FareRuleDetail: html, FareRestriction: "" }],
+      MiniFareRules: rules.length ? [rules] : [],
     },
   };
 }

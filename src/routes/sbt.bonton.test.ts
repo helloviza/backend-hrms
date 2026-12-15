@@ -375,6 +375,27 @@ describe("search and fare quote", () => {
     expect(q.ssr.body.Response.SeatDynamic).toEqual([]);
   });
 
+  it("fare rules: charges sent as flat rules, kept per fare, no supplier name; a failure is flagged and asked again", async () => {
+    const rulesOf = async (ri: string) => as(request(app).post("/api/sbt/flights/farerule"), WHO.employee).send({ ResultIndex: ri });
+    const ri = bontonResult(await search(WHO.employee)).ResultIndex;
+    handlers["/flightapi/fare-rules"] = () => ({ json: fail("RULE001", "Failed") });
+    const bad = await rulesOf(ri);
+    expect(bad.status).toBe(200);
+    expect(bad.body.Response).toMatchObject({ RulesUnavailable: true, MiniFareRules: [] });
+
+    const row = (a: string, b: string) => `<tr><td>${a}</td><td>${b}</td></tr>`;
+    handlers["/flightapi/fare-rules"] = () => ({ json: ok(`<p>Bonton Holidays rules</p><table><tr><td>Cancellation</td></tr>${row("Cancel before hours: 24HRS", "4360")}</table>`) });
+    bontonCalls.length = 0;
+    const [one, two] = await Promise.all([rulesOf(ri), rulesOf(ri)]);
+    const again = await rulesOf(ri);
+    for (const r of [one, two, again]) {
+      expect(r.body.Response.RulesUnavailable).toBeUndefined();
+      expect(r.body.Response.MiniFareRules).toEqual([[{ JourneyPoints: "DEL-BOM", Type: "Cancellation", From: "24", To: "", Unit: "Hours", Details: "INR 4,360" }]]);
+      expect(JSON.stringify(r.body)).not.toMatch(/bonton/i);
+    }
+    expect(callsTo("/flightapi/fare-rules").length).toBeLessThanOrEqual(2); // kept after the first reply
+  });
+
   it("QUOTE001 (fare gone) → 410, nothing stored", async () => {
     const s = await search(WHO.employee);
     handlers["/flightapi/fare-quote"] = () => ({ json: fail("QUOTE001", "Fare not available") });

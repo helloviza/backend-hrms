@@ -147,7 +147,7 @@ export async function bontonFareRuleHandler(req: AnyObj, res: AnyObj) {
     return res.json(await bontonFareRulesReply(offer));
   } catch (err: any) {
     sbtLogger.warn("[bonton] fare rules unavailable", { code: err?.code, err: err?.message });
-    return res.json({ Response: { ResponseStatus: 1, FareRules: [{ Origin: offer.origin, Destination: offer.destination, FareRuleDetail: "Fare rules are not available right now. Please ask the travel desk before booking." }] } });
+    return res.json({ Response: { ResponseStatus: 1, RulesUnavailable: true, MiniFareRules: [], FareRules: [{ Origin: offer.origin, Destination: offer.destination, FareRuleDetail: "Fare rules are not available right now. Please ask the travel desk before booking." }] } });
   }
 }
 

@@ -34,6 +34,8 @@ export interface SBTBontonOfferDoc {
   /** The fare-quote figures (purchase / sale), INR. */
   quotedPurpr?: number;
   quotedSalpr?: number;
+  /** The fare's rules once read (never a failed or unreadable reply). */
+  fareRules?: { html: string; rules: unknown[] };
   createdAt?: Date;
 }
 
@@ -64,6 +66,7 @@ const SBTBontonOfferSchema = new Schema<SBTBontonOfferDoc>(
     quoteFlags: { type: Schema.Types.Mixed },
     quotedPurpr: { type: Number },
     quotedSalpr: { type: Number },
+    fareRules: { type: Schema.Types.Mixed },
   },
   { timestamps: true, collection: "sbt_bonton_offers" },
 );
