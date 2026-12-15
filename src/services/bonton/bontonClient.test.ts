@@ -3,8 +3,8 @@
 // The Bonton client, its error map and its shape converters, against replies
 // shaped exactly like Bonton's docs (docs-flight.bontonholidays.com) — all
 // data fictional. fetch is stubbed: no request leaves the process.
-import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
-import { gzipSync } from "node:zlib";
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
+import { constants, createGzip, gzipSync } from "node:zlib";
 
 process.env.NODE_ENV = "test";
 // Fictional hosts and keys (dead port): the stubbed fetch answers everything.
@@ -14,7 +14,7 @@ process.env.BONTON_API_KEY = "fictional-api-key";
 process.env.BONTON_SECRET_KEY = "fictional-secret";
 
 const {
-  bontonSearch, mergeSearchLines, bontonFareQuote, bontonSsrMealBaggage, bontonBook, bontonRetrieve,
+  bontonSearch, newSearchStats, mergeSearchLines, bontonFareQuote, bontonSsrMealBaggage, bontonBook, bontonRetrieve,
   bontonAmendmentInitiate, bontonWalletBalance, clearBontonToken, bontonTokenStatus,
 } = await import("./bontonClient.js");
 const { BontonError, BONTON_ERROR_CODES, classifyBookError, refusalBeforeMoney, bookingStateOf, amendmentStateOf } =
@@ -59,7 +59,7 @@ function respond(r: Reply): Response {
   const body = r.raw ?? JSON.stringify(r.json ?? null);
   return new Response(body as any, { status: r.status ?? 200, headers: r.headers ?? {} });
 }
-const fetchStub = vi.fn(async (url: string, init: any = {}) => {
+const fetchBase = async (url: string, init: any = {}) => {
   const headers = Object.fromEntries(Object.entries(init.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
   calls.push({ url, method: init.method, headers, body: init.body ? JSON.parse(init.body) : undefined });
   if (url.endsWith("/auth/v2/auth")) {
@@ -68,7 +68,8 @@ const fetchStub = vi.fn(async (url: string, init: any = {}) => {
   const route = routes.find((r) => r.match(url, init));
   if (!route) return respond({ status: 404, json: null });
   return respond(route.reply(url, init));
-});
+};
+const fetchStub = vi.fn(fetchBase);
 vi.stubGlobal("fetch", fetchStub);
 afterAll(() => vi.unstubAllGlobals());
 
@@ -133,6 +134,98 @@ describe("search: gzip NDJSON stream", () => {
   it("an error line stops the read and refuses", () => {
     expect(() => mergeSearchLines([JSON.stringify({ iscmp: false, flt: [SEARCH_FLT] }), JSON.stringify({ type: "error", message: "Supplier down" })]))
       .toThrow(/Supplier down/);
+  });
+
+  // A reply that arrives over time. `signal` ends it like a real fetch does.
+  const timed = (parts: Array<[number, Buffer]>, end: "close" | "hang" | "drop", signal?: AbortSignal) => new Response(new ReadableStream({
+    async start(c) {
+      let open = true;
+      const fail = (e: Error) => { if (open) { open = false; c.error(e); } };
+      signal?.addEventListener("abort", () => fail(Object.assign(new Error("aborted"), { name: "AbortError" })));
+      for (const [ms, buf] of parts) {
+        await new Promise((r) => setTimeout(r, ms));
+        if (!open) return;
+        try { c.enqueue(new Uint8Array(buf)); } catch { open = false; }
+      }
+      if (end === "close" && open) { open = false; c.close(); }
+      if (end === "drop") fail(new TypeError("terminated"));
+    },
+  }) as any, { status: 200 });
+  const line = (id: string, iscmp = false) => Buffer.from(JSON.stringify({ org: "DEL", dst: "BOM", iscmp, flt: id ? [{ ...SEARCH_FLT, id }] : [], sId: "FX-SEARCH-1", stid: "fx-stid" }) + "\n");
+  /** The lines as ONE gzip stream, flushed after each line, as a streaming server sends them. */
+  const gzipParts = async (lines: Buffer[]): Promise<Buffer[]> => {
+    const gz = createGzip();
+    const out: Buffer[] = [];
+    let cur: Buffer[] = [];
+    gz.on("data", (b) => cur.push(b));
+    for (const l of lines) {
+      gz.write(l);
+      await new Promise<void>((r) => gz.flush(constants.Z_SYNC_FLUSH, () => setImmediate(r)));
+      out.push(Buffer.concat(cur)); cur = [];
+    }
+    return out;
+  };
+  const ASK = { org: "DEL", dst: "BOM", ddt: "2027-02-10", rdt: "", cbcls: "Economy", fartyp: "Regular", adt: 1, chd: 0, inf: 0, mcty: [], tid: "" } as const;
+  const ask = (opts?: any) => bontonSearch({ ...ASK, mcty: [] }, opts);
+  const streamed = (make: (signal: AbortSignal) => Response) => {
+    fetchStub.mockImplementation(async (url: string, init: any) => (url.endsWith("/flightapi/search") ? make(init.signal) : fetchBase(url, init)));
+  };
+  afterEach(() => { fetchStub.mockImplementation(fetchBase); delete process.env.BONTON_SEARCH_TIMEOUT_MS; });
+
+  for (const enc of ["plain", "gzip"] as const) {
+    const partsOf = async (ls: Buffer[]) => (enc === "gzip" ? gzipParts(ls) : ls);
+
+    it(`${enc}: stops at the complete mark, without waiting for the connection to close`, async () => {
+      const [a, b] = await partsOf([line("F1"), line("F2", true)]);
+      streamed((sig) => timed([[0, a], [40, b]], "hang", sig));
+      const stats = newSearchStats();
+      const d = await ask({ stats });
+      expect(d?.flt.map((f: any) => f.id)).toEqual(["F1", "F2"]);
+      expect(stats).toMatchObject({ batches: 2, fares: 2, complete: true });
+      expect(stats.lastBatchMs!).toBeGreaterThan(stats.firstBatchMs!);
+    }, 5000);
+
+    it(`${enc}: told to stop — the fares received so far are returned`, async () => {
+      const [e, a, b, c] = await partsOf([line(""), line("F1"), line("F2"), line("F3", true)]);
+      streamed((sig) => timed([[0, e], [0, a], [20, b], [5000, c]], "close", sig));
+      const stop = new AbortController();
+      setTimeout(() => stop.abort(), 200);
+      const stats = newSearchStats();
+      const t0 = Date.now();
+      const d = await ask({ stop: stop.signal, stats });
+      expect(Date.now() - t0).toBeLessThan(2000);
+      expect(d?.flt.map((f: any) => f.id)).toEqual(["F1", "F2"]);
+      expect(d?.sId).toBe("FX-SEARCH-1");
+      expect(stats).toMatchObject({ batches: 3, fares: 2, complete: false });
+      expect(stats.firstFaresMs).not.toBeNull();
+    }, 5000);
+  }
+
+  it("the 25 s limit: fares so far are kept too; with none, a timeout", async () => {
+    process.env.BONTON_SEARCH_TIMEOUT_MS = "120";
+    streamed((sig) => timed([[0, line("F1")]], "hang", sig));
+    expect((await ask())?.flt).toHaveLength(1);
+    streamed((sig) => timed([[0, line("")]], "hang", sig));
+    await expect(ask()).rejects.toMatchObject({ code: "TIMEOUT", timedOut: true });
+  });
+
+  it("a dropped connection, or an error line, after some fares: those fares are kept", async () => {
+    // (The pause: a stream that errors discards what it has not handed over yet.)
+    streamed((sig) => timed([[0, line("F1")], [30, Buffer.from("")]], "drop", sig));
+    expect((await ask())?.flt).toHaveLength(1);
+    streamed((sig) => timed([[0, line("F1")], [0, Buffer.from(JSON.stringify({ type: "error", message: "Supplier down" }) + "\n")]], "close", sig));
+    expect((await ask())?.flt).toHaveLength(1);
+    streamed((sig) => timed([[0, Buffer.from(JSON.stringify({ type: "error", message: "Supplier down" }) + "\n")]], "close", sig));
+    await expect(ask()).rejects.toThrow(/Supplier down/);
+  });
+
+  it("a batch and a letter split across packets; a last line without a newline", async () => {
+    const whole = Buffer.concat([line("F1"), Buffer.from(JSON.stringify({ iscmp: false, flt: [{ ...SEARCH_FLT, id: "F2", airna: "Zoë ₹" }] }))]);
+    const inRupee = whole.indexOf(Buffer.from("₹")) + 1; // cut inside a 3-byte character
+    streamed((sig) => timed([[0, whole.subarray(0, 50)], [5, whole.subarray(50, inRupee)], [5, whole.subarray(inRupee)]], "close", sig));
+    const d = await ask();
+    expect(d?.flt.map((f: any) => f.id)).toEqual(["F1", "F2"]);
+    expect(d?.flt[1].airna).toBe("Zoë ₹");
   });
 
   it("the same flight in two chunks is kept once", () => {

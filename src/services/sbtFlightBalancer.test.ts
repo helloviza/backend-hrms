@@ -120,6 +120,10 @@ describe("Bonton time budget", () => {
   it("late: the fallback, flagged", async () => {
     const slow = new Promise<number[]>((r) => setTimeout(() => r([1]), 200));
     expect(await withinGrace(slow, 20, [])).toEqual({ value: [], timedOut: true });
+    // With a stop: told to stop, the search hands over what it has.
+    const stop = new AbortController();
+    const partial = new Promise<number[]>((r) => stop.signal.addEventListener("abort", () => r([7])));
+    expect(await withinGrace(partial, 20, [], stop)).toEqual({ value: [7], timedOut: true });
   });
   it("in time: the value", async () => {
     expect(await withinGrace(Promise.resolve([1]), 50, [])).toEqual({ value: [1], timedOut: false });

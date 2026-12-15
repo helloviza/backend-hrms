@@ -18,12 +18,15 @@
 //                       cheapest supplier per direction, fares dropped.
 //
 // Nothing here reaches the customer except the list itself: the supplier is
-// never named, balances never leave the server.
+// never named, balances never leave the server. Plumtrips staff also get
+// supplierTags (the T / B label on each result).
 import { sbtLogger } from "../utils/logger.js";
 import { applyMargin } from "../utils/margin.js";
 import { pctForFlight, type RouteMargins } from "./sbtMargin.js";
 import { isBontonResultIndex } from "./bonton/bontonShape.js";
 import { bontonPgCharge } from "./bonton/bontonPg.js";
+import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
+import { isHouseSbtMember } from "./houseSbt.js";
 import { supplierBalance, supplierBuffer, tboBalanceGateOn, type FlightSupplier } from "./supplierBalance.js";
 
 type AnyObj = Record<string, any>;
@@ -242,17 +245,62 @@ export function bontonGraceMs(): number {
   return Number.isFinite(v) && v >= 0 ? v : 8_000;
 }
 
-/** The promise's value if it settles within `ms`, else the fallback. Never rejects. */
-export async function withinGrace<T>(p: Promise<T>, ms: number, fallback: T): Promise<{ value: T; timedOut: boolean }> {
+/** Once told to stop, how long Bonton's search may take to hand over the fares it has. */
+const STOP_HANDOVER_MS = 1_500;
+
+/**
+ * The promise's value if it settles within `ms`. Out of time: with `stop`,
+ * it is aborted and the search's fares so far are taken (a moment to hand them
+ * over); else the fallback. Never rejects.
+ */
+export async function withinGrace<T>(p: Promise<T>, ms: number, fallback: T, stop?: AbortController): Promise<{ value: T; timedOut: boolean }> {
   let timer: NodeJS.Timeout | undefined;
+  let outOfTime = false;
   const late = new Promise<{ value: T; timedOut: boolean }>((resolve) => {
-    timer = setTimeout(() => resolve({ value: fallback, timedOut: true }), ms);
+    const giveUp = () => resolve({ value: fallback, timedOut: true });
+    timer = setTimeout(() => {
+      outOfTime = true;
+      if (!stop) return giveUp();
+      timer = setTimeout(giveUp, STOP_HANDOVER_MS);
+      stop.abort(); // p now settles with what it has
+    }, ms);
   });
   try {
-    return await Promise.race([p.then((value) => ({ value, timedOut: false }), () => ({ value: fallback, timedOut: false })), late]);
+    return await Promise.race([p.then((value) => ({ value, timedOut: outOfTime }), () => ({ value: fallback, timedOut: outOfTime })), late]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/* ───────────────────────── staff label ───────────────────────── */
+
+/** Which results are Bonton's ("B"); every other result is TBO's ("T"). */
+export interface SupplierTags { B: string[] }
+
+/** May this caller see which supplier sells a fare? Plumtrips staff only: a
+ *  Super Admin, or a HOUSE member in the HOUSE workspace (stored user, read
+ *  fresh). Never a customer login or a demo session. */
+export async function seesSupplier(req: AnyObj): Promise<boolean> {
+  if (req?.user?.isDemoUser === true || req?.user?._demoImpersonation) return false;
+  return isSuperAdmin(req as any) || isHouseSbtMember(req);
+}
+
+/**
+ * A search reply, with `supplierTags` added for staff only; anyone else gets
+ * the very same object back. The tags sit beside the results, never on a
+ * flight: a chosen flight is sent on to bookings and requests a customer reads.
+ */
+export async function withSupplierTags<T extends AnyObj>(req: AnyObj, body: T): Promise<T & { supplierTags?: SupplierTags }> {
+  if (!(await seesSupplier(req))) return body;
+  const B: string[] = [];
+  const walk = (v: unknown) => {
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    if (!v || typeof v !== "object") return;
+    if (isFlight(v)) { if (supplierOf(v) === "BONTON") B.push(String(v.ResultIndex)); return; }
+    Object.values(v as AnyObj).forEach(walk);
+  };
+  walk(body);
+  return { ...body, supplierTags: { B } };
 }
 
 /* ───────────────────────── the log line ───────────────────────── */

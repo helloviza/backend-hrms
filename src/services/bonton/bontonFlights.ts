@@ -6,7 +6,7 @@ import SBTBontonOffer from "../../models/SBTBontonOffer.js";
 import { sbtLogger } from "../../utils/logger.js";
 import { callerScope } from "../sbtPaymentGate.js";
 import {
-  bontonSearch, bontonNext, bontonFareQuote, bontonFareRules, bontonSsrMealBaggage,
+  bontonSearch, bontonNext, newSearchStats, bontonFareQuote, bontonFareRules, bontonSsrMealBaggage,
 } from "./bontonClient.js";
 import { isBontonError } from "./bontonErrors.js";
 import {
@@ -35,9 +35,18 @@ const BONTON_SEARCH_MAX = () => {
  * One one-way Bonton search: its results as TBO-shaped flights (NET figures;
  * the route applies the same margin as TBO's) and each result's ids kept on
  * the server. Never throws: Bonton being down leaves TBO's results alone.
+ * When `stop` aborts it finishes at once with the fares received so far.
  */
-export async function searchBontonOneWay(req: AnyObj, p: BontonOneWay): Promise<AnyObj[]> {
+export async function searchBontonOneWay(req: AnyObj, p: BontonOneWay, stop?: AbortSignal): Promise<AnyObj[]> {
   const started = Date.now();
+  const stats = newSearchStats();
+  // One line per search, whatever its outcome: how fast Bonton answered. No
+  // passenger, user or workspace in it.
+  const timing = () => ({
+    route: `${p.origin}-${p.destination}`, batches: stats.batches, firstBatchMs: stats.firstBatchMs,
+    firstFaresMs: stats.firstFaresMs, lastBatchMs: stats.lastBatchMs, fares: stats.fares,
+    complete: stats.complete, ms: Date.now() - started,
+  });
   try {
     const adt = Math.max(1, Number(p.adults) || 1);
     const chd = Math.max(0, Number(p.children) || 0);
@@ -52,15 +61,17 @@ export async function searchBontonOneWay(req: AnyObj, p: BontonOneWay): Promise<
       adt, chd, inf,
       mcty: [],
       tid: "",
-    });
+    }, { stop, stats });
     const cap = BONTON_SEARCH_MAX();
     const first: AnyObj[] = Array.isArray(data?.flt) ? data!.flt : [];
     const flights: AnyObj[] = first.filter(usableFlight).slice(0, cap);
-    // Fewer than the cap from the stream: ask Bonton's Next for more, up to the cap.
-    const pages = await nextPages(data, first.length, cap - flights.length, new Set(flights.map((f) => String(f.id))));
+    // Fewer than the cap from a finished search: ask Bonton's Next for more, up to the cap.
+    const pages = stats.complete
+      ? await nextPages(data, first.length, cap - flights.length, new Set(flights.map((f) => String(f.id))), stop)
+      : [];
     flights.push(...pages.slice(0, cap - flights.length));
     if (!flights.length) {
-      sbtLogger.info("[bonton] search: no flights", { route: `${p.origin}-${p.destination}`, ms: Date.now() - started });
+      sbtLogger.info("[bonton] search: no flights", timing());
       return [];
     }
     const sId = String(data?.sId || "");
@@ -85,14 +96,14 @@ export async function searchBontonOneWay(req: AnyObj, p: BontonOneWay): Promise<
     })).filter((r) => r.sId && r.id);
     if (!rows.length) return [];
     await SBTBontonOffer.insertMany(rows, { ordered: false });
-    sbtLogger.info("[bonton] search", { route: `${p.origin}-${p.destination}`, results: rows.length, ms: Date.now() - started });
+    sbtLogger.info("[bonton] search", { ...timing(), results: rows.length });
     const byId = new Map(rows.map((r) => [r.id, r.key]));
     return flights
       .filter((flt) => byId.has(String(flt.id)))
       .map((flt) => tboResultOfFlight(flt, byId.get(String(flt.id))!, { adt, chd, inf }));
   } catch (err: any) {
     sbtLogger.warn("[bonton] search failed — TBO results only", {
-      route: `${p.origin}-${p.destination}`, code: isBontonError(err) ? err.code : undefined, err: err?.message, ms: Date.now() - started,
+      ...timing(), code: isBontonError(err) ? err.code : undefined, err: err?.message,
     });
     return [];
   }
@@ -103,24 +114,29 @@ const NEXT_PAGES_MAX = 5;
 /**
  * More results of a search through Bonton's Next (stid + skip/take), until
  * `want` usable new flights are in, a page comes back empty or short, or
- * NEXT_PAGES_MAX pages. A failed page ends the paging with what is already in
- * (never fails the search).
+ * NEXT_PAGES_MAX pages. A failed page, or `stop`, ends the paging with what is
+ * already in (never fails the search).
  */
-async function nextPages(data: AnyObj | null, received: number, want: number, seen: Set<string>): Promise<AnyObj[]> {
+async function nextPages(data: AnyObj | null, received: number, want: number, seen: Set<string>, stop?: AbortSignal): Promise<AnyObj[]> {
   const stid = String(data?.stid || "");
   const out: AnyObj[] = [];
   if (!stid || want <= 0 || received <= 0) return out;
   const isdom = (Array.isArray(data?.flt) ? data!.flt : []).every((f: AnyObj) => f?.isdom !== false);
+  const stopped = new Promise<null>((resolve) => {
+    if (stop?.aborted) resolve(null);
+    stop?.addEventListener("abort", () => resolve(null), { once: true });
+  });
   let skip = received;
-  for (let page = 0; page < NEXT_PAGES_MAX && out.length < want; page++) {
+  for (let page = 0; page < NEXT_PAGES_MAX && out.length < want && !stop?.aborted; page++) {
     const take = want - out.length;
-    let reply: AnyObj;
+    let reply: AnyObj | null;
     try {
-      reply = await bontonNext({ stid, skip, take, isdom, isret: false });
+      reply = await Promise.race([bontonNext({ stid, skip, take, isdom, isret: false }), stopped]);
     } catch (err: any) {
       sbtLogger.warn("[bonton] search next page failed — results so far kept", { code: isBontonError(err) ? err.code : undefined, err: err?.message });
       break;
     }
+    if (!reply) break; // out of time
     const more: AnyObj[] = Array.isArray(reply?.flt) ? reply.flt : Array.isArray(reply) ? reply : [];
     if (!more.length) break;
     skip += more.length;

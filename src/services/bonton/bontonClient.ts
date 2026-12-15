@@ -14,12 +14,14 @@
 //   booking can never reach Bonton (services/houseSbt.ts).
 // - Bodies: the wrapper is { success, message, errorCode, data } (the docs
 //   also spell it Success / Message / ErrorCode / Data — both are read).
-//   Search is gzip NDJSON. Node's fetch may hand back a gzip body still
+//   Search is gzip NDJSON, read as it arrives. Node's fetch may hand back a gzip body still
 //   encoded (undici, 2026-09-22 outage), so the bytes are checked for the
 //   gzip magic number and inflated here when needed.
 // - Every failure is a BontonError carrying Bonton's ErrorCode; what it means
 //   for money is decided in bontonErrors.ts.
 import zlib from "node:zlib";
+import { Readable, addAbortSignal, pipeline } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { assertSupplierWriteAllowed } from "../houseSbt.js";
 import { sbtLogger } from "../../utils/logger.js";
 import { BontonError } from "./bontonErrors.js";
@@ -240,89 +242,183 @@ export interface BontonSearchRequest {
   tid: string;
 }
 
-/** The search's `data` objects, chunk by chunk, merged: flt concatenated,
- *  the rest from the latest chunk. Stops at iscmp = true or end of stream;
- *  an error chunk { type: "error", message } throws. */
-export async function bontonSearch(req: BontonSearchRequest): Promise<AnyObj | null> {
-  const base = env("BONTON_FLIGHT_BASE_URL");
-  if (!base) throw new BontonError("Bonton is not configured", { code: "NOT_CONFIGURED" });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const tok = await bearer();
-    let res: Response;
-    try {
-      res = await fetch(join(base, BONTON_PATHS.search), {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${tok}`, "Content-Type": "application/json",
-          Accept: "application/x-ndjson", "Accept-Encoding": "gzip",
-        },
-        body: JSON.stringify(req),
-        signal: AbortSignal.timeout(timeoutMs("BONTON_SEARCH_TIMEOUT_MS", 25_000)),
-      });
-    } catch (err: any) {
-      const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
-      throw new BontonError(`Bonton search: ${timedOut ? "no answer in time" : err?.message}`, { code: timedOut ? "TIMEOUT" : "NETWORK", network: true, timedOut, op: "search" });
-    }
-    if (res.status === 401 && attempt === 0) { clearBontonToken(); continue; }
-    if (!res.ok) {
-      const body = await readJson(res);
-      const code = String(wrap(body, "errorCode") || `HTTP_${res.status}`);
-      if (AUTH_RETRY.has(code) && attempt === 0) { clearBontonToken(); continue; }
-      throw new BontonError(String(wrap(body, "message") || `Bonton search failed (HTTP ${res.status})`), { code, httpStatus: res.status, op: "search" });
-    }
-    const merged = await readSearchStream(res);
-    if (merged.authExpired && attempt === 0) { clearBontonToken(); continue; }
-    return merged.data;
-  }
-  throw new BontonError("Bonton search: token refused twice", { code: "AUTH003", op: "search" });
+/** How one search went, for the log. Times are ms since the search started. */
+export interface BontonSearchStats {
+  /** Lines of the reply that carried data (Bonton sends its fares in batches). */
+  batches: number;
+  firstBatchMs: number | null;
+  /** The first batch with a fare in it (the first batch is usually empty). */
+  firstFaresMs: number | null;
+  lastBatchMs: number | null;
+  /** Different fares received. */
+  fares: number;
+  /** Bonton marked the search complete (iscmp), or ended its reply normally. */
+  complete: boolean;
 }
+export const newSearchStats = (): BontonSearchStats =>
+  ({ batches: 0, firstBatchMs: null, firstFaresMs: null, lastBatchMs: null, fares: 0, complete: false });
 
-/** Parse one NDJSON line set (already inflated). Exported for tests. */
-export function mergeSearchLines(lines: string[]): { data: AnyObj | null; authExpired: boolean } {
-  let merged: AnyObj | null = null;
-  for (const raw of lines) {
+/** The search's `data` objects, batch by batch, merged: flt concatenated (each
+ *  id once), the rest from the latest batch. An error line throws. */
+class SearchMerge {
+  data: AnyObj | null = null;
+  authExpired = false;
+  /** Nothing more to read: complete, no flights, or the token was refused. */
+  done = false;
+  private seen = new Set<string>();
+
+  /** One NDJSON line. True when it was a batch of data. */
+  add(raw: string): boolean {
     const line = raw.trim();
-    if (!line || line === "null") continue; // "Empty/null lines: no results for this chunk, continue reading"
+    if (!line || line === "null") return false; // "Empty/null lines: no results for this chunk, continue reading"
     let parsed: AnyObj;
-    try { parsed = JSON.parse(line); } catch { sbtLogger.warn("[bonton] search: unreadable chunk skipped"); continue; }
+    try { parsed = JSON.parse(line); } catch { sbtLogger.warn("[bonton] search: unreadable chunk skipped"); return false; }
     if (parsed?.type === "error") {
       throw new BontonError(String(parsed.message || "Bonton search stream error"), { code: String(parsed.errorCode || "SEARCH_STREAM_ERROR"), op: "search" });
     }
     if (wrap(parsed, "success") === false) {
       const code = String(wrap(parsed, "errorCode") || "");
-      if (AUTH_RETRY.has(code)) return { data: null, authExpired: true };
-      if (code === "SRCH001") return { data: merged, authExpired: false }; // no flights
+      if (AUTH_RETRY.has(code)) { this.authExpired = true; this.done = true; return false; }
+      if (code === "SRCH001") { this.done = true; return false; } // no flights
       throw new BontonError(String(wrap(parsed, "message") || "Bonton search failed"), { code: code || "SEARCH_FAILED", op: "search" });
     }
     const d: AnyObj | null = data(parsed) ?? (Array.isArray(parsed?.flt) ? parsed : null);
-    if (!d || typeof d !== "object") continue;
-    if (!merged) merged = { ...d, flt: [...(Array.isArray(d.flt) ? d.flt : [])] };
-    else {
-      if (Array.isArray(d.flt)) merged.flt.push(...d.flt);
-      for (const [k, v] of Object.entries(d)) if (k !== "flt" && v !== undefined && v !== null) merged[k] = v;
-    }
-    if (d.iscmp === true) break; // "iscmp = true signals all results have been received"
-  }
-  // Whether a chunk repeats earlier flights is not documented: keep each id once.
-  if (merged) {
-    const seen = new Set<string>();
-    merged.flt = (merged.flt as AnyObj[]).filter((f) => {
+    if (!d || typeof d !== "object") return false;
+    // Whether a batch repeats earlier flights is not documented: keep each id once.
+    const fresh = (Array.isArray(d.flt) ? d.flt as AnyObj[] : []).filter((f) => {
       const id = String(f?.id || "");
       if (!id) return true;
-      if (seen.has(id)) return false;
-      seen.add(id);
+      if (this.seen.has(id)) return false;
+      this.seen.add(id);
       return true;
     });
+    if (!this.data) this.data = { ...d, flt: fresh };
+    else {
+      this.data.flt.push(...fresh);
+      for (const [k, v] of Object.entries(d)) if (k !== "flt" && v !== undefined && v !== null) this.data[k] = v;
+    }
+    if (d.iscmp === true) this.done = true; // "iscmp = true signals all results have been received"
+    return true;
   }
-  return { data: merged, authExpired: false };
 }
 
-async function readSearchStream(res: Response): Promise<{ data: AnyObj | null; authExpired: boolean }> {
-  // The whole stream is bounded by the request timeout; reading it fully keeps
-  // gzip detection simple (a search reply is a few hundred KB).
-  const text = (await readBytes(res)).toString("utf8");
-  return mergeSearchLines(text.split(/\r?\n/));
+/** Merge a whole reply's lines (already inflated). Exported for tests. */
+export function mergeSearchLines(lines: string[]): { data: AnyObj | null; authExpired: boolean } {
+  const m = new SearchMerge();
+  for (const line of lines) { m.add(line); if (m.done) break; }
+  return { data: m.authExpired ? null : m.data, authExpired: m.authExpired };
 }
+
+/** The reply's bytes as they arrive, inflated when still gzip (undici may hand
+ *  it back encoded). NDJSON never starts with 0x1f, so one byte decides. */
+async function searchBytes(res: Response, signal: AbortSignal): Promise<Readable | null> {
+  if (!res.body) return null;
+  const src = Readable.fromWeb(res.body as any);
+  addAbortSignal(signal, src);
+  const first: Buffer | null = await new Promise((resolve, reject) => {
+    const tryRead = () => {
+      const c = src.read();
+      if (c) { off(); resolve(c); }
+    };
+    const onEnd = () => { off(); resolve(null); };
+    const onError = (e: Error) => { off(); reject(e); };
+    const off = () => { src.off("readable", tryRead); src.off("end", onEnd); src.off("error", onError); };
+    src.on("readable", tryRead); src.on("end", onEnd); src.on("error", onError);
+  });
+  if (!first) return null;
+  src.unshift(first);
+  if (first[0] !== 0x1f) return src;
+  // SYNC_FLUSH: a reply cut short still gives up everything it had sent.
+  return pipeline(src, zlib.createGunzip({ flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH }), () => { /* the reader sees the error */ });
+}
+
+/**
+ * A search, read batch by batch. It ends when Bonton marks it complete, when
+ * `stop` aborts (the caller has waited long enough) or at
+ * BONTON_SEARCH_TIMEOUT_MS. Fares already received are NEVER thrown away: a
+ * search cut short, by us or by a dropped connection or an error line, returns
+ * them (stats.complete = false). It throws only with no fare in hand.
+ */
+export async function bontonSearch(
+  req: BontonSearchRequest,
+  opts: { stop?: AbortSignal; stats?: BontonSearchStats } = {},
+): Promise<AnyObj | null> {
+  const base = env("BONTON_FLIGHT_BASE_URL");
+  if (!base) throw new BontonError("Bonton is not configured", { code: "NOT_CONFIGURED" });
+  const stats = opts.stats ?? newSearchStats();
+  const started = Date.now();
+  const ctl = new AbortController();
+  const abort = () => ctl.abort();
+  const timer = setTimeout(abort, timeoutMs("BONTON_SEARCH_TIMEOUT_MS", 25_000));
+  if (opts.stop?.aborted) abort();
+  opts.stop?.addEventListener("abort", abort, { once: true });
+  const noAnswer = (err: any) => {
+    const timedOut = ctl.signal.aborted;
+    return new BontonError(`Bonton search: ${timedOut ? "no answer in time" : err?.message || "network error"}`, { code: timedOut ? "TIMEOUT" : "NETWORK", network: true, timedOut, op: "search" });
+  };
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tok = await bearer();
+      let res: Response;
+      try {
+        res = await fetch(join(base, BONTON_PATHS.search), {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tok}`, "Content-Type": "application/json",
+            Accept: "application/x-ndjson", "Accept-Encoding": "gzip",
+          },
+          body: JSON.stringify(req),
+          signal: ctl.signal,
+        });
+      } catch (err: any) {
+        throw noAnswer(err);
+      }
+      if (res.status === 401 && attempt === 0) { clearBontonToken(); continue; }
+      if (!res.ok) {
+        const body = await readJson(res);
+        const code = String(wrap(body, "errorCode") || `HTTP_${res.status}`);
+        if (AUTH_RETRY.has(code) && attempt === 0) { clearBontonToken(); continue; }
+        throw new BontonError(String(wrap(body, "message") || `Bonton search failed (HTTP ${res.status})`), { code, httpStatus: res.status, op: "search" });
+      }
+      const merge = new SearchMerge();
+      const take = (line: string) => {
+        if (!merge.add(line)) return;
+        const at = Date.now() - started;
+        stats.batches++;
+        stats.firstBatchMs ??= at;
+        stats.lastBatchMs = at;
+        stats.fares = merge.data?.flt.length ?? 0;
+        if (stats.fares) stats.firstFaresMs ??= at;
+      };
+      try {
+        const bytes = await searchBytes(res, ctl.signal);
+        if (bytes) {
+          const text = new StringDecoder("utf8");
+          let rest = "";
+          read: for await (const chunk of bytes) {
+            const lines = (rest + text.write(chunk as Buffer)).split("\n");
+            rest = lines.pop() ?? "";
+            for (const line of lines) { take(line); if (merge.done) break read; }
+          } // leaving the loop early closes the connection
+          if (!merge.done) take(rest + text.end());
+        }
+        stats.complete = !merge.authExpired;
+      } catch (err: any) {
+        const why = isOurs(err) ? err : noAnswer(err);
+        if (!stats.fares) throw why;
+        sbtLogger.warn("[bonton] search cut short — fares so far kept", { code: why.code, fares: stats.fares });
+      }
+      if (merge.authExpired && attempt === 0) { clearBontonToken(); continue; }
+      if (merge.authExpired && !stats.fares) break;
+      return merge.data;
+    }
+    throw new BontonError("Bonton search: token refused twice", { code: "AUTH003", op: "search" });
+  } finally {
+    clearTimeout(timer);
+    opts.stop?.removeEventListener("abort", abort);
+  }
+}
+const isOurs = (err: unknown): err is BontonError => err instanceof BontonError;
 
 /** Next page of a search (not wrapped: the reply is the data object itself). */
 export async function bontonNext(req: { stid: string; skip: number; take: number; isdom: boolean; isret: boolean; filters?: AnyObj }): Promise<AnyObj> {

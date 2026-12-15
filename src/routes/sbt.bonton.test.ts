@@ -87,7 +87,7 @@ vi.mock("../utils/companySettings.js", async (orig) => ({
 }));
 
 /* ───────────── simulated Bonton (HTTP), replies shaped like the docs ───────────── */
-type Reply = { status?: number; json?: unknown; raw?: Buffer };
+type Reply = { status?: number; json?: unknown; raw?: Buffer; stream?: (signal?: AbortSignal) => ReadableStream };
 const ok = (data: unknown) => ({ success: true, message: "Success", errorCode: null, data });
 const fail = (errorCode: string, message = "Failed") => ({ success: false, message, errorCode, data: null });
 const bontonCalls: Array<{ path: string; method: string; body?: any; headers: Record<string, string> }> = [];
@@ -105,7 +105,10 @@ vi.stubGlobal("fetch", async (url: any, init: any = {}) => {
   }
   const key = Object.keys(handlers).find((k) => path === k || path.startsWith(`${k}/`));
   if (!key) return new Response(JSON.stringify(null), { status: 404 });
-  const r = await handlers[key](body);
+  // Like the real fetch: an aborted request ends at once.
+  const r = await Promise.race([handlers[key](body), new Promise<never>((_, no) =>
+    init.signal?.addEventListener("abort", () => no(Object.assign(new Error("aborted"), { name: "AbortError" }))))]);
+  if (r.stream) return new Response(r.stream(init.signal) as any, { status: 200 });
   return new Response((r.raw ?? JSON.stringify(r.json ?? null)) as any, { status: r.status ?? 200 });
 });
 const supplierCalls = () => bontonCalls.filter((c) => c.path !== "/auth/v2/auth");
@@ -161,6 +164,7 @@ function bontonHappy() {
 }
 
 const { default: flightsRouter } = await import("./sbt.flights.js");
+const { sbtLogger } = await import("../utils/logger.js");
 const { resetBontonSwitchCache } = await import("../services/bonton/bontonSwitch.js");
 const { clearBontonToken } = await import("../services/bonton/bontonClient.js");
 const { runBontonSync } = await import("../services/bonton/bontonSync.js");
@@ -1209,12 +1213,69 @@ describe("balancer 5 — Bonton's time budget after TBO answers", () => {
     await new Promise((r) => setTimeout(r, 800)); // let the late Bonton search finish inside this test
   });
 
+  it("Bonton still sending when the budget ends: the fares received so far are shown; timings logged, no personal data", async () => {
+    process.env.BONTON_SEARCH_GRACE_MS = "150";
+    const info = vi.spyOn(sbtLogger, "info");
+    handlers["/flightapi/search"] = () => ({ stream: (signal) => new ReadableStream({ start(c) {
+      c.enqueue(new TextEncoder().encode(`${JSON.stringify({ iscmp: false, flt: [FLT], sId: "FX-SEARCH-1", stid: "fx-stid" })}\n`));
+      signal?.addEventListener("abort", () => c.error(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    } }) });
+    const s = await search(WHO.employee);
+    expect(hasBonton(s)).toBe(true);
+    expect(callsTo("/flightapi/next")).toHaveLength(0); // out of time: no more pages asked for
+    const of = (m: string) => info.mock.calls.filter((c: any[]) => c[0] === m).map((c: any[]) => c[1]);
+    const [t] = of("[bonton] search");
+    expect(Object.keys(t).sort()).toEqual(["batches", "complete", "fares", "firstBatchMs", "firstFaresMs", "lastBatchMs", "ms", "results", "route"]);
+    expect(t).toMatchObject({ route: "DEL-BOM", batches: 1, fares: 1, results: 1, complete: false });
+    expect(t.lastBatchMs).toBeGreaterThanOrEqual(t.firstBatchMs);
+    expect(of("[sbt-search] suppliers")[0]).toMatchObject({ bontonTimedOut: true, results: { BONTON: 1, TBO: 1 } });
+    info.mockRestore();
+  });
+
   it("Bonton within the budget: merged as usual", async () => {
     process.env.BONTON_SEARCH_GRACE_MS = "2000";
     const slow = handlers["/flightapi/search"];
     handlers["/flightapi/search"] = async (b) => { await new Promise((r) => setTimeout(r, 100)); return slow(b); };
     const s = await search(WHO.employee);
     expect(hasBonton(s)).toBe(true);
+  });
+});
+
+describe("supplier label (T / B) — Plumtrips staff only", () => {
+  const hasTags = (r: request.Response) => JSON.stringify(r.body).includes("supplierTags");
+  const superAdmin = (ws: string): Who => ({ user: HOUSE_TEST, ws, roles: ["SUPERADMIN"] });
+
+  it("HOUSE staff and a Super Admin get the Bonton results' indexes, beside the results", async () => {
+    for (const w of [WHO.houseTest, superAdmin(String(CUST_WS))]) {
+      const s = await search(w);
+      expect(s.status).toBe(200);
+      expect(s.body.supplierTags).toEqual({ B: [bontonResult(s).ResultIndex] });
+      expect(Object.keys(bontonResult(s)).join()).not.toMatch(/supplier/i); // never on the flight itself
+    }
+  });
+
+  it("customers never get it: allow-listed, not allow-listed, demo, or a customer login in HOUSE", async () => {
+    for (const w of [WHO.employee, WHO.outsider, WHO.demo, { ...WHO.employee, ws: HOUSE }]) {
+      const s = await search(w);
+      expect(s.status).toBe(200);
+      expect(hasTags(s)).toBe(false);
+      expect(JSON.stringify(s.body)).not.toMatch(/bonton|supplier/i);
+    }
+  });
+
+  it("switch off, staff: every result is T (no Bonton index)", async () => {
+    process.env.SBT_BONTON_ENABLED = "false";
+    resetBontonSwitchCache();
+    expect((await search(WHO.houseTest)).body.supplierTags).toEqual({ B: [] });
+  });
+
+  it("round trip: both directions tagged for staff, nothing for a customer", async () => {
+    const rt = (w: Who) => as(request(app).post("/api/sbt/flights/search"), w)
+      .send({ ...SEARCH, JourneyType: 2, splitReturn: true, returnDate: "2027-02-14" });
+    const staff = await rt(WHO.houseTest);
+    expect(staff.status).toBe(200);
+    expect(staff.body.supplierTags.B).toHaveLength(2);
+    expect(hasTags(await rt(WHO.employee))).toBe(false);
   });
 });
 
