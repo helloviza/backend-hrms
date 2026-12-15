@@ -33,6 +33,11 @@ describe("Bonton fare rules → flat rules", () => {
     expect(short(percent(tr("<b>Adult</b>", "0 Day - 365 Day", "100 Percentage - Per Passenger"), tr("<b>Child</b>", "0 Day - 365 Day", "50 Percentage - Per Passenger"))))
       .toEqual(["Cancellation - = 100% of fare", "Reissue - = 100% of fare"]);
   });
+  it("policy rows in hours up to 365 days", () => {
+    const rows = [tr("<b>Adult</b>", "0 Hr - 2 Hr", "100 Percentage - Per Passenger"), tr("", "2 Hr - 72 Hr", "4200 Amount - Per Passenger"), tr("", "72 Hr - 365 Day", "3675 Amount - Per Passenger")];
+    expect(short(policy("Cancellation Charges", COLS, ...rows))).toEqual([
+      "Cancellation 0-2 Hours = 100% of fare", "Cancellation 2-72 Hours = INR 4,200", "Cancellation 72- Hours = INR 3,675"]);
+  });
   it("policy table without rows: nothing", () => expect(short(percent())).toEqual([]));
   it("free-text row: airline and agency amounts added, GST kept, windows read", () => {
     expect(short(text(INDIGO, "INR 2999+ INR 100 + 18% Gst<br>Change permitted 04 Hrs before scheduled departure"))).toEqual([

@@ -16,39 +16,77 @@ const posInt = (k: string, dflt: number) => {
   const n = Math.floor(Number(process.env[k]));
   return Number.isFinite(n) && n > 0 ? n : dflt;
 };
-/** Prefetch calls to Bonton at one time, over all searches. */
+/** Fare-rules calls to Bonton at one time, over all searches and pages. */
 const CONCURRENCY = () => posInt("BONTON_RULES_CONCURRENCY", 4);
 /** Failures in a row that end a search's prefetch. */
 const FAILURES_MAX = 3;
 
+/* ───────────────────────── the queue ───────────────────────── */
+
+// A page's fares go before every background one, and the background never takes
+// the last place, so an opened pop-up normally starts at once.
+const pageQueue: Array<() => void> = [];
+const backgroundQueue: Array<() => void> = [];
+let running = 0;
+let runningBackground = 0;
+
+function startNext() {
+  const max = CONCURRENCY();
+  while (running < max) {
+    const page = pageQueue.shift();
+    const go = page ?? (runningBackground < Math.max(1, max - 1) ? backgroundQueue.shift() : undefined);
+    if (!go) return;
+    running++;
+    if (!page) runningBackground++;
+    go();
+  }
+}
+
+async function inTurn<T>(by: "page" | "background", work: () => Promise<T>): Promise<T> {
+  await new Promise<void>((go) => { (by === "page" ? pageQueue : backgroundQueue).push(go); startNext(); });
+  try { return await work(); } finally {
+    running--;
+    if (by === "background") runningBackground--;
+    startNext();
+  }
+}
+
 /* ───────────────────────── one fare ───────────────────────── */
 
-// One ask at a time per fare (prefetch, pop-up and review page may all want it).
+// Fares being asked for, or waiting at the front for a page: never asked twice.
 const inFlight = new Map<string, Promise<Rules>>();
 
 const kept = (offer: AnyObj, retry: boolean): Rules | null =>
   offer.fareRules?.html && (offer.fareRules.rules?.length || !retry) ? offer.fareRules : null;
 
-/** The fare's rules: kept ones, else Bonton's. `retry` asks again when the
- *  kept reply named no charge. Throws when Bonton gives none. */
-async function readFareRules(offer: AnyObj, retry = false): Promise<Rules> {
+function once(key: string, work: () => Promise<Rules>): Promise<Rules> {
+  const p = work().finally(() => inFlight.delete(key));
+  inFlight.set(key, p);
+  return p;
+}
+
+/** Ask Bonton and keep the reply. Throws when Bonton gives none. */
+async function askBonton(offer: AnyObj): Promise<Rules> {
+  const raw = await bontonFareRules({ id: offer.id, sId: offer.sId, tId: offer.tId || "" });
+  const html = raw.replace(/bonton\s*(holidays?)?/gi, "the airline"); // customers never see the supplier
+  const rules = parseBontonFareRules(html, `${offer.origin}-${offer.destination}`);
+  if (html.trim()) await SBTBontonOffer.updateOne({ key: offer.key }, { $set: { fareRules: { html, rules } } }).catch(() => {});
+  if (!rules.length) {
+    sbtLogger.warn("[bonton] fare rules not understood", { airline: offer.airline, text: html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").slice(0, 300) });
+  }
+  return { html, rules };
+}
+
+/** For a page: the kept rules, else the call already under way, else a new one
+ *  at the front of the queue. `retry` asks again when no charge was named. */
+async function rulesForPage(offer: AnyObj, retry: boolean): Promise<Rules> {
   const have = kept(offer, retry);
   if (have) return have;
-  let p = inFlight.get(offer.key);
-  if (!p) {
-    p = (async () => {
-      const raw = await bontonFareRules({ id: offer.id, sId: offer.sId, tId: offer.tId || "" });
-      const html = raw.replace(/bonton\s*(holidays?)?/gi, "the airline"); // customers never see the supplier
-      const rules = parseBontonFareRules(html, `${offer.origin}-${offer.destination}`);
-      if (html.trim()) await SBTBontonOffer.updateOne({ key: offer.key }, { $set: { fareRules: { html, rules } } }).catch(() => {});
-      if (!rules.length) {
-        sbtLogger.warn("[bonton] fare rules not understood", { airline: offer.airline, text: html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").slice(0, 300) });
-      }
-      return { html, rules };
-    })().finally(() => inFlight.delete(offer.key));
-    inFlight.set(offer.key, p);
-  }
-  return p;
+  return inFlight.get(offer.key) ?? once(offer.key, () => inTurn("page", async () => {
+    // The background may have finished this fare since the page's offer was read.
+    const now = retry ? null : await SBTBontonOffer.findOne({ key: offer.key }).lean();
+    return (now && kept(now, false)) || askBonton(offer);
+  }));
 }
 
 /* ───────────────────────── asked by the page ───────────────────────── */
@@ -79,7 +117,7 @@ export async function bontonFareRulesReply(offer: AnyObj, retry = false): Promis
   const ready = !!kept(offer, retry);
   let got: Rules;
   try {
-    got = await readFareRules(offer, retry);
+    got = await rulesForPage(offer, retry);
   } catch (err) {
     logAsked(offer, ready, Date.now() - started, "failed");
     throw err;
@@ -96,17 +134,6 @@ export async function bontonFareRulesReply(offer: AnyObj, retry = false): Promis
 }
 
 /* ───────────────────────── prefetch ───────────────────────── */
-
-let running = 0;
-const waiting: Array<() => void> = [];
-async function slot<T>(work: () => Promise<T>): Promise<T> {
-  if (running >= CONCURRENCY()) await new Promise<void>((go) => waiting.push(go)); // the finisher hands its place on
-  else running++;
-  try { return await work(); } finally {
-    const next = waiting.shift();
-    if (next) next(); else running--;
-  }
-}
 
 // A user's newer search ends the prefetch of the one before.
 const latest = new Map<string, symbol>();
@@ -131,9 +158,11 @@ export async function prefetchBontonRules(req: AnyObj, lists: AnyObj[][]): Promi
     const started = Date.now();
     const calls: Array<{ airline: string; ms: number; outcome: Outcome }> = [];
     let failuresInARow = 0;
-    let search = "", route = "", skipped = 0;
-    await Promise.all(keys.map((key) => slot(async () => {
+    const failures: Record<string, number> = {}; // why, by Bonton's code
+    let search = "", route = "", skipped = 0, byPage = 0;
+    await Promise.all(keys.map((key) => inTurn("background", async () => {
       if (latest.get(user) !== me || failuresInARow >= FAILURES_MAX) { skipped++; return; }
+      if (inFlight.has(key)) { byPage++; return; } // a page got there first
       let offer: AnyObj | null = null;
       const t = Date.now();
       let outcome: Outcome;
@@ -142,10 +171,13 @@ export async function prefetchBontonRules(req: AnyObj, lists: AnyObj[][]): Promi
         if (!offer) return;
         search = new Date(offer.searchedAt).toISOString();
         route ||= `${offer.origin}-${offer.destination}`;
-        if (kept(offer, false)) return;
-        outcome = (await readFareRules(offer)).rules.length ? "read" : "no_charges";
+        if (kept(offer, false) || inFlight.has(key)) { byPage++; return; }
+        const found = offer;
+        outcome = (await once(key, () => askBonton(found))).rules.length ? "read" : "no_charges";
         failuresInARow = 0;
-      } catch {
+      } catch (err: any) {
+        const code = String(err?.code || "ERROR");
+        failures[code] = (failures[code] || 0) + 1;
         outcome = "failed";
         failuresInARow++;
       }
@@ -161,7 +193,7 @@ export async function prefetchBontonRules(req: AnyObj, lists: AnyObj[][]): Promi
       failed: l.filter((c) => c.outcome === "failed").length,
     });
     sbtLogger.info("[bonton] fare rules prefetched", {
-      search, route, fares: keys.length, ...sum(calls), skipped,
+      search, route, fares: keys.length, ...sum(calls), byPage, skipped, failures: Object.keys(failures).length ? failures : undefined,
       stopped: !skipped ? undefined : failuresInARow >= FAILURES_MAX ? "failures" : "newer_search",
       totalMs: Date.now() - started,
       byAirline: Object.fromEntries([...new Set(calls.map((c) => c.airline))].sort().map((a) => [a, sum(calls.filter((c) => c.airline === a))])),

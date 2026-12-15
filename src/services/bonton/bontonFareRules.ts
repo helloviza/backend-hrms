@@ -43,6 +43,8 @@ function windowOf(s: string): Omit<Band, "Details"> | null {
   const m = s.match(/^(\d+)\s*(hrs?|hours?|days?)?(?:\s*-\s*(\d+)\s*(hrs?|hours?|days?)?)?$/i);
   if (!m) return null;
   const units = [m[2], m[4]].filter(Boolean).map((u) => (/^d/i.test(u) ? "Days" : "Hours"));
+  // "72 Hr - 365 Day": from 72 hours up to the whole booking window.
+  if (units.length === 2 && units[1] === "Days" && Number(m[3]) >= 360 && Number(m[1]) > 0) return { From: String(Number(m[1])), To: "", Unit: units[0] };
   if (!units.length || (units.length === 2 && units[0] !== units[1])) return null;
   const ends = [Number(m[1]), ...(m[3] ? [Number(m[3])] : [])].sort((a, b) => a - b);
   // "0 Day - 365 Day" is the whole booking window: any time.

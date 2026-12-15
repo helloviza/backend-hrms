@@ -417,7 +417,7 @@ describe("search and fare quote", () => {
     let info: any;
     const lines = (m: string) => info.mock.calls.filter((c: any[]) => c[0] === m).map((c: any[]) => c[1]);
     const summary = () => vi.waitFor(() => { const l = lines("[bonton] fare rules prefetched"); expect(l.length).toBeGreaterThan(0); return l; }, { timeout: 5000 });
-    beforeEach(() => { process.env.SBT_BONTON_RULES_PREFETCH = "true"; process.env.BONTON_RULES_CONCURRENCY = "2"; info = vi.spyOn(sbtLogger, "info"); });
+    beforeEach(() => { process.env.SBT_BONTON_RULES_PREFETCH = "true"; process.env.BONTON_RULES_CONCURRENCY = "3"; info = vi.spyOn(sbtLogger, "info"); });
     afterEach(() => { process.env.SBT_BONTON_RULES_PREFETCH = "false"; info.mockRestore(); });
 
     it("cheapest first, few at a time, search not held up; the pop-up then reads the kept rules", async () => {
@@ -442,6 +442,24 @@ describe("search and fare quote", () => {
       expect(JSON.stringify(info.mock.calls.filter((c: any[]) => /fare rules/.test(c[0])))).not.toContain(String(EMP));
     });
 
+    it("an opened pop-up goes to the front, within the limit, and no fare is asked for twice", async () => {
+      sendFares(10); // cheapest first: FX-P9 … FX-P0
+      let now = 0, most = 0;
+      handlers["/flightapi/fare-rules"] = async () => { most = Math.max(most, ++now); await pause(150); now--; return { json: ok(RULES_HTML) }; };
+      const s = await search(WHO.employee);
+      const ids = () => callsTo("/flightapi/fare-rules").map((c) => c.body.id);
+      await vi.waitFor(() => expect(ids()).toHaveLength(2)); // the background leaves one of the 3 places free
+      const riOf = (i: number) => s.body.Response.Results[0].find((f: any) => f.Segments[0][0].Airline.FlightNumber === String(500 + i)).ResultIndex;
+      // The two dearest (last in the background), one of them twice, and one already under way.
+      const open = [0, 1, 0, 9].map((i) => as(request(app).post("/api/sbt/flights/farerule"), WHO.employee).send({ ResultIndex: riOf(i) }).then((r) => r));
+      for (const r of await Promise.all(open)) expect(r.body.Response.MiniFareRules).toHaveLength(1);
+      expect(ids().slice(0, 4).sort()).toEqual(["FX-P0", "FX-P1", "FX-P8", "FX-P9"]);
+      const [line] = await summary();
+      expect(line).toMatchObject({ fares: 10, calls: 8, byPage: 2, skipped: 0 });
+      expect(ids().sort()).toEqual(Array.from({ length: 10 }, (_, i) => `FX-P${i}`));
+      expect(most).toBe(3);
+    });
+
     it("a newer search by the same user ends the older one's", async () => {
       sendFares(6);
       handlers["/flightapi/fare-rules"] = async () => { await pause(120); return { json: ok(RULES_HTML) }; };
@@ -458,7 +476,7 @@ describe("search and fare quote", () => {
       handlers["/flightapi/fare-rules"] = () => ({ json: fail("RULE001") });
       expect((await search(WHO.employee)).status).toBe(200);
       const [line] = await summary();
-      expect(line).toMatchObject({ stopped: "failures", read: 0 });
+      expect(line).toMatchObject({ stopped: "failures", read: 0, failures: { RULE001: line.failed } });
       expect(line.failed).toBeLessThanOrEqual(4);
     });
 
