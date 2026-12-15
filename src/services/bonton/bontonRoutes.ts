@@ -13,9 +13,10 @@ import { browserSessionAgeMs } from "../sbtSessionAge.js";
 import { bontonEnabledFor } from "./bontonSwitch.js";
 import { refusalBeforeMoney } from "./bontonErrors.js";
 import {
-  loadOffer, quoteBontonOffer, bontonFareRulesReply, bontonSsrReply, searchBontonOneWay, type BontonOneWay,
+  loadOffer, quoteBontonOffer, bontonSsrReply, searchBontonOneWay, type BontonOneWay,
 } from "./bontonFlights.js";
 import { tboSsrOfMealBaggage } from "./bontonShape.js";
+import { bontonFareRulesReply } from "./bontonRules.js";
 import { bontonPgCharge } from "./bontonPg.js";
 import { balanceFlightLists } from "../sbtFlightBalancer.js";
 
@@ -144,7 +145,7 @@ export async function bontonFareRuleHandler(req: AnyObj, res: AnyObj) {
   const offer = await loadOffer(req, req.body?.ResultIndex);
   if (!offer) return res.status(410).json(FARE_GONE);
   try {
-    return res.json(await bontonFareRulesReply(offer));
+    return res.json(await bontonFareRulesReply(offer, req.body?.retry === true));
   } catch (err: any) {
     sbtLogger.warn("[bonton] fare rules unavailable", { code: err?.code, err: err?.message });
     return res.json({ Response: { ResponseStatus: 1, RulesUnavailable: true, MiniFareRules: [], FareRules: [{ Origin: offer.origin, Destination: offer.destination, FareRuleDetail: "Fare rules are not available right now. Please ask the travel desk before booking." }] } });

@@ -40,6 +40,7 @@ describe("Bonton fare rules → flat rules", () => {
       "Reissue 4- Hours = INR 3,099 + 18% GST"]);
   });
   it("free text: Non-refundable", () => expect(short(text("Non-refundable", "Non-refundable"))[0]).toBe("Cancellation - = Non-refundable"));
+  it("the whole reply is \"Non Refundable\"", () => expect(short(" <p>Non Refundable</p>")).toEqual(["Cancellation - = Non Refundable"]));
   it("not understood: no charge at all for that kind, never a guess", () => {
     expect(short("")).toEqual([]);
     expect(short("<p>Cancellation as per airline, INR 500 may apply</p>")).toEqual([]);

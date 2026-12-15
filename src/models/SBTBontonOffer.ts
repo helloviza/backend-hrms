@@ -13,6 +13,8 @@ export interface SBTBontonOfferDoc {
   id: string;
   tId: string;
   stid?: string;
+  /** Airline code, for the fare-rules timings. */
+  airline?: string;
   /** Bonton's purchase (net) and sale figures from the search, INR. */
   purpr: number;
   salpr: number;
@@ -34,7 +36,7 @@ export interface SBTBontonOfferDoc {
   /** The fare-quote figures (purchase / sale), INR. */
   quotedPurpr?: number;
   quotedSalpr?: number;
-  /** The fare's rules once read (never a failed or unreadable reply). */
+  /** The fare's rules once read (never a failed reply; no rules = no charge named). */
   fareRules?: { html: string; rules: unknown[] };
   createdAt?: Date;
 }
@@ -49,6 +51,7 @@ const SBTBontonOfferSchema = new Schema<SBTBontonOfferDoc>(
     id: { type: String, required: true },
     tId: { type: String, default: "" },
     stid: { type: String },
+    airline: { type: String },
     purpr: { type: Number, required: true },
     salpr: { type: Number, required: true },
     isDomestic: { type: Boolean, default: true },

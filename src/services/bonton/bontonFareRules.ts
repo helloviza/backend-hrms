@@ -108,6 +108,10 @@ export function parseBontonFareRules(html: string, journey: string): FlatRule[] 
     else unread.add(section);
   }
 
+  // The whole reply is just "Non Refundable".
+  const all = clean(html);
+  if (!found.Cancellation.length && NOT_ALLOWED.test(all)) found.Cancellation.push({ From: "", To: "", Unit: "", Details: all });
+
   const seen = new Set<string>();
   return (["Cancellation", "Reissue"] as const).flatMap((Type) =>
     (unread.has(Type) ? [] : found[Type]).map((b) => ({ JourneyPoints: journey, Type, ...b })))

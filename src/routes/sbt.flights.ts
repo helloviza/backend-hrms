@@ -123,6 +123,7 @@ import {
 } from "../services/bonton/bontonRoutes.js";
 import { bontonEnabledFor } from "../services/bonton/bontonSwitch.js";
 import { searchBontonOneWay } from "../services/bonton/bontonFlights.js";
+import { prefetchBontonRules } from "../services/bonton/bontonRules.js";
 import {
   searchBalances, gateList, gateResults, noneDropped, sellingPriceOf, balanceFlightLists, bontonPgByResultIndex,
   addPgToSelling, bontonGraceMs, withinGrace, withSupplierTags, logSearchMix, type SearchBalances,
@@ -729,6 +730,7 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
           replaced: mOb.replaced + mIb.replaced, tboKept: mOb.tboKept + mIb.tboKept, dropped, balances: bal, bontonOn, bontonTimedOut: late.timedOut,
         }, priceOf);
         const pg = bontonPgByResultIndex([bOb, bIb]);
+        if (bontonOn) void prefetchBontonRules(req, [mOb.list, mIb.list]); // in the background, never awaited
         return res.json(await withSupplierTags(req, addPgToSelling(sellingFlightResults({ Response: {
           ResponseStatus: 1,
           // Each direction keeps its own trace id. A made-up one only for a
@@ -800,6 +802,7 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
     const priceOf = sellingPriceOf(margins);
     const merged = mergeIntoOneWay(result, bontonResults, priceOf);
     const pg = bontonPgByResultIndex([bontonResults]);
+    if (bontonOn) void prefetchBontonRules(req, resultLists(result?.Response?.Results)); // in the background, never awaited
     if (!isReissueSearch) {
       logSearchMix({
         journey: jt === 1 ? "ONE_WAY" : `JT${jt}`, route: `${rest.origin}-${rest.destination}`,

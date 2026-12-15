@@ -11,7 +11,7 @@
 // exactly like its docs; every figure and id is fictional.
 // Real: flights router, sbtFulfil, sbtPaymentGate, houseSbt, bonton services, models, in-memory Mongo.
 // Stubbed: auth / workspace middleware (headers), TBO flight service, Razorpay, mail.
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import mongoose from "mongoose";
@@ -28,6 +28,7 @@ process.env.BONTON_AUTH_BASE_URL = BONTON_BASE;
 process.env.BONTON_FLIGHT_BASE_URL = BONTON_BASE;
 process.env.BONTON_API_KEY = "fictional-api-key";
 process.env.BONTON_SECRET_KEY = "fictional-secret";
+process.env.SBT_BONTON_RULES_PREFETCH = "false"; // on in its own tests only
 process.env.BONTON_BOOK_WAIT_MS = "60";
 process.env.BONTON_BOOK_POLL_MS = "20";
 
@@ -394,6 +395,79 @@ describe("search and fare quote", () => {
       expect(JSON.stringify(r.body)).not.toMatch(/bonton/i);
     }
     expect(callsTo("/flightapi/fare-rules").length).toBeLessThanOrEqual(2); // kept after the first reply
+  });
+
+  it("fare rules with no charge named are kept too; only Retry asks again", async () => {
+    const ask = async (ri: string, retry = false) => as(request(app).post("/api/sbt/flights/farerule"), WHO.employee).send({ ResultIndex: ri, ...(retry ? { retry } : {}) });
+    const ri = bontonResult(await search(WHO.employee)).ResultIndex;
+    handlers["/flightapi/fare-rules"] = () => ({ json: ok("<p>Connect us for charges</p>") });
+    bontonCalls.length = 0;
+    for (let i = 0; i < 2; i++) expect((await ask(ri)).body.Response.MiniFareRules).toEqual([]);
+    expect(callsTo("/flightapi/fare-rules")).toHaveLength(1);
+    await ask(ri, true);
+    expect(callsTo("/flightapi/fare-rules")).toHaveLength(2);
+  });
+
+  describe("fare rules read ahead of the pop-up", () => {
+    const RULES_HTML = "<table><tr><td>Cancellation</td></tr><tr><td>Cancel before hours: 24HRS</td><td>4360</td></tr></table>";
+    const fares = (n: number) => Array.from({ length: n }, (_, i) => ({ ...FLT, id: `FX-P${i}`, purpr: 9000 - i * 100, salpr: 9200 - i * 100,
+      fltseg: [{ ...FLT.fltseg[0], fltno: String(500 + i), airco: i % 2 ? "ZZ" : "YY" }] }));
+    const sendFares = (n: number) => { handlers["/flightapi/search"] = () => ({ raw: gzipSync(Buffer.from(JSON.stringify({ iscmp: true, flt: fares(n), sId: "FX-SEARCH-1", stid: "" }))) }); };
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let info: any;
+    const lines = (m: string) => info.mock.calls.filter((c: any[]) => c[0] === m).map((c: any[]) => c[1]);
+    const summary = () => vi.waitFor(() => { const l = lines("[bonton] fare rules prefetched"); expect(l.length).toBeGreaterThan(0); return l; }, { timeout: 5000 });
+    beforeEach(() => { process.env.SBT_BONTON_RULES_PREFETCH = "true"; process.env.BONTON_RULES_CONCURRENCY = "2"; info = vi.spyOn(sbtLogger, "info"); });
+    afterEach(() => { process.env.SBT_BONTON_RULES_PREFETCH = "false"; info.mockRestore(); });
+
+    it("cheapest first, few at a time, search not held up; the pop-up then reads the kept rules", async () => {
+      sendFares(6);
+      let now = 0, most = 0;
+      handlers["/flightapi/fare-rules"] = async () => { most = Math.max(most, ++now); await pause(40); now--; return { json: ok(RULES_HTML) }; };
+      const s = await search(WHO.employee);
+      expect(callsTo("/flightapi/fare-rules").length).toBeLessThan(6);
+      const [line] = await summary();
+      expect(line).toMatchObject({ route: "DEL-BOM", fares: 6, calls: 6, read: 6, failed: 0, skipped: 0, byAirline: { YY: { calls: 3 }, ZZ: { calls: 3 } } });
+      expect(line.maxMs).toBeGreaterThanOrEqual(line.avgMs);
+      expect(most).toBe(2);
+      const order = callsTo("/flightapi/fare-rules").map((c) => c.body.id);
+      expect(order.slice(0, 2).sort()).toEqual(["FX-P4", "FX-P5"]);
+      expect(order.slice(-2).sort()).toEqual(["FX-P0", "FX-P1"]);
+
+      bontonCalls.length = 0;
+      const r = await as(request(app).post("/api/sbt/flights/farerule"), WHO.employee).send({ ResultIndex: bontonResult(s).ResultIndex });
+      expect(r.body.Response.MiniFareRules[0][0].Details).toBe("INR 4,360");
+      expect(callsTo("/flightapi/fare-rules")).toHaveLength(0);
+      expect(lines("[bonton] fare rules asked by a page")[0]).toMatchObject({ ready: true, outcome: "read", searchAsked: 1, searchReady: 1 });
+      expect(JSON.stringify(info.mock.calls.filter((c: any[]) => /fare rules/.test(c[0])))).not.toContain(String(EMP));
+    });
+
+    it("a newer search by the same user ends the older one's", async () => {
+      sendFares(6);
+      handlers["/flightapi/fare-rules"] = async () => { await pause(120); return { json: ok(RULES_HTML) }; };
+      await search(WHO.employee);
+      await search(WHO.employee);
+      await vi.waitFor(() => expect(lines("[bonton] fare rules prefetched")).toHaveLength(2), { timeout: 5000 });
+      const all = lines("[bonton] fare rules prefetched");
+      expect(all.find((l: any) => l.stopped === "newer_search").skipped).toBeGreaterThan(0);
+      expect(all.find((l: any) => !l.stopped).read).toBe(6);
+    });
+
+    it("Bonton failing: the prefetch gives up early, the search is untouched", async () => {
+      sendFares(10);
+      handlers["/flightapi/fare-rules"] = () => ({ json: fail("RULE001") });
+      expect((await search(WHO.employee)).status).toBe(200);
+      const [line] = await summary();
+      expect(line).toMatchObject({ stopped: "failures", read: 0 });
+      expect(line.failed).toBeLessThanOrEqual(4);
+    });
+
+    it("switched off: no rules call", async () => {
+      process.env.SBT_BONTON_RULES_PREFETCH = "false";
+      await search(WHO.employee);
+      await pause(50);
+      expect(callsTo("/flightapi/fare-rules")).toHaveLength(0);
+    });
   });
 
   it("QUOTE001 (fare gone) → 410, nothing stored", async () => {
