@@ -173,7 +173,7 @@ const { sweepPendingFlightCancellations } = await import("../services/sbtFlightC
 const { sbtLinkPricing, mapSbtToManualBooking } = await import("../services/sbtManualLink.js");
 const { ticketBookingOf } = await import("../services/sbtTicket.js");
 const { default: walletRouter } = await import("./sbt.wallet.js");
-const { resetSupplierBalanceCache, tboSpendable, tboBalanceGateOn } = await import("../services/supplierBalance.js");
+const { supplierBalance, resetSupplierBalanceCache, tboSpendable, tboBalanceGateOn } = await import("../services/supplierBalance.js");
 const { tboBalanceRefusal } = await import("../services/sbtFulfil.js");
 const app = express();
 app.use(express.json());
@@ -903,6 +903,93 @@ describe("balancer 2 — supplier balances gate the search, the checkout and the
     await search(WHO.employee);
     expect(tboAuth.getAgencyBalance).not.toHaveBeenCalled();
     expect(bontonCalls).toHaveLength(0);
+  });
+
+  const wallet = (balance: number, afterMs = 0) => async () => {
+    if (afterMs) await new Promise((r) => setTimeout(r, afterMs));
+    return { json: ok({ balance, currency: "INR" }) };
+  };
+  const walletDown = () => ({ status: 500, json: fail("SYS001") });
+  /** The bontonBalance part of the last search's log line. */
+  const loggedSearch = async (body?: () => Promise<any>) => {
+    const info = vi.spyOn(sbtLogger, "info");
+    const s = await (body ? body() : search(WHO.employee));
+    const line: any = info.mock.calls.filter((c: any[]) => c[0] === "[sbt-search] suppliers").pop()![1];
+    info.mockRestore();
+    return { s, line };
+  };
+  /** Move the clock on, for the balance's age only (timers stay real). */
+  const later = (ms: number) => { const real = Date.now; return vi.spyOn(Date, "now").mockImplementation(() => real.call(Date) + ms); };
+
+  it("the wallet is asked before the Bonton search, and alongside it", async () => {
+    handlers["/flightapi/getWalletBalance"] = wallet(500000, 300);
+    let walletDone = false;
+    const w = handlers["/flightapi/getWalletBalance"];
+    handlers["/flightapi/getWalletBalance"] = async (b) => { const r = await w(b); walletDone = true; return r; };
+    let searchedWhileWaiting = false;
+    const flt = handlers["/flightapi/search"];
+    handlers["/flightapi/search"] = (b) => { searchedWhileWaiting = !walletDone; return flt(b); };
+    const { s, line } = await loggedSearch();
+    const paths = bontonCalls.map((c) => c.path);
+    expect(paths.indexOf("/flightapi/getWalletBalance")).toBeLessThan(paths.indexOf("/flightapi/search"));
+    expect(searchedWhileWaiting).toBe(true);
+    expect(hasBonton(s)).toBe(true);
+    expect(line.bontonBalance).toMatchObject({ source: "read" });
+    expect(line.bontonBalance.droppedBecause).toBeUndefined();
+  });
+
+  it("a slow wallet: the last good balance is used, with its age logged", async () => {
+    process.env.BONTON_BALANCE_SEARCH_MS = "60";
+    await search(WHO.employee);
+    const clock = later(2 * 60_000);
+    try {
+      handlers["/flightapi/getWalletBalance"] = wallet(500000, 300);
+      const { s, line } = await loggedSearch();
+      expect(hasBonton(s)).toBe(true);
+      expect(line.bontonBalance.source).toBe("last_good");
+      expect(line.bontonBalance.ageMs).toBeGreaterThanOrEqual(2 * 60_000);
+      await new Promise((r) => setTimeout(r, 400)); // the late answer lands …
+      expect((await loggedSearch()).line.bontonBalance.source).toBe("cached"); // … and is kept
+    } finally { clock.mockRestore(); delete process.env.BONTON_BALANCE_SEARCH_MS; }
+  });
+
+  it("a failed wallet: last good up to 5 min old; older than that, Bonton is hidden as unreadable", async () => {
+    await search(WHO.employee);
+    handlers["/flightapi/getWalletBalance"] = walletDown;
+    let clock = later(4 * 60_000);
+    try {
+      const a = await loggedSearch();
+      expect(hasBonton(a.s)).toBe(true);
+      expect(a.line.bontonBalance.source).toBe("last_good");
+    } finally { clock.mockRestore(); }
+    clock = later(6 * 60_000);
+    try {
+      const b = await loggedSearch();
+      expect(ris(b.s)).toEqual(["OB"]);
+      expect(b.line.droppedForBalance).toEqual({ TBO: 0, BONTON: 1 });
+      expect(b.line.bontonBalance).toEqual({ source: "none", ageMs: null, droppedBecause: "unreadable", cheapestDroppedNet: 4800 });
+    } finally { clock.mockRestore(); }
+  });
+
+  it("a low balance is logged as low_balance with the cheapest net it could not cover", async () => {
+    handlers["/flightapi/getWalletBalance"] = wallet(3000);
+    const { line } = await loggedSearch();
+    expect(line.bontonBalance).toMatchObject({ source: "read", droppedBecause: "low_balance", cheapestDroppedNet: 4800 });
+    expect(JSON.stringify(line)).not.toContain("3000"); // the balance itself is not logged
+  });
+
+  it("money decisions never use the last good balance: wallet check and checkout refuse when it can't be read", async () => {
+    const q = await quoteBonton(WHO.employee); // the search left a good 500000
+    handlers["/flightapi/getWalletBalance"] = walletDown;
+    const before = callsTo("/flightapi/getWalletBalance").length;
+    expect(await supplierBalance("BONTON", { fresh: true })).toBeNull();
+    const check = await postCheck(WHO.employee, { amount: 6000, product: "flight", legCount: 1, legs: [{ resultIndex: q.ri }] });
+    expect(check.body.reason).toBe("low_balance");
+    expect(callsTo("/flightapi/getWalletBalance").length).toBeGreaterThan(before);
+    const r = await checkout(WHO.employee, q);
+    expect(r.status).toBe(503);
+    expect(callsTo("/flightapi/book")).toHaveLength(0);
+    expect(await used(CUST_WS)).toBe(0);
   });
 
   it("wallet check on a Bonton fare reads the Bonton float, never TBO's; no figure returned", async () => {

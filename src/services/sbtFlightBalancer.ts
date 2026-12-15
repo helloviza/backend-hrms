@@ -27,7 +27,7 @@ import { isBontonResultIndex } from "./bonton/bontonShape.js";
 import { bontonPgCharge } from "./bonton/bontonPg.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
 import { isHouseSbtMember } from "./houseSbt.js";
-import { supplierBalance, supplierBuffer, tboBalanceGateOn, type FlightSupplier } from "./supplierBalance.js";
+import { searchBalance, supplierBuffer, tboBalanceGateOn, type BalanceReading, type FlightSupplier } from "./supplierBalance.js";
 
 type AnyObj = Record<string, any>;
 
@@ -44,15 +44,18 @@ export interface SearchBalances {
   tbo: number | null;
   /** null = unreadable (Bonton: fares dropped). Only read when Bonton is on. */
   bonton: number | null;
+  /** How the Bonton balance was come by, for the log line. */
+  bontonReading?: BalanceReading;
 }
 
-/** The balances a search gates on, read in parallel with the searches. Never rejects. */
+/** The balances a search gates on. Call it BEFORE starting the searches: it
+ *  runs in parallel with them, and Bonton's wallet is asked first. Never rejects. */
 export async function searchBalances(bontonOn: boolean): Promise<SearchBalances> {
   const [tbo, bonton] = await Promise.all([
-    tboBalanceGateOn() ? supplierBalance("TBO") : Promise.resolve(null),
-    bontonOn ? supplierBalance("BONTON") : Promise.resolve(null),
+    tboBalanceGateOn() ? searchBalance("TBO") : Promise.resolve(null),
+    bontonOn ? searchBalance("BONTON") : Promise.resolve(null),
   ]);
-  return { tbo, bonton };
+  return { tbo: tbo?.value ?? null, bonton: bonton?.value ?? null, ...(bonton ? { bontonReading: bonton } : {}) };
 }
 
 /** What the supplier takes from our balance for this fare (its net). */
@@ -66,7 +69,8 @@ function affordable(f: AnyObj, bal: SearchBalances): boolean {
   return bal.tbo == null || netOf(f) <= bal.tbo - supplierBuffer("TBO");
 }
 
-export type Dropped = { TBO: number; BONTON: number };
+/** Fares dropped per supplier; cheapestBonton = the lowest net among Bonton's. */
+export type Dropped = { TBO: number; BONTON: number; cheapestBonton?: number };
 export const noneDropped = (): Dropped => ({ TBO: 0, BONTON: 0 });
 
 /** One list without the fares our balance can't cover. The same array when nothing is dropped. */
@@ -75,7 +79,9 @@ export function gateList(list: AnyObj[], bal: SearchBalances, dropped: Dropped =
   if (bal.tbo == null && !list.some((f) => supplierOf(f) === "BONTON")) return list;
   const kept = list.filter((f) => {
     if (!isFlight(f) || affordable(f, bal)) return true;
-    dropped[supplierOf(f)]++;
+    const s = supplierOf(f);
+    dropped[s]++;
+    if (s === "BONTON") dropped.cheapestBonton = Math.min(dropped.cheapestBonton ?? Infinity, netOf(f));
     return false;
   });
   return kept.length === list.length ? list : kept;
@@ -313,11 +319,14 @@ export interface SearchMix {
   replaced?: number;
   tboKept?: number;
   dropped?: Dropped;
+  /** The balances the search gated on. */
+  balances?: SearchBalances;
   bontonOn: boolean;
   bontonTimedOut?: boolean;
 }
 
-/** One line per search: results per supplier, twins replaced, cheapest supplier per list. */
+/** One line per search: results per supplier, twins replaced, cheapest supplier
+ *  per list, and why Bonton fares were dropped (bontonBalance). */
 export function logSearchMix(mix: SearchMix, priceOf: (f: AnyObj) => number): void {
   const results = { TBO: 0, BONTON: 0 };
   const cheapest: Array<FlightSupplier | null> = [];
@@ -332,6 +341,8 @@ export function logSearchMix(mix: SearchMix, priceOf: (f: AnyObj) => number): vo
     }
     cheapest.push(best ? supplierOf(best) : null);
   }
+  const { cheapestBonton, ...dropped } = mix.dropped || noneDropped();
+  const reading = mix.balances?.bontonReading;
   sbtLogger.info("[sbt-search] suppliers", {
     journey: mix.journey,
     route: mix.route,
@@ -340,7 +351,15 @@ export function logSearchMix(mix: SearchMix, priceOf: (f: AnyObj) => number): vo
     duplicatesReplaced: mix.replaced || 0,
     duplicatesKeptTbo: mix.tboKept || 0,
     cheapestSupplier: cheapest.length === 1 ? cheapest[0] : cheapest,
-    droppedForBalance: mix.dropped || noneDropped(),
+    droppedForBalance: dropped,
+    ...(reading ? { bontonBalance: {
+      source: reading.source,
+      ageMs: reading.ageMs,
+      ...(dropped.BONTON ? {
+        droppedBecause: reading.value == null ? "unreadable" : "low_balance",
+        cheapestDroppedNet: cheapestBonton,
+      } : {}),
+    } } : {}),
     ...(mix.bontonTimedOut ? { bontonTimedOut: true } : {}),
   });
 }

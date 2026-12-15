@@ -703,13 +703,13 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
         const bontonOn = await bontonEnabledFor(req);
         const pax = { adults: rest.adults, children: rest.children, infants: rest.infants, cabinClass: rest.cabinClass };
         const bontonStop = new AbortController();
+        const balances = searchBalances(bontonOn); // first: runs alongside the searches
         const bontonLegs: Promise<any[][]> = bontonOn
           ? Promise.all([
               searchBontonOneWay(req, { origin: rest.origin, destination: rest.destination, departDate: rest.departDate, ...pax }, bontonStop.signal),
               searchBontonOneWay(req, { origin: rest.destination, destination: rest.origin, departDate: rest.returnDate, ...pax }, bontonStop.signal),
             ])
           : Promise.resolve([[], []]);
-        const balances = searchBalances(bontonOn);
         const [ob, ib] = await searchOneWayLegs([outboundLeg, returnLeg]);
         const late = bontonOn ? await withinGrace(bontonLegs, bontonGraceMs(), [[], []] as any[][], bontonStop) : { value: [[], []] as any[][], timedOut: false };
         const bal: SearchBalances = await balances;
@@ -726,7 +726,7 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
         const mIb = balanceFlightLists(tIb, bIb, priceOf);
         logSearchMix({
           journey: "RETURN_SPLIT", route: `${rest.origin}-${rest.destination}`, lists: [mOb.list, mIb.list],
-          replaced: mOb.replaced + mIb.replaced, tboKept: mOb.tboKept + mIb.tboKept, dropped, bontonOn, bontonTimedOut: late.timedOut,
+          replaced: mOb.replaced + mIb.replaced, tboKept: mOb.tboKept + mIb.tboKept, dropped, balances: bal, bontonOn, bontonTimedOut: late.timedOut,
         }, priceOf);
         const pg = bontonPgByResultIndex([bOb, bIb]);
         return res.json(await withSupplierTags(req, addPgToSelling(sellingFlightResults({ Response: {
@@ -764,6 +764,10 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
     // Reissue searches, Advance Search and Special Return stay TBO-only.
     const isReissueSearch = tboSearchPayload.SearchType != null;
     const bontonOn = jt === 1 && !isReissueSearch && await bontonEnabledFor(req);
+    // Balance gating (services/sbtFlightBalancer.ts); never on a reissue search
+    // (its fares are differences, not what TBO takes from our balance).
+    // Started first: it runs alongside the searches.
+    const balances: Promise<SearchBalances> = isReissueSearch ? Promise.resolve({ tbo: null, bonton: null }) : searchBalances(bontonOn);
     const bontonStop = new AbortController();
     const bontonOneWay: Promise<any[]> = bontonOn
       ? searchBontonOneWay(req, {
@@ -771,9 +775,6 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
           adults: rest.adults, children: rest.children, infants: rest.infants, cabinClass: rest.cabinClass,
         }, bontonStop.signal)
       : Promise.resolve([]);
-    // Balance gating (services/sbtFlightBalancer.ts); never on a reissue search
-    // (its fares are differences, not what TBO takes from our balance).
-    const balances: Promise<SearchBalances> = isReissueSearch ? Promise.resolve({ tbo: null, bonton: null }) : searchBalances(bontonOn);
     let result: any;
     let tboErr: unknown = null;
     try {
@@ -803,7 +804,7 @@ router.post("/search", requireSBT, requireFlightAccess, async (req: any, res: an
       logSearchMix({
         journey: jt === 1 ? "ONE_WAY" : `JT${jt}`, route: `${rest.origin}-${rest.destination}`,
         lists: resultLists(result?.Response?.Results), replaced: merged.replaced, tboKept: merged.tboKept,
-        dropped, bontonOn, bontonTimedOut: late.timedOut,
+        dropped, balances: bal, bontonOn, bontonTimedOut: late.timedOut,
       }, priceOf);
     }
 
