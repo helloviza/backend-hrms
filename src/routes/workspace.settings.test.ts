@@ -44,7 +44,7 @@ import settingsRouter from "./workspace.settings.js";
 
 const HOUSE_WORKSPACE_ID = "69679a7628330a58d29f2254";
 const WORKSPACE_ID = "workspace0000000000000001";
-const CUSTOMER_ID = "customer0000000000000001";
+const CUSTOMER_ID = "6b00000000000000000000c1";
 
 const REAL_WS_DOC = {
   pan: "AACCC6485E",
@@ -89,14 +89,14 @@ describe("GET /workspace/settings — company-info prefill", () => {
     expect(res.body.gstNumber).toBe("29AACCC6485E1ZH");
     expect(res.body.companyName).toBe("CSTEP Pvt Ltd");
     expect(res.body.companyEmail).toBe("lalitha@cstep.in");
-    expect(res.body.companyPhone).toBe("+91 9880159470");
+    expect(res.body.companyPhone).toBe("9880159470"); // digits, as the supplier takes it
   });
 
   it("prefers Customer.billingPhone over Customer.phone when both are set", async () => {
-    custFindOneMock.mockReturnValue({ email: "a@b.com", phone: "+91111", billingPhone: "+91222" });
+    custFindOneMock.mockReturnValue({ email: "a@b.com", phone: "+91 98100 00001", billingPhone: "+91 98100 00002" });
     const app = makeApp({ sub: "u1", roles: ["CUSTOMER"] }, WORKSPACE_ID);
     const res = await request(app).get("/");
-    expect(res.body.companyPhone).toBe("+91222");
+    expect(res.body.companyPhone).toBe("9810000002");
   });
 
   it("blanks every company-info field when a customer session resolves to HOUSE", async () => {

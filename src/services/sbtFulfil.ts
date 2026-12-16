@@ -50,6 +50,7 @@ import { flightLegsExpired, hotelQuoteExpired, FLIGHT_SESSION_EXPIRED, HOTEL_SES
 import { isBontonResultIndex } from "./bonton/bontonShape.js";
 import { fulfilBontonLeg } from "./bonton/bontonFulfil.js";
 import { bontonCheckoutRefusal, bontonFloatRefusal } from "./bonton/bontonCheckout.js";
+import { supplierGstOf } from "./companyGst.js";
 import { supplierBalance, supplierBuffer, tboBalanceGateOn } from "./supplierBalance.js";
 
 type AnyObj = Record<string, any>;
@@ -619,7 +620,7 @@ async function fulfilClaimedRow(
         paymentRowId: String(row._id), legAmount, multiCityGroupId: groupId, legIndex: b.i, legCount: legs.length,
         coveredResultIndexes, ...(returnTrip ? { tripType: "RETURN" } : {}),
         // Supplier facts set in-process only (never from a request body).
-        ...(b.bonton ? { provider: "BONTON", bonton: b.bonton } : {}),
+        ...(b.bonton ? { provider: "BONTON", bonton: b.bonton, supplierGst: supplierGstOf(b.leg.request.Passengers) } : {}),
       } }));
       const docId = String(saved.body?.booking?._id || "");
       if (docId) bookingDocIds.push(docId);

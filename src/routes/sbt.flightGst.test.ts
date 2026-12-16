@@ -274,3 +274,45 @@ describe("N3: corporate PAN falls back to the Customer's panNumber", () => {
     expect(tbo.ticketLCC.mock.calls[1][0].isCorporate).toBeUndefined();
   });
 });
+
+describe("the GST sent to TBO is kept on the booking", () => {
+  const save = (b: { pnr: string; bookingId: unknown }, extra: Record<string, unknown> = {}) =>
+    asStaff(request(app).post("/api/sbt/flights/bookings/save")).send({
+      pnr: b.pnr, bookingId: String(b.bookingId), ticketId: "1", traceId: "T1", resultIndex: "RI-1",
+      origin: { code: "DEL", city: "Delhi" }, destination: { code: "BOM", city: "Mumbai" },
+      departureTime: "2026-12-20T06:30:00", arrivalTime: "2026-12-20T08:45:00", airlineCode: "6E", airlineName: "IndiGo",
+      flightNumber: "6E101", baseFare: 1, totalFare: 1, passengers: [{ firstName: "Asha", lastName: "Rao", paxType: "adult", isLead: true }],
+      ...extra,
+    });
+  const SENT = {
+    gstin: CLIENT_GST.GSTNumber, companyName: CLIENT_GST.GSTCompanyName, address: CLIENT_GST.GSTCompanyAddress,
+    phone: CLIENT_GST.GSTCompanyContactNumber, email: CLIENT_GST.GSTCompanyEmail,
+  };
+
+  it("LCC: the booking stores what went on the lead passenger, not what the save body says", async () => {
+    fareGst = { GSTAllowed: true, IsGSTMandatory: false };
+    const t = await ticketLcc(await quote());
+    const r = t.body.Response.Response;
+    const s = await save({ pnr: r.PNR, bookingId: r.BookingId }, { supplierGst: { gstin: "29BOGUS" } });
+    expect(s.status).toBe(200);
+    expect(((await col("sbtbookings").findOne({ pnr: r.PNR })) as any).supplierGst).toEqual(SENT);
+  });
+
+  it("GDS: sent at /book, stored on the booking", async () => {
+    fareGst = { GSTAllowed: true, IsGSTMandatory: false };
+    const q = await quote("RI-GDS");
+    const b = await asStaff(request(app).post("/api/sbt/flights/book")).send({
+      TraceId: "T1", ResultIndex: "RI-GDS", Passengers: pax(), quoteIds: [q], paymentMode: "official", isLCC: false,
+    });
+    expect(b.status).toBe(200);
+    expect((await save({ pnr: "GDS1", bookingId: 8100 })).status).toBe(200);
+    expect(((await col("sbtbookings").findOne({ pnr: "GDS1" })) as any).supplierGst).toEqual(SENT);
+  });
+
+  it("a fare that takes no GST stores none", async () => {
+    fareGst = { GSTAllowed: false, IsGSTMandatory: false };
+    const r = (await ticketLcc(await quote())).body.Response.Response;
+    expect((await save({ pnr: r.PNR, bookingId: r.BookingId }, { supplierGst: SENT })).status).toBe(200);
+    expect(((await col("sbtbookings").findOne({ pnr: r.PNR })) as any).supplierGst).toBeUndefined();
+  });
+});

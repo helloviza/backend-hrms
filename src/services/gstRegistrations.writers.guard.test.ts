@@ -35,6 +35,7 @@ const ALLOWED: Record<string, [number, string]> = {
   "scripts/backfillCustomerBilling.ts": [1, "query filter (selection unchanged; no longer writes the GSTIN)"],
   "scripts/importZohoContacts.ts": [1, "query filter (match an existing customer by GSTIN)"],
   "scripts/seed-d2c-house-identities.ts": [3, "dev seed: HOUSE customer's state, no GSTIN"],
+  "services/companyGst.ts": [1, "reads the registrations for the SBT GST pre-fill (a ternary, no write)"],
   "services/loyalty.ts": [1, "query filter (same-PAN suggestions)"],
 };
 

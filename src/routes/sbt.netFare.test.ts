@@ -577,6 +577,19 @@ describe("hotel booking: the server supplies NetAmount and the RSP floor", () =>
     expect(JSON.stringify(reg.body)).toContain("10000");
   });
 
+  it("the chosen GST reaches TBO on the lead guest and is kept on the booking", async () => {
+    const pb = await prebook();
+    const gstInfo = { gstin: "07AAHCM5991L1ZS", companyName: "Kestrel Labs", companyAddress: "New Delhi", companyPhone: "9810000001", companyEmail: "ap@kestrel.test" };
+    const r = await book(pb.body.quoteId, { gstInfo, ValidationFlags: { GSTAllowed: true } });
+    expect(r.body.status).toBe("TICKETED");
+    expect(hotelBookBodies[0].HotelRoomsDetails[0].HotelPassenger[0]).toMatchObject({
+      GSTNumber: gstInfo.gstin, GSTCompanyName: "Kestrel Labs", GSTCompanyAddress: "New Delhi", GSTCompanyContactNumber: "9810000001", GSTCompanyEmail: "ap@kestrel.test",
+    });
+    expect(((await col("sbthotelbookings").findOne({})) as any).supplierGst).toEqual({
+      gstin: gstInfo.gstin, companyName: "Kestrel Labs", address: "New Delhi", phone: "9810000001", email: "ap@kestrel.test",
+    });
+  });
+
   it("the RSP floor is checked against the server's quote, never the browser's", async () => {
     const pb = await prebook();
     // The server's price is below the supplier floor on this quote.

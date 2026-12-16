@@ -6,6 +6,7 @@ import { returnJourneyStart } from "../services/flightLegs.js";
 import { attachMirrorResyncHooks, updatedTopLevelPaths } from "../utils/mirrorResyncHooks.js";
 import { SBT_LINK_INDEX_NAME, PriceLockedError, lockedPricingChanges } from "../utils/sbtLinkLock.js";
 import { BillToSchema, type BillTo } from "./billToSchema.js";
+import { SupplierGstSchema, type SupplierGstSnapshot } from "./supplierGstSchema.js";
 import { travelLookup } from "../data/destinationLookup.js";
 import { loadTicketRows, ticketDeparture, ticketCabin, realCabin, firstStop } from "../services/ticketFallback.js";
 
@@ -386,6 +387,8 @@ export interface IManualBooking extends Document {
    * client block and the place of supply. Absent = the company, as before.
    */
   billTo?: BillTo;
+  /** Company GST sent to the supplier with this booking (unset = none sent). */
+  supplierGst?: SupplierGstSnapshot;
   /** Saved although its PNR matched an SBT booking (§3.4). */
   duplicateAck?: { at: Date; by?: Schema.Types.ObjectId; byName?: string; matches: Record<string, unknown>[] };
   // Free-form bag (Demo Platform uses metadata.demoRef for seed idempotency;
@@ -714,6 +717,7 @@ const ManualBookingSchema = new Schema<IManualBooking>(
       default: undefined,
     },
     billTo: { type: BillToSchema, default: undefined },
+    supplierGst: { type: SupplierGstSchema, default: undefined },
     duplicateAck: {
       type: new Schema(
         {

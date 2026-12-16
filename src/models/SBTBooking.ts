@@ -4,6 +4,7 @@ import TravelBooking from "./TravelBooking.js";
 import { attachMirrorResyncHooks } from "../utils/mirrorResyncHooks.js";
 import { queueManualLink, queueManualLinks } from "../services/sbtManualLinkTrigger.js";
 import { BillToSchema, type BillTo } from "./billToSchema.js";
+import { SupplierGstSchema, type SupplierGstSnapshot } from "./supplierGstSchema.js";
 import { travelCanonicalCity as canonicalCity, travelCountryFor as countryFor } from "../data/destinationLookup.js";
 import { internationalFrom, sbtFlightAnalytics } from "../services/travelMirrorAnalytics.js";
 import { sbtCabin } from "../services/ticketFallback.js";
@@ -202,6 +203,8 @@ export interface ISBTBooking extends Document {
   /** Snapshots from the checkout payment row (spec §3.6 / §3.7). */
   walletMode?: "PREPAID" | "POSTPAID" | null;
   billTo?: BillTo;
+  /** Company GST sent to the supplier with this booking (unset = none sent). */
+  supplierGst?: SupplierGstSnapshot;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -462,6 +465,7 @@ const SBTBookingSchema = new Schema(
     manualLinkAlertedAt: { type: Date, default: undefined },
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },
     billTo: { type: BillToSchema, default: undefined },
+    supplierGst: { type: SupplierGstSchema, default: undefined },
   },
   { timestamps: true },
 );

@@ -83,6 +83,7 @@ import {
 import { TBO_URLS } from "../config/tboUrls.js";
 import { hotelBookingRefundable, hotelCancelNow, tboRoomRefundable } from "../services/sbtHotelRefund.js";
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
+import { supplierGstOf } from "../services/companyGst.js";
 import {
   recordHotelSearch, searchedAtOf, hotelBookingCodeOpen, forgetHotelBookingCode, internationalOf,
 } from "../services/sbtSessionAge.js";
@@ -1534,9 +1535,12 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
     const _bookUserId = req.user?._id ?? req.user?.id ?? req.user?.sub;
     if (_bookUserId && req.workspaceObjectId) {
       try {
+        // The company GST going to TBO with this booking (bookings/save never sets it).
+        const supplierGst = supplierGstOf(HotelRoomsDetails.flatMap((r: any) => r?.HotelPassenger ?? []));
         await SBTHotelBooking.create({
           clientReferenceId: clientRef,
           status: "PENDING",
+          ...(supplierGst ? { supplierGst } : {}),
           ...(isTestBook ? { isTest: true, testSimulated: true } : {}),
           ...(_sellingQuote ? { serverSellingTotal: Math.round(Number(_sellingQuote.serverDisplayFare) || 0) } : {}),
           // Our cost, from the server quote — bookings/save never takes these from the body.

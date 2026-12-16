@@ -164,6 +164,15 @@ async function rawFlight(over: Record<string, any> = {}) {
 /* ── mapping ──────────────────────────────────────────────────────── */
 
 describe("mapping (§3.1)", () => {
+  it("the GST sent to the supplier is copied from the SBT booking; none sent → none stored", async () => {
+    const supplierGst = { gstin: "07AAHCM5991L1ZS", companyName: "Osprey Labs", address: "New Delhi", phone: "9810000001", email: "ap@osprey.test" };
+    const withGst = await rawFlight({ supplierGst });
+    const without = await rawFlight({ pnr: "NOGST1", bookingId: "1882999" });
+    for (const s of [withGst, without]) await svc.ensureLinkedManualBooking("SBTBooking", s, { via: "AUTO" });
+    expect(((await ManualBooking.findOne({ "sbtLink.bookingId": withGst._id }).lean()) as any).supplierGst).toEqual(supplierGst);
+    expect(((await ManualBooking.findOne({ "sbtLink.bookingId": without._id }).lean()) as any).supplierGst).toBeUndefined();
+  });
+
   it("one-way flight: locked API + charged price, grandTotal === totalFare, legs, passengers, bookedBy = the SBT user", async () => {
     const sbt = await rawFlight();
     const r = await svc.ensureLinkedManualBooking("SBTBooking", sbt, { via: "AUTO" });

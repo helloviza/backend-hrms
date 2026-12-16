@@ -4,6 +4,7 @@ import TravelBooking from "./TravelBooking.js";
 import { attachMirrorResyncHooks } from "../utils/mirrorResyncHooks.js";
 import { queueManualLink, queueManualLinks } from "../services/sbtManualLinkTrigger.js";
 import { BillToSchema, type BillTo } from "./billToSchema.js";
+import { SupplierGstSchema, type SupplierGstSnapshot } from "./supplierGstSchema.js";
 import { parseTBODate } from "../lib/tbo-date.js";
 import { travelCanonicalCity as canonicalCity, travelCountryFor as countryFor } from "../data/destinationLookup.js";
 import { resolveSbtTenantId } from "../services/sbtMirrorTenant.js";
@@ -154,6 +155,8 @@ export interface ISBTHotelBooking extends Document {
   /** Snapshots from the checkout payment row (spec §3.6 / §3.7). */
   walletMode?: "PREPAID" | "POSTPAID" | null;
   billTo?: BillTo;
+  /** Company GST sent to the supplier with this booking (unset = none sent). */
+  supplierGst?: SupplierGstSnapshot;
   /** Set once the booking is cancelled under the refund-record rules
    *  (services/sbtHotelTboSync.ts): source PLUMBOX / EXTERNAL, refundStatus
    *  AWAITING_SUPPLIER → SETTLED, and the settled figures. */
@@ -314,6 +317,7 @@ const SBTHotelBookingSchema = new Schema(
     manualLinkAlertedAt: { type: Date, default: undefined },
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },
     billTo: { type: BillToSchema, default: undefined },
+    supplierGst: { type: SupplierGstSchema, default: undefined },
     cancellation: { type: Schema.Types.Mixed, default: undefined },
     externalCancellation: { type: Schema.Types.Mixed, default: undefined },
     cancelFollow: { type: Schema.Types.Mixed, default: undefined },

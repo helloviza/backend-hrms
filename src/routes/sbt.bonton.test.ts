@@ -556,6 +556,14 @@ describe("checkout and booking", () => {
     expect(t).toMatchObject({ pnr: "ZZ9K1Q", airlineCode: "ZZ", flightNumber: "101", refundable: true });
   });
 
+  it("the GST sent to Bonton is kept on the booking", async () => {
+    const q = await quoteBonton(WHO.employee);
+    const gst = { GSTNumber: "07AAHCM5991L1ZS", GSTCompanyName: "Kestrel Labs", GSTCompanyAddress: "New Delhi", GSTCompanyContactNumber: "9810000001", GSTCompanyEmail: "ap@cust.test" };
+    expect((await checkout(WHO.employee, q, PAX(gst))).body.status).toBe("TICKETED");
+    expect(callsTo("/flightapi/book")[0].body).toMatchObject({ gstno: gst.GSTNumber, gstcn: "Kestrel Labs", gstad: "New Delhi" });
+    expect((await bookings())[0].supplierGst).toEqual({ gstin: gst.GSTNumber, companyName: "Kestrel Labs", address: "New Delhi", phone: "9810000001", email: "ap@cust.test" });
+  });
+
   it("still pending after the wait: charged once, no refund, SUPPLIER_PENDING; the sync confirms it later", async () => {
     bookingStatus = "In Process";
     const q = await quoteBonton(WHO.employee);

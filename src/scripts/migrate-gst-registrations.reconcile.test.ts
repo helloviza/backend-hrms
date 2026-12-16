@@ -199,7 +199,8 @@ describe("migration --apply --hold: classification", () => {
       const o = before.get(kind);
       expect(o.preview.status, kind).toBe(200);
       expect(o.tbo.status, kind).toBe(200);
-      expect(o.tbo.body.gstNumber, kind).toMatch(/^[0-9A-Z]{15}$/);
+      // A GSTIN that fails validation is not offered to the booking pages.
+      expect(o.tbo.body.gstNumber, kind).toMatch(kind === "BAD_GSTIN" ? /^$/ : /^[0-9A-Z]{15}$/);
     }
     // A state on file → a real invoice with a tax type; Haryana seller.
     expect(before.get("BAD_GSTIN").generate).toMatchObject({ status: 201, body: { supplyType: "IGST" } });

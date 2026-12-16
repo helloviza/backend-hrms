@@ -274,7 +274,11 @@ export async function keepSupplierResponse(req: AnyObj, bookingId: unknown, resp
   const id = bookingId != null ? String(bookingId) : "";
   if (!rowId || !id || id === "0") return;
   try {
-    await SBTPayment.updateOne({ _id: rowId }, { $push: { supplierResponses: { bookingId: id, response, at: new Date() } } });
+    await SBTPayment.updateOne({ _id: rowId }, { $push: { supplierResponses: {
+      bookingId: id, response, at: new Date(),
+      // The GST that went with it (the Book / Ticket handler sets it).
+      ...(req.supplierGst ? { gst: req.supplierGst } : {}),
+    } } });
   } catch (err: any) {
     sbtLogger.warn("[sbt-quote] supplier response not kept", { bookingId: id, err: err?.message });
   }
@@ -289,6 +293,15 @@ export function supplierResponseFor(rows: unknown, bookingId: unknown): AnyObj |
     if (String(r?.bookingId ?? "") === id && r?.response) return r.response as AnyObj;
   }
   return null;
+}
+
+/** The GST sent to the supplier with a TBO BookingId (a GDS booking sends it at
+ *  Book, not at Ticket) — null when none was. */
+export function supplierGstFor(rows: unknown, bookingId: unknown): AnyObj | null {
+  const id = String(bookingId ?? "");
+  if (!id || !Array.isArray(rows)) return null;
+  const r = (rows as AnyObj[]).find((x) => String(x?.bookingId ?? "") === id && x?.gst?.gstin);
+  return r?.gst ?? null;
 }
 
 /* ───────────────────────── hotels ───────────────────────── */

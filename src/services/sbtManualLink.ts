@@ -295,6 +295,8 @@ export function mapSbtToManualBooking(model: SbtLinkModel, sbt: AnyObj, ctx: Lin
     isDemo: sbt.isDemo === true,
     createdByDemoUser: sbt.createdByDemoUser === true,
     ...(ctx.billTo ? { billTo: ctx.billTo } : {}),
+    // The GST the supplier was given (who the airline / hotel invoices).
+    ...(sbt.supplierGst?.gstin ? { supplierGst: sbt.supplierGst } : {}),
     pricingLocked: {
       at: now, by: "SYSTEM", reason: "SBT_API_PRICE",
       actualPrice, quotedPrice, gstMode: "ON_MARKUP", gstPercent: 18, currency: "INR", type: lockedType,

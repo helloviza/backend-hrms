@@ -81,7 +81,7 @@ export interface ISBTPayment extends Document {
   result?: Record<string, any>; // summary the browser shows (PNRs, confirmation no.)
   // FLIGHT — the supplier's full Book / Ticket response per TBO BookingId. The
   // customer's copy is stripped of fares; /bookings/save reads the net from here.
-  supplierResponses?: Array<{ bookingId: string; response: unknown; at: Date }>;
+  supplierResponses?: Array<{ bookingId: string; response: unknown; at: Date; gst?: Record<string, any> }>;
   // The margin the quotes recorded (services/sbtPaymentGate.ts PaymentMargin):
   // percent, source, override id, defaults version, amount, and per leg.
   margin?: Record<string, any> | null;

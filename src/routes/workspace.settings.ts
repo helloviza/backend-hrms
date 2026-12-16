@@ -5,9 +5,10 @@ import { requireRoles } from "../middleware/roles.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import Customer from "../models/Customer.js";
 import mongoose from "mongoose";
-import { normalizeGstStatus, validateRegisteredGstin, type GstStatus } from "../utils/customerGst.js";
+import { normalizeGstStatus, validateRegisteredGstin } from "../utils/customerGst.js";
 import { normalizeGstin } from "../utils/gstinState.js";
 import { GST_ACCESS_REQUIRED_MESSAGE, applyLegacyGstFields, sendGstRegistrationError } from "../services/gstRegistrations.js";
+import { companyGstForWorkspace, loadSettingsWorkspace } from "../services/companyGst.js";
 import { canManageGstRegistrations } from "../services/gstRegistrationAccess.js";
 
 const r = Router();
@@ -295,11 +296,10 @@ r.get(
       const workspaceId = req.workspaceId;
       const user = (req as any).user;
 
-      const ws = workspaceId
-        ? await CustomerWorkspace.findById(workspaceId)
-            .select("payrollConfig attendanceConfig pan gstNumber companyName address customerId")
-            .lean()
-        : null;
+      const ws = await loadSettingsWorkspace(
+        workspaceId,
+        "payrollConfig attendanceConfig pan gstNumber companyName address customerId",
+      );
 
       // Guard: a customer session must never resolve to the Plumtrips HOUSE
       // workspace — that would put Plumtrips' own PAN/GST/contact details on
@@ -310,34 +310,25 @@ r.get(
       const isHouseForCustomer =
         isCustomerUser(user) && String(workspaceId || "") === PLUMTRIPS_HOUSE_WORKSPACE_ID;
 
-      let companyEmail = "";
-      let companyPhone = "";
-      let gstStatus: GstStatus = "NOT_SET";
-      if (ws && !isHouseForCustomer && (ws as any).customerId) {
-        const cust = await Customer.findOne({ _id: (ws as any).customerId })
-          .select("email phone billingPhone gstStatus")
-          .lean();
-        gstStatus = normalizeGstStatus((cust as any)?.gstStatus);
-        // billingPhone is the dedicated accounts/billing contact number
-        // (populated from onboarding + Zoho "Billing Phone" import); phone
-        // is the general primary contact. No equivalent billingEmail field
-        // exists on Customer today, so email falls back to the general one.
-        companyEmail = (cust as any)?.email || "";
-        companyPhone = (cust as any)?.billingPhone || (cust as any)?.phone || "";
-      }
+      // GST comes from the company's own record (services/companyGst.ts), not
+      // from this workspace's partial copy of it.
+      const gst = await companyGstForWorkspace(isHouseForCustomer ? null : ws);
+      const wsAddress = (ws as any)?.address;
 
       return res.json({
         payrollConfig: (ws as any)?.payrollConfig || {},
         attendanceConfig: (ws as any)?.attendanceConfig || {},
         pan: isHouseForCustomer ? "" : (ws as any)?.pan || "",
-        // UNREGISTERED (B2C): no GSTIN to pre-fill, and SBT hides its GST
-        // block — the booking routes also drop any GST detail server-side.
-        gstNumber: isHouseForCustomer || gstStatus === "UNREGISTERED" ? "" : (ws as any)?.gstNumber || "",
-        gstStatus,
-        companyName: isHouseForCustomer ? "" : (ws as any)?.companyName || "",
-        address: isHouseForCustomer ? null : (ws as any)?.address || null,
-        companyEmail,
-        companyPhone,
+        gstStatus: gst.gstStatus,
+        // The GSTINs the SBT pages offer, the default first. Empty for an
+        // UNREGISTERED (B2C) company and for HOUSE.
+        gstOptions: gst.options,
+        // One-GSTIN fields, for pages opened before gstOptions existed.
+        gstNumber: gst.options[0]?.gstin || "",
+        companyName: isHouseForCustomer ? "" : gst.options[0]?.companyName || (ws as any)?.companyName || gst.companyName,
+        address: isHouseForCustomer ? null : wsAddress?.line1 ? wsAddress : gst.address ? { line1: gst.address } : wsAddress || null,
+        companyEmail: gst.options[0]?.email || gst.email,
+        companyPhone: gst.phone,
       });
     } catch (err) {
       return next(err);

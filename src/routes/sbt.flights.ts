@@ -101,6 +101,7 @@ import {
   applyQuoteGst,
   keepSupplierResponse,
   supplierResponseFor,
+  supplierGstFor,
   customerFlightBooking,
 } from "../services/sbtQuote.js";
 import {
@@ -111,6 +112,7 @@ import {
   getCheckoutHandler,
 } from "../services/sbtFulfil.js";
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
+import { supplierGstOf } from "../services/companyGst.js";
 import { personName } from "../services/actorNames.js";
 import { tboCancelGuard, confirmExternalRefund, externalRefundCalc, ALREADY_CANCELLED_TEXT, PARTLY_CANCELLED_TEXT } from "../services/sbtFlightTboSync.js";
 import { flightExpectedRefund } from "../services/sbtRefundExpected.js";
@@ -1156,6 +1158,7 @@ router.post("/book", requireSBT, requireFlightAccess, ...sbtBookerGuards, requir
     const bookGst = applyQuoteGst(applyQuoteFares(bookPassengers, bookNet.ob), bookNet.ob);
     if (isRefusal(bookGst)) return res.status(bookGst.status).json({ error: bookGst.error, code: bookGst.code });
     const bookNetPassengers = bookGst.passengers;
+    req.supplierGst = supplierGstOf(bookNetPassengers); // kept on the booking
 
     const data = await bookFlight({ ...req.body, Passengers: bookNetPassengers, IsGSTMandatory: bookGst.isGstMandatory, isNDC: bookIsNDC, airlineCode: bookAirlineCode, destinationCode: req.body?.destinationCode, isCorporate: bookIsCorporate, corporatePAN: bookCorporatePAN }) as any;
 
@@ -1363,6 +1366,7 @@ router.post("/ticket-lcc", requireAuth, requireSBT, requireFlightAccess, ...sbtB
       const obGst = applyQuoteGst(applyQuoteFares(b.Passengers, net.ob), net.ob);
       if (isRefusal(obGst)) return res.status(obGst.status).json({ error: obGst.error, code: obGst.code });
       b.Passengers = obGst.passengers;
+      req.supplierGst = supplierGstOf(obGst.passengers); // kept on the booking
       b.IsGSTMandatory = obGst.isGstMandatory;
       b.returnIsGSTMandatory = obGst.isGstMandatory;
       if (splitReturn && net.ib) {
@@ -2080,6 +2084,9 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
     // fares, so it is only a fallback for the demo simulator.
     const serverRaw = supplierResponseFor(payFacts?.supplierResponses, b.bookingId);
     const saveRaw: any = serverRaw ?? b.raw;
+    // The company GST the supplier was sent: kept by /book or /ticket-lcc on the
+    // payment row, or handed over in-process for a Bonton leg — never the body.
+    const supplierGst = (req as any).sbtFulfil?.supplierGst ?? supplierGstFor(payFacts?.supplierResponses, b.bookingId);
 
     let normNetAmount = 0;
     let tboBaseFare: number | null = null;
@@ -2208,6 +2215,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       // Snapshots from the payment row (spec §3.6 / §3.7) — never from the body.
       ...(payFacts?.walletMode ? { walletMode: payFacts.walletMode } : {}),
       ...(payFacts?.billTo ? { billTo: payFacts.billTo } : {}),
+      ...(supplierGst ? { supplierGst } : {}),
       fareBreakdown: b.fareBreakdown || undefined,
       ticketingStatus: b.ticketingStatus || "NOT_ATTEMPTED",
       bookedAt: new Date(),
