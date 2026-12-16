@@ -35,6 +35,7 @@ import { syncMembershipFromUser } from "../services/workspaceMembership.service.
 import WorkspaceMembership from "../models/WorkspaceMembership.js";
 import { renameUser, splitPersonName } from "../services/personNames.js";
 import { toCanonical } from "../utils/phone.js";
+import { LeaderRoleError, setWorkspaceLeader } from "../services/workspaceLeaderRole.js";
 import { actorName as actorNameOf, personName } from "../services/actorNames.js";
 import { linkLoginToUnlinkedProfileSafe } from "../services/travellerProfileLink.js";
 import { clearMembershipCache, MEMBERSHIP_REVOKED_BODY } from "../middleware/requireWorkspace.js";
@@ -221,6 +222,30 @@ export function isStaffPrivileged(u: any) {
     r.includes("HR_ADMIN")
   );
 }
+
+/** Plumtrips HR / Admin / SuperAdmin — the same people as the Permissions page. */
+function isStaffAdmin(req: any): boolean {
+  const roles = (Array.isArray(req.user?.roles) ? req.user.roles : [req.user?.role]).map((r: any) =>
+    String(r || "").trim().toUpperCase().replace(/[\s\-_]/g, ""),
+  );
+  return isPlatformStaff(req) && roles.some((r: string) => ["ADMIN", "SUPERADMIN", "HR"].includes(r));
+}
+
+/**
+ * A lower role typed for someone who is already a Workspace Leader would change
+ * only the roster: their login keeps the leader role and the next sign-in puts
+ * it back. Stopping a leader goes through PATCH /:id/leader.
+ */
+const LEADER_ROLE_KEPT = {
+  error: "This person is a Workspace Leader. Plumtrips can change that with “Remove Workspace Leader” in User Creation.",
+  code: "IS_WORKSPACE_LEADER",
+};
+async function wouldLowerLeader(customerId: string, email: string, role: string): Promise<boolean> {
+  if (role === "WORKSPACE_LEADER") return false;
+  return !!(await CustomerMember.exists({ customerId: String(customerId), email: normEmail(email), role: "WORKSPACE_LEADER" }));
+}
+
+const isActiveLeaderRow = (m: any) => !!m && m.isActive !== false && String(m.role || "").toUpperCase() === "WORKSPACE_LEADER";
 
 async function getActorMember(customerId: string, actorEmail: string) {
   const email = normEmail(actorEmail);
@@ -1670,6 +1695,9 @@ router.get("/", requireAuth, async (req: any, res) => {
         memberRole: String(member?.role || ""),
         roles: req.user?.roles || [],
         staff: isStaffPrivileged(actor),
+        // Which Workspace Leader buttons to show; PATCH /:id/leader re-checks.
+        canMakeLeader: isStaffAdmin(req) || (!isStaffPrivileged(actor) && isActiveLeaderRow(member)),
+        canRemoveLeader: isStaffAdmin(req),
       },
       leaderEmail: leaderEmail || null,
       rows,
@@ -2026,6 +2054,10 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
         results.push({ ok: false, error: "Only Admin/HR can create Workspace Leader accounts", email, role });
         continue;
       }
+      if (await wouldLowerLeader(customerId, email, role)) {
+        results.push({ ok: false, error: LEADER_ROLE_KEPT.error, email, role });
+        continue;
+      }
       if (!isStaffPrivileged(actor)) {
         const accessCheck = await validateEmailAccess(email, ws);
         if (!accessCheck.allowed) {
@@ -2229,6 +2261,7 @@ router.post("/", requireAuth, async (req: any, res) => {
         code: "ELEVATED_ROLE_DENIED",
       });
     }
+    if (await wouldLowerLeader(customerId, email, role)) return res.status(409).json(LEADER_ROLE_KEPT);
 
     if (!isStaffPrivileged(actor)) {
       const accessCheck = await validateEmailAccess(email, ws);
@@ -2658,6 +2691,51 @@ const memberByUserId = (req: any) => async (customerId: string) => {
 router.patch("/user/:userId/name", requireAuth, (req: any, res) => renameCompanyMember(req, res, memberByUserId(req)));
 
 router.patch("/user/:userId/mobile", requireAuth, (req: any, res) => setCompanyMemberMobile(req, res, memberByUserId(req)));
+
+/**
+ * PATCH /api/customer/users/:id/leader   { leader: boolean }   :id = the CustomerMember row
+ * true  — make this member a Workspace Leader: Plumtrips HR / Admin /
+ *         SuperAdmin for any company, or that company's active Workspace Leader.
+ * false — stop them being one: Plumtrips only, and never the last leader.
+ * No email. Audited (services/workspaceLeaderRole.ts).
+ */
+router.patch("/:id/leader", requireAuth, async (req: any, res) => {
+  try {
+    const actor = req.user || {};
+    const leader = req.body?.leader;
+    if (typeof leader !== "boolean") return res.status(400).json({ error: "leader must be true or false" });
+
+    const customerId = await resolveCustomerId(req);
+    if (!customerId) return res.status(400).json({ error: "Customer workspace not found" });
+
+    const staff = isStaffAdmin(req);
+    if (!staff) {
+      // Read from the roster, never the token: a leader removed a minute ago is refused.
+      const allowed = leader && !isStaffPrivileged(actor) && isActiveLeaderRow(await getActorMember(customerId, actor.email));
+      if (!allowed) {
+        return res.status(403).json({
+          error: leader
+            ? "Only your Workspace Leader or Plumtrips can make someone a Workspace Leader"
+            : "Only Plumtrips can remove a Workspace Leader",
+          code: "NOT_ALLOWED",
+        });
+      }
+    }
+
+    const out = await setWorkspaceLeader({
+      customerId,
+      memberId: normStr(req.params?.id),
+      leader,
+      via: staff ? "staff" : "workspace_leader",
+      actor: { id: String(actor.sub || actor._id || actor.id || ""), email: actor.email },
+    });
+    res.json({ ok: true, ...out });
+  } catch (err: any) {
+    if (err instanceof LeaderRoleError) return res.status(err.status).json({ error: err.message, code: err.code });
+    console.error("[customerUsers:leader] error", err);
+    res.status(500).json({ error: "Failed to change the Workspace Leader" });
+  }
+});
 
 /**
  * POST /api/customer/users/:id/reinvite
@@ -3219,6 +3297,8 @@ router.post("/workspace/invite", requireAuth, async (req: any, res: any) => {
     const memberRole: MemberRole = (String(role || "REQUESTER").toUpperCase() as MemberRole) === "APPROVER"
       ? "APPROVER"
       : "REQUESTER";
+
+    if (await wouldLowerLeader(customerId, email, memberRole)) return res.status(409).json(LEADER_ROLE_KEPT);
 
     const wsForInvite: any = await ensureWorkspace(customerId);
     const { user: targetUser, conflict, created: targetCreated } = await ensureAuthUserForCustomer({
