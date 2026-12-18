@@ -43,6 +43,7 @@ import {
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
 import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
 import { searchHotelCatalog } from "../services/hotelCatalogSearch.js";
+import { fuzzyCities } from "../services/hotelCityFuzzy.js";
 import { parseTBODate } from "../lib/tbo-date.js";
 import ManualDateChangeRequest from "../models/ManualDateChangeRequest.js";
 import {
@@ -728,6 +729,103 @@ async function searchLocalCatalog(q: string, priorityCode: string): Promise<any[
 export const nameHas = (name: unknown, q: string): boolean =>
   typeof name === "string" && name.toLowerCase().includes(q);
 
+/** The live TBO fallback may take this long in total (env
+ *  HOTEL_CITY_LIVE_FALLBACK_MS); past it the reply is an empty list while the
+ *  lookup finishes in the background and warms TBO's city-list cache. */
+const liveFallbackCapMs = () => {
+  const n = Number(process.env.HOTEL_CITY_LIVE_FALLBACK_MS);
+  return Number.isFinite(n) && n > 0 ? n : 3000;
+};
+
+/** Queries that found nothing anywhere: answered [] at once for 10 minutes. */
+const CITY_MISS_TTL_MS = 10 * 60 * 1000;
+const cityMisses = new Map<string, number>();
+const missKeyOf = (q: string, priorityCode: string) => `${priorityCode}|${q}`;
+function isKnownMiss(key: string): boolean {
+  const at = cityMisses.get(key);
+  if (at === undefined) return false;
+  if (Date.now() - at < CITY_MISS_TTL_MS) return true;
+  cityMisses.delete(key);
+  return false;
+}
+function rememberMiss(key: string): void {
+  if (cityMisses.size >= 5000) cityMisses.clear();
+  cityMisses.set(key, Date.now());
+}
+/** For tests. */
+export function clearCityMissCache(): void {
+  cityMisses.clear();
+}
+
+/** The live TBO path (TBO's city lists + the in-memory hotel-name index), used
+ *  only when the catalogue and the typo match both found nothing. */
+async function liveCityFallback(q: string, priorityCode: string): Promise<any[]> {
+  // ── FALLBACK (Phase 3 will delete): live TBO calls + in-memory sweep ────────
+  // City search (TBO) — failures must not block hotel name results.
+  type CityResult = { type: "city"; CityId: string; CityName: string; CountryCode: string; CountryName: string };
+  let cityResults: CityResult[] = [];
+  try {
+    // Search the priority country's cities first (uses 24h in-memory cache)
+    const cities = await fetchCityList(priorityCode);
+    let matches = cities.filter((c) => nameHas(c.CityName, q));
+
+    if (!matches.length && q.length > 2) {
+      const allCountries = await getCachedCountryList();
+
+      // (1) Country-name match: if q names a country, return that country's
+      // cities directly — no all-countries sweep. e.g. "turkey" → TR cities.
+      // Deterministic pick: exact name, then startsWith, then first includes.
+      const byName = allCountries.filter((c) => nameHas(c.Name, q));
+      const countryMatch =
+        byName.find((c) => c.Name.toLowerCase() === q) ||
+        byName.find((c) => c.Name.toLowerCase().startsWith(q)) ||
+        byName[0];
+
+      if (countryMatch) {
+        matches =
+          String(countryMatch.Code || "").toUpperCase() === priorityCode
+            ? cities
+            : await fetchCityList(countryMatch.Code);
+      } else {
+        // (3) Bounded fallback sweep: priority countries only (drop the
+        // "then all the rest" tier that caused the ~50s cold-cache tail).
+        const prioritised = allCountries.filter(
+          (c) => typeof c?.Code === "string" && c.Code.toUpperCase() !== priorityCode && PRIORITY_COUNTRY_CODES.has(c.Code),
+        );
+        for (const country of prioritised) {
+          const intlCities = await fetchCityList(country.Code);
+          matches.push(...intlCities.filter((c) => nameHas(c.CityName, q)));
+          if (matches.length >= 10) break;
+        }
+      }
+    }
+
+    cityResults = matches.slice(0, 10).map(c => ({ type: "city" as const, ...c }));
+  } catch (cityErr) {
+    console.error(
+      "[HOTEL-SEARCH] City search failed, returning hotel-only results:",
+      cityErr instanceof Error ? cityErr.message : String(cityErr)
+    );
+  }
+
+  // ── Hotel name search — always runs, uses local in-memory index ──────────────
+  const hotelMatches = q.length >= 3
+    ? hotelNameIndex
+        .filter(h => nameHas(h?.HotelName, q))
+        .slice(0, 8)
+        .map(h => ({
+          type: "hotel" as const,
+          HotelCode: h.HotelCode,
+          HotelName: h.HotelName,
+          CityName: h.CityName,
+          CityCode: h.CityCode,
+          CountryCode: h.CountryCode || "IN",
+        }))
+    : [];
+
+  return [...cityResults, ...hotelMatches];
+}
+
 router.get("/cities", async (req: any, res: any) => {
   try {
     if (process.env.TBO_ENV === "mock") {
@@ -744,87 +842,65 @@ router.get("/cities", async (req: any, res: any) => {
 
     // Soft-priority country hint: orders the search, never scopes/excludes.
     // Defaults to "IN" so "search India first" comes from this param, not a
-    // hardcoded country. Applied to the DB path and the legacy fallback alike.
+    // hardcoded country.
     const priorityCode = String(req.query.countryCode || "IN").toUpperCase();
+    const missKey = missKeyOf(q, priorityCode);
+    if (isKnownMiss(missKey)) return res.json([]);
 
-    // ── PRIMARY (Phase 2): local Mongo catalog (tbocities + tbohotelmasters) ──
+    // 1. Local Mongo catalogue (tbocities + tbohotelmasters).
     try {
       const dbResults = await searchLocalCatalog(q, priorityCode);
       if (dbResults.length > 0) return res.json(dbResults);
-      // Zero DB hits → fall through to the legacy live path for this release.
-      sbtLogger.info("[HOTEL-SEARCH] Local catalog returned 0 results — using live fallback", { q });
     } catch (dbErr) {
-      sbtLogger.info("[HOTEL-SEARCH] Local catalog query failed — using live fallback", {
+      sbtLogger.info("[HOTEL-SEARCH] Local catalog query failed", {
         q,
         error: dbErr instanceof Error ? dbErr.message : String(dbErr),
       });
     }
 
-    // ── FALLBACK (Phase 3 will delete): live TBO calls + in-memory sweep ────────
-    // City search (TBO) — failures must not block hotel name results.
-    type CityResult = { type: "city"; CityId: string; CityName: string; CountryCode: string; CountryName: string };
-    let cityResults: CityResult[] = [];
+    // 2. A typo or an old city name ("delhiu", "banglore", "bombay").
     try {
-      // Search the priority country's cities first (uses 24h in-memory cache)
-      const cities = await fetchCityList(priorityCode);
-      let matches = cities.filter((c) => nameHas(c.CityName, q));
-
-      if (!matches.length && q.length > 2) {
-        const allCountries = await getCachedCountryList();
-
-        // (1) Country-name match: if q names a country, return that country's
-        // cities directly — no all-countries sweep. e.g. "turkey" → TR cities.
-        // Deterministic pick: exact name, then startsWith, then first includes.
-        const byName = allCountries.filter((c) => nameHas(c.Name, q));
-        const countryMatch =
-          byName.find((c) => c.Name.toLowerCase() === q) ||
-          byName.find((c) => c.Name.toLowerCase().startsWith(q)) ||
-          byName[0];
-
-        if (countryMatch) {
-          matches =
-            String(countryMatch.Code || "").toUpperCase() === priorityCode
-              ? cities
-              : await fetchCityList(countryMatch.Code);
-        } else {
-          // (3) Bounded fallback sweep: priority countries only (drop the
-          // "then all the rest" tier that caused the ~50s cold-cache tail).
-          const prioritised = allCountries.filter(
-            (c) => typeof c?.Code === "string" && c.Code.toUpperCase() !== priorityCode && PRIORITY_COUNTRY_CODES.has(c.Code),
-          );
-          for (const country of prioritised) {
-            const intlCities = await fetchCityList(country.Code);
-            matches.push(...intlCities.filter((c) => nameHas(c.CityName, q)));
-            if (matches.length >= 10) break;
-          }
-        }
+      const fuzzy = await fuzzyCities(q, priorityCode, 5);
+      if (fuzzy.length) {
+        return res.json(fuzzy.map((c) => ({
+          type: "city" as const,
+          CityId: c.code,
+          CityName: c.name,
+          CountryCode: c.countryCode,
+          CountryName: c.countryName,
+        })));
       }
-
-      cityResults = matches.slice(0, 10).map(c => ({ type: "city" as const, ...c }));
-    } catch (cityErr) {
-      console.error(
-        "[HOTEL-SEARCH] City search failed, returning hotel-only results:",
-        cityErr instanceof Error ? cityErr.message : String(cityErr)
-      );
+    } catch (fuzzyErr) {
+      sbtLogger.info("[HOTEL-SEARCH] Typo match failed", {
+        q,
+        error: fuzzyErr instanceof Error ? fuzzyErr.message : String(fuzzyErr),
+      });
     }
 
-    // ── Hotel name search — always runs, uses local in-memory index ──────────────
-    const hotelMatches = q.length >= 3
-      ? hotelNameIndex
-          .filter(h => nameHas(h?.HotelName, q))
-          .slice(0, 8)
-          .map(h => ({
-            type: "hotel" as const,
-            HotelCode: h.HotelCode,
-            HotelName: h.HotelName,
-            CityName: h.CityName,
-            CityCode: h.CityCode,
-            CountryCode: h.CountryCode || "IN",
-          }))
-      : [];
-
-
-    res.json([...cityResults, ...hotelMatches]);
+    // 3. Live TBO, capped. An empty answer that completed is remembered; one
+    // cut short is not (the lookup carries on and warms the cache).
+    const t0 = Date.now();
+    const live = liveCityFallback(q, priorityCode).then(
+      (rows) => {
+        if (!rows.length) rememberMiss(missKey);
+        return rows;
+      },
+      (err) => {
+        sbtLogger.info("[HOTEL-SEARCH] Live fallback failed", { q, error: err instanceof Error ? err.message : String(err) });
+        return [] as any[];
+      },
+    );
+    let timer: NodeJS.Timeout | undefined;
+    const capped = await Promise.race([
+      live,
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), liveFallbackCapMs()); }),
+    ]);
+    clearTimeout(timer);
+    if (capped === null) {
+      sbtLogger.info("[HOTEL-SEARCH] Live fallback cut short", { q, ms: Date.now() - t0 });
+      return res.json([]);
+    }
+    res.json(capped);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "City search failed";
     sbtLogger.error("Hotel city search failed", { error: msg });

@@ -46,7 +46,8 @@ vi.mock("../services/tbo.hotel.shared.js", async (orig) => {
   return { ...(await orig<any>()), fetchCityList: live.fetchCityList, getCachedCountryList: live.getCachedCountryList };
 });
 
-const { default: hotelsRouter } = await import("./sbt.hotels.js");
+const { default: hotelsRouter, clearCityMissCache } = await import("./sbt.hotels.js");
+const { resetFuzzyCityIndex } = await import("../services/hotelCityFuzzy.js");
 const { TBOCity, TBOHotelMaster, TBOCountry } = await import("../jobs/static-data-refresh.js");
 
 const app = express();
@@ -64,11 +65,16 @@ beforeAll(async () => {
   await col("tbocountries").insertMany([
     { code: "IN", name: "India", searchName: "india" },
     { code: "AE", name: "United Arab Emirates", searchName: "united arab emirates" },
+    { code: "GB", name: "United Kingdom", searchName: "united kingdom" },
   ]);
   await col("tbocities").insertMany([
     { code: "144306", name: "Mumbai", searchName: "mumbai", countryCode: "IN" },
     { code: "115936", name: "Dubai", searchName: "dubai", countryCode: "AE" },
     { code: "115999", name: "Dubai Marina", searchName: "dubai marina", countryCode: "AE" },
+    { code: "130443", name: "Delhi", searchName: "delhi", countryCode: "IN" },
+    // TBO's spelling; the shared popular list calls it "Bengaluru".
+    { code: "111124", name: "Bangalore", searchName: "bangalore", countryCode: "IN" },
+    { code: "GB-BGR", name: "Bangor", searchName: "bangor", countryCode: "GB" },
   ]);
   await col("tbohotelmasters").insertMany([
     { hotelCode: "H1", hotelName: "Mumbai House Hotel", searchName: "mumbai house hotel", cityCode: "144306", countryCode: "IN", rating: "ThreeStar" },
@@ -87,7 +93,7 @@ afterAll(async () => {
   await mongod?.stop();
 });
 
-beforeEach(() => live.fetchCityList.mockClear());
+beforeEach(() => { live.fetchCityList.mockClear(); clearCityMissCache(); });
 
 describe("GET /api/sbt/hotels/cities (local catalogue)", () => {
   it("returns cities then hotels in the SBT shape", async () => {
@@ -123,35 +129,54 @@ describe("GET /api/sbt/hotels/cities (local catalogue)", () => {
   });
 });
 
-// Prod 2026-12-18: q=delhiu → 500 "Cannot read properties of undefined (reading
-// 'toLowerCase')". A typo finds nothing in the catalogue, so the live fallback
-// runs, and TBO's lists can hold an entry with no name.
-describe("GET /api/sbt/hotels/cities — misspelt, empty and unknown queries never 500", () => {
-  beforeAll(async () => {
-    const { hotelNameIndex } = await import("../services/tbo.hotel.shared.js");
-    hotelNameIndex.push(
-      { HotelCode: "X1", CityCode: "L1", CityName: "Live City", CountryCode: "IN" } as any, // no HotelName
-      { HotelCode: "X2", HotelName: "Delhi Gate Inn", CityCode: "L1", CityName: "Live City", CountryCode: "IN" } as any,
-    );
-    live.fetchCityList.mockImplementation(async () => [
-      { CityId: "L0", CountryCode: "IN", CountryName: "India" }, // no CityName
-      { CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" },
-    ]);
-    live.getCachedCountryList.mockImplementation(async () => [{ Code: "AE" }, { Name: "India", Code: "IN" }]);
+// Contract (Stage 1, 2026-12-18): catalogue first; then a typo / old-name
+// match over the local city list; the live TBO fallback only when both miss,
+// capped at ~3 s; a completed miss is answered [] at once for 10 minutes.
+// Prod 2026-12-18 had q=delhiu → 500 (a nameless TBO entry in the fallback).
+describe("GET /api/sbt/hotels/cities — typos, old names and misses: never a 500, never slow", () => {
+  const delhi = { type: "city", CityId: "130443", CityName: "Delhi", CountryCode: "IN", CountryName: "India" };
+  const bangalore = { type: "city", CityId: "111124", CityName: "Bangalore", CountryCode: "IN", CountryName: "India" };
+  const defaultLive = async () => [{ CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" }];
+
+  beforeAll(() => resetFuzzyCityIndex());
+  beforeEach(() => {
+    clearCityMissCache();
+    live.fetchCityList.mockReset();
+    live.fetchCityList.mockImplementation(defaultLive);
+    live.getCachedCountryList.mockReset();
+    live.getCachedCountryList.mockImplementation(async () => []);
+    delete process.env.HOTEL_CITY_LIVE_FALLBACK_MS;
   });
   afterAll(async () => {
     const { hotelNameIndex } = await import("../services/tbo.hotel.shared.js");
     hotelNameIndex.length = 0;
+    delete process.env.HOTEL_CITY_LIVE_FALLBACK_MS;
   });
 
-  it("a typo (delhiu) returns 200 and an empty list", async () => {
-    const r = await cities("delhiu");
-    expect(r.status).toBe(200);
-    expect(r.body).toEqual([]);
-    expect(live.fetchCityList).toHaveBeenCalledWith("IN");
+  it("a typo finds the city in the local catalogue, without asking TBO", async () => {
+    const d = await cities("delhiu");
+    expect([d.status, d.body]).toEqual([200, [delhi]]);
+    const b = await cities("banglore");
+    expect(b.status).toBe(200);
+    expect(b.body[0]).toEqual(bangalore); // one typo from Bangalore beats two from Bangor
+    expect(b.body.map((x: any) => x.CityId)).toContain("GB-BGR");
+    expect(live.fetchCityList).not.toHaveBeenCalled();
   });
 
-  it("an empty or missing query returns 200 and an empty list", async () => {
+  it("an old or new city name finds the city the catalogue holds", async () => {
+    expect((await cities("bengaluru")).body).toEqual([bangalore]);
+    expect((await cities("bombay")).body[0]).toMatchObject({ type: "city", CityId: "144306", CityName: "Mumbai" });
+    expect((await cities("bengalru")).body[0]).toEqual(bangalore); // a typo in the other name too
+    expect(live.fetchCityList).not.toHaveBeenCalled();
+  });
+
+  it("valid cities are unchanged: catalogue answer, no typo list, no TBO call", async () => {
+    expect((await cities("delhi")).body).toEqual([delhi]);
+    expect((await cities("Mumbai")).body[0]).toEqual({ type: "city", CityId: "144306", CityName: "Mumbai", CountryCode: "IN", CountryName: "India" });
+    expect(live.fetchCityList).not.toHaveBeenCalled();
+  });
+
+  it("an empty, blank or missing query returns 200 and an empty list", async () => {
     for (const path of ["/api/sbt/hotels/cities?q=", "/api/sbt/hotels/cities", "/api/sbt/hotels/cities?q=%20%20"]) {
       const r = await request(app).get(path);
       expect([path, r.status, r.body]).toEqual([path, 200, []]);
@@ -159,16 +184,49 @@ describe("GET /api/sbt/hotels/cities — misspelt, empty and unknown queries nev
     expect(live.fetchCityList).not.toHaveBeenCalled();
   });
 
-  it("a valid city still answers: from the catalogue, and from the live list past a nameless entry", async () => {
-    expect((await cities("Mumbai")).body[0]).toMatchObject({ type: "city", CityId: "144306", CityName: "Mumbai" });
-    const r = await cities("live city");
-    expect(r.status).toBe(200);
-    expect(r.body).toEqual([{ type: "city", CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" }]);
+  it("a miss asks live TBO once; the repeat is answered at once from the miss cache", async () => {
+    const first = await cities("qqxzw");
+    expect([first.status, first.body]).toEqual([200, []]);
+    expect(live.fetchCityList).toHaveBeenCalledTimes(1);
+    const t0 = Date.now();
+    const again = await cities("QQXZW");
+    expect([again.status, again.body]).toEqual([200, []]);
+    expect(live.fetchCityList).toHaveBeenCalledTimes(1);
+    expect(Date.now() - t0).toBeLessThan(500);
   });
 
-  it("a hotel name still matches in the live sweep, the nameless hotel is skipped", async () => {
-    const r = await cities("delhi gate");
-    expect(r.status).toBe(200);
-    expect(r.body.map((x: any) => x.HotelCode)).toEqual(["X2"]);
+  it("the live fallback is capped (~3 s in prod, 150 ms here); a cut-short miss is not cached", async () => {
+    process.env.HOTEL_CITY_LIVE_FALLBACK_MS = "150";
+    live.fetchCityList.mockImplementation(() => new Promise(() => {})); // TBO never answers
+    const t0 = Date.now();
+    const r = await cities("qqxzv");
+    expect([r.status, r.body]).toEqual([200, []]);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    await cities("qqxzv");
+    expect(live.fetchCityList).toHaveBeenCalledTimes(2); // asked again: not remembered as a miss
+  });
+
+  it("the live fallback still skips TBO entries with no name (nameHas)", async () => {
+    const { hotelNameIndex } = await import("../services/tbo.hotel.shared.js");
+    hotelNameIndex.push(
+      { HotelCode: "X1", CityCode: "L1", CityName: "Live City", CountryCode: "IN" } as any, // no HotelName
+      { HotelCode: "X2", HotelName: "Zephyr Gate Inn", CityCode: "L1", CityName: "Live City", CountryCode: "IN" } as any,
+    );
+    live.fetchCityList.mockImplementation(async () => [
+      { CityId: "L0", CountryCode: "IN", CountryName: "India" }, // no CityName
+      { CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" },
+    ]);
+    live.getCachedCountryList.mockImplementation(async () => [{ Code: "AE" }, { Name: "India", Code: "IN" }]);
+    const city = await cities("live city");
+    expect([city.status, city.body]).toEqual([200, [{ type: "city", CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" }]]);
+    const hotel = await cities("zephyr gate");
+    expect(hotel.status).toBe(200);
+    expect(hotel.body.map((x: any) => x.HotelCode)).toEqual(["X2"]);
+  });
+
+  it("a hotel with no details row is still suggested", async () => {
+    expect(await col("tbohoteldetails").countDocuments()).toBe(0);
+    const r = await cities("mumbai house");
+    expect(r.body.map((x: any) => x.HotelCode).filter(Boolean)).toEqual(["H1"]);
   });
 });
