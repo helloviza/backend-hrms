@@ -16,6 +16,10 @@ const hotelDetailSchema = new Schema(
   {
     hotelCode: { type: String, required: true, unique: true },
     hotelName: { type: String, default: "" },
+    // normalizeSearch() of the name / of address + city + country (Stage 3
+    // area search; same names as the MR !120 rows, whose text index uses them)
+    searchName: { type: String, default: "" },
+    localitySearchName: { type: String, default: "" },
     cityCode: { type: String, default: "", index: true },
     cityName: { type: String, default: "" },
     countryCode: { type: String, default: "" },

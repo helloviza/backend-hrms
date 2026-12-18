@@ -134,7 +134,7 @@ describe("GET /admin/hotel-details-sync", () => {
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ ok: true, enabled: false, running: false });
     expect(r.body.estimate.curated).toBeDefined();
-    expect(r.body.settings).toMatchObject({ scope: "curated", citiesPerRun: 5, maxCallsPerRun: 3000, maxMinutesPerRun: 45, errorTolerance: 0.02 });
+    expect(r.body.settings).toMatchObject({ scope: "india", citiesPerRun: 100, maxCallsPerRun: 3000, maxMinutesPerRun: 45, errorTolerance: 0.02 });
   });
 });
 

@@ -30,7 +30,7 @@ import logger from "../utils/logger.js";
 import { TBO_URLS } from "../config/tboUrls.js";
 import { hotelStaticAuthHeader } from "./tbo.hotel.shared.js";
 import { imageUrlsOf } from "./tbo.hotel.details.service.js";
-import { TBOCity, TBOHotelMaster } from "../jobs/static-data-refresh.js";
+import { TBOCity, TBOHotelMaster, normalizeSearch } from "../jobs/static-data-refresh.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import { HOTEL_INDEX_CITIES } from "../shared/cities.js";
 import {
@@ -51,13 +51,23 @@ const num = (v: string | undefined, dflt: number, min: number, max: number) => {
   return Number.isFinite(n) && n >= min && n <= max ? n : dflt;
 };
 
-export type HotelDetailsScope = "curated" | "world";
+/**
+ * curated = booked + curated cities; india (default) = those + every Indian
+ * city; world = every TBO city.
+ */
+export type HotelDetailsScope = "curated" | "india" | "world";
+const SCOPES: HotelDetailsScope[] = ["curated", "india", "world"];
+// Queue priorities. OUT_OF_SCOPE marks a queue row the current scope leaves out
+// (the row is kept, never deleted, and picked up again if the scope widens).
+const P_BOOKED = 0, P_CURATED = 1, P_INDIA = 2, P_WORLD = 3, P_OUT_OF_SCOPE = 9;
+const MAX_PRIORITY: Record<HotelDetailsScope, number> = { curated: P_CURATED, india: P_INDIA, world: P_WORLD };
 
 export function hotelDetailsSyncSettings() {
   return {
-    /** curated = booked + curated cities only; world adds every TBO city. */
-    scope: (process.env.SBT_HOTEL_DETAILS_SCOPE === "world" ? "world" : "curated") as HotelDetailsScope,
-    citiesPerRun: num(process.env.SBT_HOTEL_DETAILS_CITIES_PER_RUN, 5, 1, 500),
+    scope: (SCOPES.find((x) => x === String(process.env.SBT_HOTEL_DETAILS_SCOPE || "").trim().toLowerCase()) ?? "india") as HotelDetailsScope,
+    // Most Indian cities have a handful of hotels: the call budget, not the
+    // city count, is what normally ends a run.
+    citiesPerRun: num(process.env.SBT_HOTEL_DETAILS_CITIES_PER_RUN, 100, 1, 2000),
     maxCallsPerRun: num(process.env.SBT_HOTEL_DETAILS_MAX_CALLS, 3000, 1, 100_000),
     maxMinutesPerRun: num(process.env.SBT_HOTEL_DETAILS_MAX_MINUTES, 45, 1, 600),
     /** share of a city's hotels that may be missing and still count as done */
@@ -161,6 +171,11 @@ const strList = (v: any): string[] => {
   return s ? [s] : [];
 };
 
+/** Field names of the MR !120 rows that ours replace (see hotelDetailUpdate). */
+export const LEGACY_FIELDS = [
+  "hotelFacilities", "phoneNumber", "hotelRating", "cityId", "map", "faxNumber", "refreshedAt", "locality",
+];
+
 /** The $set (and $unset) for one hotel. `fallback` = what the code list knew. */
 export function hotelDetailUpdate(h: any, source: "sync" | "on-demand", now: Date, fallback?: CodeRow & { cityCode?: string; countryCode?: string }) {
   const hotelCode = String(h?.HotelCode || h?.TBOHotelCode || "");
@@ -171,7 +186,7 @@ export function hotelDetailUpdate(h: any, source: "sync" | "on-demand", now: Dat
     hotelName: String(h?.HotelName || fallback?.hotelName || ""),
     cityCode: String(h?.CityId || fallback?.cityCode || ""),
     cityName: String(h?.CityName || ""),
-    countryCode: String(h?.CountryCode || fallback?.countryCode || ""),
+    countryCode: String(h?.CountryCode || fallback?.countryCode || "").toUpperCase(),
     countryName: String(h?.CountryName || ""),
     description: String(h?.Description || ""),
     facilities: strList(h?.HotelFacilities),
@@ -187,10 +202,17 @@ export function hotelDetailUpdate(h: any, source: "sync" | "on-demand", now: Dat
     source,
     fetchedAt: now,
   };
-  const update: Record<string, any> = { $set };
+  // Search fields (names kept from the MR !120 rows, so their text index
+  // searchName_text_localitySearchName_text keeps working): the hotel name,
+  // and the area words — address, city, country.
+  $set.searchName = normalizeSearch($set.hotelName);
+  $set.localitySearchName = normalizeSearch([$set.address, $set.cityName, $set.countryName].filter(Boolean).join(" "));
+  // Overwrite rows the MR !120 job wrote (2026-12-10): drop its field names so a
+  // row never holds two versions of the same fact.
+  const $unset: Record<string, ""> = Object.fromEntries(LEGACY_FIELDS.map((k) => [k, ""]));
   if (location) $set.location = location;
-  else update.$unset = { location: "" };
-  return { hotelCode, update };
+  else $unset.location = "";
+  return { hotelCode, update: { $set, $unset } };
 }
 
 // ── On-demand fill (hotel details page opened) ──────────────────────────────
@@ -211,7 +233,7 @@ export async function rememberHotelDetails(hotels: any[], now = new Date()): Pro
     );
     const todo = rows.filter((r) => !fresh.has(r.hotelCode));
     if (!todo.length) return 0;
-    await (TBOHotelDetail as any).bulkWrite(
+    await (TBOHotelDetail as any).collection.bulkWrite(
       todo.map((r) => ({ updateOne: { filter: { hotelCode: r.hotelCode }, update: r.update, upsert: true } })),
       { ordered: false },
     );
@@ -224,38 +246,64 @@ export async function rememberHotelDetails(hotels: any[], now = new Date()): Pro
 
 // ── Queue ───────────────────────────────────────────────────────────────────
 
-/** Add booked (0), curated (1) and — scope world — all other (2) cities. */
+/**
+ * The curated cities: the hotel codes the static refresh (jobs/static-data-
+ * refresh.ts) wrote in its LATEST run. Not every city in tbohotelmasters: the
+ * MR !120 job filled that collection for 6,777 cities on 2026-12-10.
+ */
+async function curatedCityCodes(): Promise<string[]> {
+  const last = await mongoose.connection.collection("tbostaticrefreshlogs")
+    .find({ hotelCodesCount: { $gt: 0 } }).sort({ refreshedAt: -1 }).limit(1).next();
+  if (last?.refreshedAt) {
+    const codes: string[] = await (TBOHotelMaster as any).distinct("cityCode", {
+      cityCode: { $nin: ["", null] }, refreshedAt: { $gte: last.refreshedAt },
+    });
+    if (codes.length) return codes;
+  }
+  return HOTEL_INDEX_CITIES.map((c) => c.cityId); // the static refresh has not run yet
+}
+
+/**
+ * Bring the queue in line with the scope: booked (0), curated (1), Indian (2),
+ * world (3). Every other queue row is marked out of scope (9), never deleted.
+ */
 export async function refreshCityQueue(scope: HotelDetailsScope): Promise<void> {
   const entries = new Map<string, number>();
   const add = (code: unknown, p: number) => {
     const c = String(code ?? "").trim();
     if (c && (entries.get(c) ?? 99) > p) entries.set(c, p);
   };
-  for (const c of await (SBTHotelBooking as any).distinct("cityCode", { cityCode: { $nin: ["", null] } })) add(c, 0);
-  const curated: string[] = await (TBOHotelMaster as any).distinct("cityCode", { cityCode: { $nin: ["", null] } });
-  if (curated.length) curated.forEach((c) => add(c, 1));
-  else HOTEL_INDEX_CITIES.forEach((c) => add(c.cityId, 1)); // a fresh database: the static refresh has not run
-  if (scope === "world") {
-    for (const c of await (TBOCity as any).distinct("code")) add(c, 2);
+  for (const c of await (SBTHotelBooking as any).distinct("cityCode", { cityCode: { $nin: ["", null] } })) add(c, P_BOOKED);
+  for (const c of await curatedCityCodes()) add(c, P_CURATED);
+  if (scope === "india" || scope === "world") {
+    for (const c of await (TBOCity as any).distinct("code", { countryCode: "IN" })) add(c, P_INDIA);
   }
-  if (!entries.size) return;
+  if (scope === "world") {
+    for (const c of await (TBOCity as any).distinct("code")) add(c, P_WORLD);
+  }
 
   const codes = [...entries.keys()];
+  await (TBOHotelDetailsCity as any).updateMany(
+    { cityCode: { $nin: codes }, priority: { $ne: P_OUT_OF_SCOPE } },
+    { $set: { priority: P_OUT_OF_SCOPE } },
+  );
+  if (!codes.length) return;
+
   const names = new Map<string, { name: string; countryCode: string }>();
   for (let i = 0; i < codes.length; i += 5000) {
     const rows = await (TBOCity as any).find({ code: { $in: codes.slice(i, i + 5000) } }, { code: 1, name: 1, countryCode: 1 }).lean();
     for (const r of rows) names.set(String(r.code), { name: String(r.name || ""), countryCode: String(r.countryCode || "") });
   }
-  const curatedCountry = new Map(HOTEL_INDEX_CITIES.map((c) => [c.cityId, c]));
+  const catalog = new Map(HOTEL_INDEX_CITIES.map((c) => [c.cityId, c]));
   const ops = codes.map((cityCode) => {
     const n = names.get(cityCode);
-    const cat = curatedCountry.get(cityCode);
+    const cat = catalog.get(cityCode);
     return {
       updateOne: {
         filter: { cityCode },
         update: {
-          $min: { priority: entries.get(cityCode)! },
           $set: {
+            priority: entries.get(cityCode)!,
             cityName: n?.name || cat?.cityName || "",
             countryCode: n?.countryCode || cat?.countryCode || "",
           },
@@ -272,7 +320,7 @@ export async function refreshCityQueue(scope: HotelDetailsScope): Promise<void> 
 function dueFilter(scope: HotelDetailsScope, now: Date, refreshDays: number) {
   const staleBefore = new Date(now.getTime() - refreshDays * 86_400_000);
   return {
-    priority: { $lte: scope === "world" ? 2 : 1 },
+    priority: { $lte: MAX_PRIORITY[scope] },
     $and: [
       { $or: [{ doneAt: null }, { doneAt: { $lt: staleBefore } }] },
       { $or: [{ retryAfter: null }, { retryAfter: { $lte: now } }] },
@@ -326,9 +374,11 @@ async function syncCity(
 ): Promise<{ outcome: CityOutcome; stopReason?: string }> {
   const label = `${city.countryCode}/${city.cityCode}${city.cityName ? ` (${city.cityName})` : ""}`;
 
-  // 1. Which hotels: the catalogue's (curated cities) or TBO's code list.
+  // 1. Which hotels: the catalogue's, when it was refreshed within the TBO
+  //    15-day window, else TBO's code list for the city.
+  const freshSince = new Date(now.getTime() - cfg.refreshDays * 86_400_000);
   let codes: CodeRow[] = await (TBOHotelMaster as any)
-    .find({ cityCode: city.cityCode }, { hotelCode: 1, hotelName: 1, latitude: 1, longitude: 1, _id: 0 }).lean();
+    .find({ cityCode: city.cityCode, refreshedAt: { $gte: freshSince } }, { hotelCode: 1, hotelName: 1, latitude: 1, longitude: 1, _id: 0 }).lean();
   if (!codes.length) {
     try {
       codes = await fetchHotelCodeList(city.cityCode, city.countryCode, fetcher, budget);
@@ -343,8 +393,9 @@ async function syncCity(
   const total = codes.length;
 
   // 2. Skip what is already stored and fresh (an earlier, interrupted run or
-  //    the on-demand fill) — this is what makes a city resumable.
-  const freshSince = new Date(now.getTime() - cfg.refreshDays * 86_400_000);
+  //    the on-demand fill) — this is what makes a city resumable. Rows
+  //    without fetchedAt (written by the MR !120 job) are not fresh: they are
+  //    fetched again and overwritten.
   const fresh = new Set<string>();
   const allCodes = codes.map((c) => c.hotelCode);
   for (let i = 0; i < allCodes.length; i += 5000) {
@@ -379,7 +430,7 @@ async function syncCity(
           .filter((r): r is NonNullable<typeof r> => !!r);
         const seen = new Set(rows.map((r) => r.hotelCode));
         if (rows.length) {
-          await (TBOHotelDetail as any).bulkWrite(
+          await (TBOHotelDetail as any).collection.bulkWrite(
             rows.map((r) => ({ updateOne: { filter: { hotelCode: r.hotelCode }, update: r.update, upsert: true } })),
             { ordered: false },
           );
@@ -543,15 +594,23 @@ export async function hotelDetailsSyncStatus() {
       return { count: 0, sizeBytes: 0, storageBytes: 0, indexBytes: 0, avgObjBytes: 0 };
     }
   };
-  const [stored, byStatus, lastRuns, lock, curatedHotels, curatedCities, worldCities, bookedCities] = await Promise.all([
+  const [stored, byStatus, lastRuns, lock, curated, indiaCities, worldCities, bookedCities] = await Promise.all([
     collStats("tbohoteldetails"),
     (TBOHotelDetailsCity as any).aggregate([{ $group: { _id: { priority: "$priority", status: "$status" }, n: { $sum: 1 } } }]),
     (TBOHotelDetailsSyncRun as any).find({}).sort({ startedAt: -1 }).limit(5).lean(),
     (TBOHotelDetailsSyncLock as any).findById("lock").lean(),
-    (TBOHotelMaster as any).estimatedDocumentCount(),
-    (TBOHotelMaster as any).distinct("cityCode"),
+    curatedCityCodes(),
+    (TBOCity as any).distinct("code", { countryCode: "IN" }),
     (TBOCity as any).estimatedDocumentCount(),
     (SBTHotelBooking as any).distinct("cityCode", { cityCode: { $nin: ["", null] } }),
+  ]);
+  const hotelsIn = async (cities: string[]) => (cities.length ? (TBOHotelMaster as any).countDocuments({ cityCode: { $in: cities } }) : 0);
+  const curatedSet = new Set<string>(curated);
+  const inScopeIntl = [...new Set<string>([...curated, ...bookedCities])];
+  const [curatedHotels, indiaHotelsKnown, indiaCitiesWithCodes] = await Promise.all([
+    hotelsIn(inScopeIntl),
+    hotelsIn(indiaCities),
+    indiaCities.length ? (TBOHotelMaster as any).distinct("cityCode", { cityCode: { $in: indiaCities } }) : [],
   ]);
   const measured = stored.count >= 200 ? stored.avgObjBytes : 0;
   const per = measured ? { low: measured, high: measured } : EST_BYTES_PER_HOTEL;
@@ -561,7 +620,7 @@ export async function hotelDetailsSyncStatus() {
     indexGB: +(hotels * INDEX_BYTES_PER_HOTEL / 1e9).toFixed(2),
     tboCalls: Math.ceil(hotels / cfg.batchSize),
   });
-  const bookedOutside = bookedCities.filter((c: string) => !curatedCities.includes(c)).length;
+  const bookedOutside = bookedCities.filter((c: string) => !curatedSet.has(c)).length;
   return {
     enabled: hotelDetailsSyncEnabled(),
     settings: cfg,
@@ -572,7 +631,12 @@ export async function hotelDetailsSyncStatus() {
     estimate: {
       bytesPerHotel: per,
       bytesPerHotelSource: measured ? "measured (tbohoteldetails avgObjSize)" : "sample of 2 real TBO replies + assumed typical",
-      curated: { ...size(curatedHotels), cities: curatedCities.length, bookedCitiesOutsideCurated: bookedOutside, extraCodeListCalls: bookedOutside },
+      curated: { ...size(curatedHotels), cities: inScopeIntl.length, bookedCitiesOutsideCurated: bookedOutside },
+      india: {
+        ...size(indiaHotelsKnown), cities: indiaCities.length, citiesWithHotelCodes: indiaCitiesWithCodes.length,
+        codeListCalls: indiaCities.length - indiaCitiesWithCodes.length,
+        note: "hotels = those already in tbohotelmasters; cities without codes add a little",
+      },
       world: { cities: worldCities, codeListCalls: worldCities, note: "hotel count unknown until TBOHotelCodeList has run for every city" },
     },
   };

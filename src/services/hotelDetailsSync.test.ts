@@ -73,8 +73,11 @@ const codeListCalls = () => tbo.calls.filter((c) => c.url.endsWith("/TBOHotelCod
 
 const masters = (cityCode: string, n: number, prefix = cityCode) =>
   col("tbohotelmasters").insertMany(
-    Array.from({ length: n }, (_, i) => ({ hotelCode: `${prefix}-${i}`, hotelName: `H${i}`, cityCode, countryCode: "IN", latitude: "", longitude: "" })),
+    Array.from({ length: n }, (_, i) => ({ hotelCode: `${prefix}-${i}`, hotelName: `H${i}`, cityCode, countryCode: "IN", latitude: "", longitude: "", refreshedAt: new Date() })),
   );
+// The static refresh's latest run: masters refreshed since then are the curated cities.
+const staticRefreshRan = (at = new Date(Date.now() - 60_000)) =>
+  col("tbostaticrefreshlogs").insertOne({ refreshedAt: at, hotelCodesCount: 1, triggeredBy: "cron" });
 
 const setEnv = (o: Record<string, string | undefined>) => {
   for (const [k, v] of Object.entries(o)) {
@@ -95,12 +98,13 @@ afterAll(async () => {
   vi.unstubAllGlobals();
 });
 beforeEach(async () => {
-  await Promise.all(["tbohoteldetails", "tbohoteldetailscities", "tbohoteldetailssyncruns", "tbohoteldetailssynclock", "tbohotelmasters", "tbocities", "sbthotelbookings"]
+  await Promise.all(["tbohoteldetails", "tbohoteldetailscities", "tbohoteldetailssyncruns", "tbohoteldetailssynclock", "tbohotelmasters", "tbocities", "sbthotelbookings", "tbostaticrefreshlogs"]
     .map((n) => col(n).deleteMany({})));
   tbo.codeList.clear();
   tbo.omit.clear();
   tbo.failAll = false;
   tbo.calls = [];
+  await staticRefreshRan();
   setEnv({
     SBT_HOTEL_DETAILS_SYNC_ENABLED: "true",
     SBT_HOTEL_DETAILS_SCOPE: undefined,
@@ -180,7 +184,7 @@ describe("the run", () => {
     setEnv({ SBT_HOTEL_DETAILS_SCOPE: "world" });
     await sync.runHotelDetailsSync({ fetcher });
     expect(await col("tbohoteldetails").countDocuments({ hotelCode: "W-1" })).toBe(1);
-    expect(await col("tbohoteldetailscities").findOne({ cityCode: "WLD" })).toMatchObject({ priority: 2, status: "done" });
+    expect(await col("tbohoteldetailscities").findOne({ cityCode: "WLD" })).toMatchObject({ priority: 3, status: "done" });
   });
 
   it("city budget: N cities a run; the next run continues, it never starts again from the top", async () => {
@@ -285,6 +289,7 @@ describe("the run", () => {
 
   it("a done city is not asked again until the 15-day refresh is due", async () => {
     await masters("F", 2);
+    tbo.codeList.set("F", ["F-0", "F-1"]); // by day 16 the catalogue codes are stale too
     await sync.runHotelDetailsSync({ fetcher });
     tbo.calls = [];
     const in14 = new Date(Date.now() + 14 * 86_400_000);
@@ -298,8 +303,83 @@ describe("the run", () => {
     await masters("G", 1);
     await sync.runHotelDetailsSync({ fetcher, triggeredBy: "manual" });
     const run: any = await col("tbohoteldetailssyncruns").findOne({});
-    expect(run).toMatchObject({ triggeredBy: "manual", scope: "curated", status: "complete", hotelsStored: 1, tboCalls: 1 });
+    expect(run).toMatchObject({ triggeredBy: "manual", scope: "india", status: "complete", hotelsStored: 1, tboCalls: 1 });
     expect(run.finishedAt).toBeInstanceOf(Date);
+  });
+});
+
+describe("scope (SBT_HOTEL_DETAILS_SCOPE, default india)", () => {
+  beforeEach(async () => {
+    await col("tbocities").insertMany([
+      { code: "IN-SMALL", name: "Small Town", countryCode: "IN" },
+      { code: "FR-X", name: "Lyon", countryCode: "FR" },
+    ]);
+    tbo.codeList.set("IN-SMALL", ["S-1"]);
+    tbo.codeList.set("FR-X", ["X-1"]);
+  });
+
+  it("india (default): booked + curated + every Indian city, not the rest of the world", async () => {
+    expect(sync.hotelDetailsSyncSettings().scope).toBe("india");
+    await masters("CUR", 1);
+    await sync.runHotelDetailsSync({ fetcher });
+    const codes = (await col("tbohoteldetails").distinct("hotelCode")).sort();
+    expect(codes).toEqual(["CUR-0", "S-1"]);
+    expect(await col("tbohoteldetailscities").findOne({ cityCode: "IN-SMALL" })).toMatchObject({ priority: 2, status: "done" });
+    expect(await col("tbohoteldetailscities").countDocuments({ cityCode: "FR-X" })).toBe(0);
+  });
+
+  it("curated: Indian cities outside the curated list wait (marked out of scope, kept)", async () => {
+    await sync.runHotelDetailsSync({ fetcher }); // india: queues IN-SMALL
+    await col("tbohoteldetailscities").updateOne({ cityCode: "IN-SMALL" }, { $set: { doneAt: null, status: "pending" } });
+    setEnv({ SBT_HOTEL_DETAILS_SCOPE: "curated" });
+    tbo.calls = [];
+    await sync.runHotelDetailsSync({ fetcher });
+    expect(codeListCalls()).toHaveLength(0);
+    expect(await col("tbohoteldetailscities").findOne({ cityCode: "IN-SMALL" })).toMatchObject({ priority: 9 });
+  });
+
+  it("curated = the static refresh's latest run, not every city the MR !120 job put in tbohotelmasters", async () => {
+    await masters("REAL", 1);
+    await col("tbohotelmasters").insertOne({ hotelCode: "OLD-1", cityCode: "OLDWORLD", countryCode: "BR", refreshedAt: new Date(Date.now() - 9 * 86_400_000) });
+    // a queue row left by the first Stage 2 deploy, from those masters
+    await col("tbohoteldetailscities").insertOne({ cityCode: "OLDWORLD", countryCode: "BR", priority: 1, status: "pending", doneAt: null, retryAfter: null, attempts: 0 });
+    await sync.runHotelDetailsSync({ fetcher });
+    expect(await col("tbohoteldetails").countDocuments({ hotelCode: "OLD-1" })).toBe(0);
+    expect(await col("tbohoteldetailscities").findOne({ cityCode: "OLDWORLD" })).toMatchObject({ priority: 9, status: "pending" });
+    expect(await col("tbohoteldetailscities").findOne({ cityCode: "REAL" })).toMatchObject({ priority: 1, status: "done" });
+  });
+
+  it("catalogue codes older than 15 days are not trusted: TBO's code list is asked", async () => {
+    await col("tbohotelmasters").insertOne({ hotelCode: "STALE-1", cityCode: "IN-SMALL", countryCode: "IN", refreshedAt: new Date(Date.now() - 20 * 86_400_000) });
+    await sync.runHotelDetailsSync({ fetcher });
+    expect(codeListCalls().map((c) => c.body.CityCode)).toContain("IN-SMALL");
+    expect(await col("tbohoteldetails").countDocuments({ hotelCode: "S-1" })).toBe(1);
+  });
+});
+
+describe("rows written by the MR !120 job", () => {
+  it("are fetched again and overwritten: old field names dropped, search fields written", async () => {
+    setEnv({ SBT_HOTEL_DETAILS_SCOPE: "curated" });
+    await masters("MR", 1);
+    await col("tbohoteldetails").insertOne({
+      hotelCode: "MR-0", hotelName: "Old", hotelFacilities: "Wifi, Pool", phoneNumber: "1", hotelRating: "3",
+      cityId: "MR", map: "1|2", faxNumber: "", refreshedAt: new Date(Date.now() - 86_400_000), locality: "",
+      attractions: "[object Object]", countryCode: "in", searchName: "old", localitySearchName: "old",
+    });
+    const r: any = await sync.runHotelDetailsSync({ fetcher });
+    expect(r).toMatchObject({ hotelsSkippedFresh: 0, hotelsStored: 1 });
+    const d: any = await col("tbohoteldetails").findOne({ hotelCode: "MR-0" });
+    for (const k of sync.LEGACY_FIELDS) expect(d).not.toHaveProperty(k);
+    expect(d).toMatchObject({
+      hotelName: "Hotel MR-0", countryCode: "IN", attractions: ["Fort", "Beach"], facilities: ["Wifi", "Pool"],
+      searchName: "hotel mr 0", localitySearchName: "1 road city india", source: "sync",
+    });
+  });
+
+  it("the on-demand fill writes the same shape", async () => {
+    await sync.rememberHotelDetails([{ ...hotelReply("OD9"), CountryCode: "in" }]);
+    const d: any = await col("tbohoteldetails").findOne({ hotelCode: "OD9" });
+    expect(d).toMatchObject({ countryCode: "IN", searchName: "hotel od9", localitySearchName: "1 road city india" });
   });
 });
 
@@ -355,6 +435,7 @@ describe("status / estimate (read-only)", () => {
     const s: any = await sync.hotelDetailsSyncStatus();
     expect(s.enabled).toBe(false);
     expect(s.estimate.curated).toMatchObject({ hotels: 40, cities: 1, tboCalls: 4 });
+    expect(s.estimate.india).toMatchObject({ hotels: 40, cities: 1, citiesWithHotelCodes: 1, codeListCalls: 0 });
     expect(s.estimate.world.cities).toBe(2);
     expect(s.estimate.bytesPerHotel).toEqual(sync.EST_BYTES_PER_HOTEL);
     expect(await col("tbohoteldetailscities").countDocuments()).toBe(0);
