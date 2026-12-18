@@ -16,6 +16,7 @@ process.env.BONTON_SECRET_KEY = "fictional-secret";
 const {
   bontonSearch, newSearchStats, mergeSearchLines, bontonFareQuote, bontonSsrMealBaggage, bontonBook, bontonRetrieve,
   bontonAmendmentInitiate, bontonWalletBalance, clearBontonToken, bontonTokenStatus,
+  fareQuoteRefusalCode,
 } = await import("./bontonClient.js");
 const { BontonError, BONTON_ERROR_CODES, classifyBookError, refusalBeforeMoney, bookingStateOf, amendmentStateOf } =
   await import("./bontonErrors.js");
@@ -112,6 +113,28 @@ describe("token", () => {
     on("/flightapi/fare-quote", { status: 401, json: fail("AUTH003") });
     await expect(bontonFareQuote({ id: "a", rId: "", sId: "s", owtId: "t", rwtId: "" })).rejects.toMatchObject({ code: "AUTH003" });
     expect(apiCalls()).toHaveLength(2);
+  });
+});
+
+describe("fare-quote refusals: the text decides the code (Bonton Error Codes page: QUOTE001 = fare gone)", () => {
+  it("provider null → SUP001 whatever code came with it; sold out / not available → QUOTE001", () => {
+    expect(fareQuoteRefusalCode("Response from provider is null")).toBe("SUP001");
+    expect(fareQuoteRefusalCode("Response from provider is null", "QUOTE001")).toBe("SUP001");
+    expect(fareQuoteRefusalCode("Fare Sold Out")).toBe("QUOTE001");
+    expect(fareQuoteRefusalCode("Your reprice request failed due to non-availability of your requested flight or class.")).toBe("QUOTE001");
+    expect(fareQuoteRefusalCode("Fare has changed")).toBe("QUOTE002");
+    expect(fareQuoteRefusalCode("anything else", "QUOTE003")).toBe("QUOTE003");
+  });
+
+  it("data.err: code from the text, supplierCode empty; wrapper refusal keeps Bonton's code", async () => {
+    on("/flightapi/fare-quote", { json: ok({ ...QUOTE_DATA, err: "Response from provider is null", dId: "" }) });
+    await expect(bontonFareQuote({ id: "a", rId: "", sId: "s", owtId: "t", rwtId: "" })).rejects.toMatchObject({ code: "SUP001", supplierCode: "" });
+    routes.length = 0;
+    on("/flightapi/fare-quote", { json: fail("QUOTE001", "Response from provider is null") });
+    await expect(bontonFareQuote({ id: "a", rId: "", sId: "s", owtId: "t", rwtId: "" })).rejects.toMatchObject({ code: "SUP001", supplierCode: "QUOTE001" });
+    routes.length = 0;
+    on("/flightapi/fare-quote", { json: fail("QUOTE001", "Fare not available") });
+    await expect(bontonFareQuote({ id: "a", rId: "", sId: "s", owtId: "t", rwtId: "" })).rejects.toMatchObject({ code: "QUOTE001" });
   });
 });
 

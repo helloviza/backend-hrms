@@ -50,9 +50,9 @@ export interface SearchBalances {
 
 /** The balances a search gates on. Call it BEFORE starting the searches: it
  *  runs in parallel with them, and Bonton's wallet is asked first. Never rejects. */
-export async function searchBalances(bontonOn: boolean): Promise<SearchBalances> {
+export async function searchBalances(bontonOn: boolean, tboOn = true): Promise<SearchBalances> {
   const [tbo, bonton] = await Promise.all([
-    tboBalanceGateOn() ? searchBalance("TBO") : Promise.resolve(null),
+    tboOn && tboBalanceGateOn() ? searchBalance("TBO") : Promise.resolve(null),
     bontonOn ? searchBalance("BONTON") : Promise.resolve(null),
   ]);
   return { tbo: tbo?.value ?? null, bonton: bonton?.value ?? null, ...(bonton ? { bontonReading: bonton } : {}) };

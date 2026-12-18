@@ -4,14 +4,15 @@
 // purchase price or its ids.
 import { randomUUID } from "node:crypto";
 import SBTQuote from "../../models/SBTQuote.js";
+import SBTBontonOffer from "../../models/SBTBontonOffer.js";
 import { sbtLogger } from "../../utils/logger.js";
 import { applyMargin } from "../../utils/margin.js";
 import { callerScope, rememberSsr } from "../sbtPaymentGate.js";
 import { resolveMargin, marginRecord, isInternationalFlight } from "../sbtMargin.js";
 import { sellingFlightResults } from "../sbtQuote.js";
 import { browserSessionAgeMs } from "../sbtSessionAge.js";
-import { bontonEnabledFor } from "./bontonSwitch.js";
-import { refusalBeforeMoney } from "./bontonErrors.js";
+import { supplierOnForRequest } from "../flightSuppliers/settings.js";
+import { refusalBeforeMoney, isBontonError } from "./bontonErrors.js";
 import {
   loadOffer, quoteBontonOffer, bontonSsrReply, searchBontonOneWay, type BontonOneWay,
 } from "./bontonFlights.js";
@@ -31,7 +32,7 @@ const FARE_GONE = { error: "This fare is no longer available. Please search agai
 /** Start a Bonton one-way search when Bonton is on for this request; [] otherwise.
  *  Never rejects. */
 export async function bontonOneWayIfOn(req: AnyObj, p: BontonOneWay): Promise<AnyObj[]> {
-  if (!(await bontonEnabledFor(req))) return [];
+  if (!(await supplierOnForRequest("BONTON", req))) return [];
   return searchBontonOneWay(req, p);
 }
 
@@ -60,17 +61,34 @@ export function mergeIntoOneWay(result: AnyObj, bonton: AnyObj[], priceOf: (f: A
 /* ───────────────────────── fare quote ───────────────────────── */
 
 export async function bontonFareQuoteHandler(req: AnyObj, res: AnyObj) {
-  if (!(await bontonEnabledFor(req))) return res.status(410).json(FARE_GONE);
+  if (!(await supplierOnForRequest("BONTON", req))) return res.status(410).json(FARE_GONE);
   const ri = String(req.body?.ResultIndex || "");
   const offer = await loadOffer(req, ri);
   if (!offer) return res.status(410).json(FARE_GONE);
 
   let q: Awaited<ReturnType<typeof quoteBontonOffer>>;
+  const started = Date.now();
   try {
     q = await quoteBontonOffer(offer, ri);
   } catch (err: any) {
     const r = refusalBeforeMoney(err);
-    sbtLogger.warn("[bonton] fare-quote refused", { code: err?.code, err: err?.message });
+    const code = isBontonError(err) ? err.code : undefined;
+    sbtLogger.warn("[bonton] fare-quote refused", {
+      code, supplierCode: isBontonError(err) ? err.supplierCode : undefined, err: err?.message,
+      // Which fare, and how it was found: enough to tell our request from the
+      // supplier's answer. No ids, passenger, user or workspace.
+      airline: offer.airline, flight: offer.flightNo, fareClass: offer.fareClass,
+      lcc: offer.isLCC, refundable: offer.isRefundable, route: `${offer.origin}-${offer.destination}`,
+      seats: (Number(offer.adt) || 0) + (Number(offer.chd) || 0),
+      sinceSearchSec: offer.searchedAt ? Math.round((started - new Date(offer.searchedAt).getTime()) / 1000) : null,
+      searchComplete: offer.searchComplete, fromNext: offer.fromNext, quotedBefore: !!offer.quotedAt,
+      ms: Date.now() - started,
+    });
+    // A fare gone, or the airline's system giving nothing for it: later
+    // searches leave it out for a while (bontonFlights.ts REFUSED_HIDE_MS).
+    if (code === "QUOTE001" || code === "QUOTE003" || code === "SUP001") {
+      await SBTBontonOffer.updateOne({ key: offer.key }, { $set: { quoteRefused: { at: new Date(), code } } }).catch(() => {});
+    }
     return res.status(r.status).json({ error: r.error, code: r.code });
   }
 
@@ -141,7 +159,7 @@ export async function bontonFareQuoteHandler(req: AnyObj, res: AnyObj) {
 /* ───────────────────────── fare rules / add-ons ───────────────────────── */
 
 export async function bontonFareRuleHandler(req: AnyObj, res: AnyObj) {
-  if (!(await bontonEnabledFor(req))) return res.status(410).json(FARE_GONE);
+  if (!(await supplierOnForRequest("BONTON", req))) return res.status(410).json(FARE_GONE);
   const offer = await loadOffer(req, req.body?.ResultIndex);
   if (!offer) return res.status(410).json(FARE_GONE);
   try {
@@ -154,7 +172,7 @@ export async function bontonFareRuleHandler(req: AnyObj, res: AnyObj) {
 
 export async function bontonSsrHandler(req: AnyObj, res: AnyObj) {
   const empty = tboSsrOfMealBaggage(null);
-  if (!(await bontonEnabledFor(req))) return res.json(empty);
+  if (!(await supplierOnForRequest("BONTON", req))) return res.json(empty);
   const ri = String(req.body?.ResultIndex || "");
   const offer = await loadOffer(req, ri);
   if (!offer) return res.json(empty);

@@ -24,7 +24,9 @@ export class BontonError extends Error {
   timedOut: boolean;
   op?: string;
   retryAfter?: string;
-  constructor(message: string, o: { code: string; httpStatus?: number; network?: boolean; timedOut?: boolean; op?: string; retryAfter?: string }) {
+  /** The code Bonton itself sent, when `code` was set by us (e.g. read from data.err). */
+  supplierCode?: string;
+  constructor(message: string, o: { code: string; httpStatus?: number; network?: boolean; timedOut?: boolean; op?: string; retryAfter?: string; supplierCode?: string }) {
     super(message);
     this.name = "BontonError";
     this.code = o.code;
@@ -33,6 +35,7 @@ export class BontonError extends Error {
     this.timedOut = o.timedOut === true;
     this.op = o.op;
     this.retryAfter = o.retryAfter;
+    this.supplierCode = o.supplierCode;
   }
 }
 

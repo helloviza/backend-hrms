@@ -4,6 +4,10 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.hoisted(() => { process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || "test-key"; });
 const { searchFlightsMock } = vi.hoisted(() => ({ searchFlightsMock: vi.fn() }));
+// No database in this file: every flight supplier is on.
+vi.mock("../services/flightSuppliers/settings.js", async (orig) => ({
+  ...(await orig<any>()), supplierOnFor: async () => true, supplierOnForRequest: async (id: string) => id === "TBO",
+}));
 vi.mock("../services/tbo.flight.service.js", () => ({ searchFlights: searchFlightsMock }));
 vi.mock("../utils/plutoMetricsSink.js", () => ({ emitMetric: vi.fn() }));
 vi.mock("../services/policyService.js", () => ({ loadWorkspacePolicyRules: vi.fn().mockResolvedValue(null) }));

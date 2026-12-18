@@ -5,7 +5,8 @@ import SBTBontonOffer from "../../models/SBTBontonOffer.js";
 import { sbtLogger } from "../../utils/logger.js";
 import { callerScope } from "../sbtPaymentGate.js";
 import { bontonFareRules } from "./bontonClient.js";
-import { parseBontonFareRules, type FlatRule } from "./bontonFareRules.js";
+import { parseBontonFareRules, noRuleKind, type FlatRule } from "./bontonFareRules.js";
+import { BontonError } from "./bontonErrors.js";
 import { offerKeyOf } from "./bontonShape.js";
 
 type AnyObj = Record<string, any>;
@@ -70,10 +71,18 @@ async function askBonton(offer: AnyObj): Promise<Rules> {
   const raw = await bontonFareRules({ id: offer.id, sId: offer.sId, tId: offer.tId || "" });
   const html = raw.replace(/bonton\s*(holidays?)?/gi, "the airline"); // customers never see the supplier
   const rules = parseBontonFareRules(html, `${offer.origin}-${offer.destination}`);
-  if (html.trim()) await SBTBontonOffer.updateOne({ key: offer.key }, { $set: { fareRules: { html, rules } } }).catch(() => {});
-  if (!rules.length) {
-    sbtLogger.warn("[bonton] fare rules not understood", { airline: offer.airline, text: html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").slice(0, 300) });
+  const kind = rules.length ? null : noRuleKind(html);
+  const text = () => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  // "Response is null. Flight not found" is a failed call, not the fare's rules:
+  // never kept (the page offers Retry).
+  if (kind === "error_reply") {
+    sbtLogger.warn("[bonton] fare rules not understood", { airline: offer.airline, kind, text: text().slice(0, 300) });
+    throw new BontonError("Bonton fare-rules: no rules in the reply", { code: "BAD_REPLY", op: "fare-rules" });
   }
+  await SBTBontonOffer.updateOne({ key: offer.key }, { $set: { fareRules: { html, rules } } }).catch(() => {});
+  // no_figures: the reply names no charge (nothing to read); unread: a layout
+  // not read yet, with enough of its text to add it.
+  if (kind) sbtLogger.warn("[bonton] fare rules not understood", { airline: offer.airline, kind, text: text().slice(0, kind === "unread" ? 2000 : 300) });
   return { html, rules };
 }
 

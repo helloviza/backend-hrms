@@ -28,6 +28,7 @@
 
 import type { Types } from "mongoose";
 import { searchFlights } from "../tbo.flight.service.js";
+import { supplierOnFor } from "../flightSuppliers/settings.js";
 import { searchHotels } from "../tbo.hotel.search.service.js";
 import { TBOCity, TBOHotelMaster, normalizeSearch } from "../../jobs/static-data-refresh.js";
 import { createSearchSession, optionRefFor } from "./optionRef.js";
@@ -227,6 +228,9 @@ export async function searchFlightsForApproval(input: any, caller: Caller): Prom
   const infants = int(input?.infants, 0, 0, adults);
   const cabinClass = CABIN_CODE[String(input?.cabinClass ?? "").trim().toLowerCase()] ?? 2;
   const params = { origin, destination, departDate, ...(isReturn ? { returnDate } : {}), adults, children, infants, cabinClass };
+
+  // TBO is this search's only source: off for the workspace = no live search.
+  if (!(await supplierOnFor("TBO", caller.workspaceId))) return unavailable("NOT_AVAILABLE");
 
   let result: any;
   try {

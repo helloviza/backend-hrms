@@ -11,6 +11,7 @@
 // `duration` now includes layovers and every row carries `durationMin`.
 
 import { searchFlights as tboSearchFlights } from "../services/tbo.flight.service.js";
+import { supplierOnFor } from "../services/flightSuppliers/settings.js";
 import {
   evaluateFlightPolicy,
   flightForPolicyFromTBO,
@@ -235,7 +236,7 @@ export function mapTBOFlight(
  * `strictNullChecks: false`, under which TypeScript does not narrow
  * discriminated unions, so every field is always present.
  */
-export type ChatFlightSearchReason = "TBO_ERROR" | "SEARCH_EXCEPTION";
+export type ChatFlightSearchReason = "TBO_ERROR" | "SEARCH_EXCEPTION" | "SUPPLIER_OFF";
 
 export interface ChatFlightSearchResult {
   ok: boolean;
@@ -292,6 +293,10 @@ export async function searchFlightsForChat(params: {
   } = params;
 
   try {
+    // TBO is Pluto's only flight source: off for the workspace = no live fares.
+    if (!(await supplierOnFor("TBO", workspaceObjectId))) {
+      return { ok: false, reason: "SUPPLIER_OFF", flights: [], inbound: [], otherAirportFlights: [], inboundOtherAirport: [], traceId: "" };
+    }
     const tboResult: any = await tboSearchFlights({
       origin,
       destination,

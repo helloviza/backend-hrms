@@ -1,4 +1,5 @@
 import mongoose, { Schema, type Document, type Model } from "mongoose";
+import { newWorkspaceSuppliers } from "../services/flightSuppliers/defaults.js";
 
 /* ── Feature-flag shape ──────────────────────────────────────────── */
 export interface WorkspaceFeatures {
@@ -262,6 +263,14 @@ export interface CustomerWorkspaceDocument extends Document {
   // Demo Platform — workspace flagged as demo (seed data, hidden from real reports)
   isDemo?: boolean;
 
+  /**
+   * Which flight suppliers this workspace uses ({ TBO: true, BONTON: false }).
+   * NEVER selected by default: a supplier must not reach a customer reply, and
+   * whole workspaces / `config` do (GET /workspace/config). Read and changed
+   * only through services/flightSuppliers/settings.ts (rules + audit log).
+   */
+  flightSuppliers?: Record<string, boolean>;
+
   status: "ACTIVE" | "INACTIVE" | "DELETED";
   createdAt?: Date;
   updatedAt?: Date;
@@ -514,10 +523,30 @@ const CustomerWorkspaceSchema = new Schema<CustomerWorkspaceDocument>(
     // ── Demo Platform ──
     isDemo: { type: Boolean, default: false, index: true },
 
+    // See the interface. One key per supplier in services/flightSuppliers/registry.ts.
+    flightSuppliers: { type: Schema.Types.Mixed, default: undefined, select: false },
+
     status: { type: String, default: "ACTIVE", index: true },
   },
   { timestamps: true },
 );
+
+/* ── New workspaces start with the platform's default flight suppliers ── */
+
+CustomerWorkspaceSchema.pre("save", async function () {
+  if (!this.isNew || this.get("flightSuppliers")) return;
+  this.set("flightSuppliers", await newWorkspaceSuppliers(this.get("isDemo") === true));
+});
+
+// The upserts that may create a workspace (customerWorkspace.service.ts and others).
+CustomerWorkspaceSchema.pre("findOneAndUpdate", async function () {
+  if (this.getOptions().upsert !== true) return;
+  const update = this.getUpdate() as Record<string, any> | null;
+  if (!update || Array.isArray(update)) return;
+  if (update.flightSuppliers || update.$set?.flightSuppliers || update.$setOnInsert?.flightSuppliers) return;
+  const isDemo = (update.$setOnInsert?.isDemo ?? update.$set?.isDemo ?? update.isDemo) === true;
+  this.setUpdate({ ...update, $setOnInsert: { ...(update.$setOnInsert || {}), flightSuppliers: await newWorkspaceSuppliers(isDemo) } });
+});
 
 /* ── Plan-to-features mapping ────────────────────────────────────── */
 

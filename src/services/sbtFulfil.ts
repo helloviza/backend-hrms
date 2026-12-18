@@ -48,6 +48,7 @@ import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import { flightLegsExpired, hotelQuoteExpired, FLIGHT_SESSION_EXPIRED, HOTEL_SESSION_EXPIRED } from "./sbtSessionAge.js";
 import { isBontonResultIndex } from "./bonton/bontonShape.js";
+import { supplierOnFor, supplierOnForRequest } from "./flightSuppliers/settings.js";
 import { fulfilBontonLeg } from "./bonton/bontonFulfil.js";
 import { bontonCheckoutRefusal, bontonFloatRefusal } from "./bonton/bontonCheckout.js";
 import { supplierGstOf } from "./companyGst.js";
@@ -263,7 +264,15 @@ const reasonOf = (body: AnyObj, status: number) =>
 /** One flight leg: Bonton fare → Bonton (services/bonton/bontonFulfil.ts);
  *  LCC → ticket-lcc; GDS → Book then Ticket. */
 async function fulfilFlightLeg(row: AnyObj, request: AnyObj, isLCC: boolean, legIndex = 0): Promise<LegOutcome> {
-  if (isBontonResultIndex(request?.ResultIndex)) return fulfilBontonLeg(row, request, legIndex);
+  const viaBonton = isBontonResultIndex(request?.ResultIndex);
+  // Switched off between the checkout and now: never sent, so the payment goes
+  // back. A Bonton leg already sent once goes on to fulfilBontonLeg, which
+  // never resends it and never lets it be refunded blind.
+  const sentBefore = viaBonton && ((row.bontonLegs || []) as AnyObj[]).some((l) => l.resultIndex === String(request.ResultIndex));
+  if (row.isTest !== true && row.isDemo !== true && !sentBefore && !(await supplierOnFor(viaBonton ? "BONTON" : "TBO", row.workspaceId))) {
+    return { outcome: "FAILED", code: "SUPPLIER_FAILED", reason: "The flight supplier was switched off for this workspace before booking" };
+  }
+  if (viaBonton) return fulfilBontonLeg(row, request, legIndex);
   if (isLCC) {
     const r = await invokeHandler("flightTicketLcc", await fakeRequest(row, request));
     const k = classifyHttp(r.status, r.body);
@@ -1012,6 +1021,10 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
         // Bonton's Book (services/bonton/bontonCheckout.ts) — before money.
         const bontonRefused = await bontonCheckoutRefusal(req as AnyObj, kind, request, p.legs);
         if (bontonRefused) return res.status(bontonRefused.status).json({ error: bontonRefused.error, code: bontonRefused.code });
+        // TBO legs: TBO still on for this workspace — before money too.
+        if (p.legs.some((l) => l.provider !== "BONTON") && !(await supplierOnForRequest("TBO", req as AnyObj))) {
+          return res.status(503).json({ error: "This fare can't be booked right now. Please search again; nothing has been charged.", code: "FARE_UNAVAILABLE" });
+        }
         if (kind === "FLIGHT_MULTI" && (request.legs || []).length !== (b.quoteIds || []).length) {
           return res.status(400).json({ error: "Every leg needs its own fare quote", code: "LEG_NOT_QUOTED" });
         }

@@ -14,8 +14,10 @@
 //      Plumbox cancellation → recorded as cancelled outside Plumbox, refund on
 //      hold for ops (the TBO sync's applyTboRead, unchanged).
 //
-// Runs only while SBT_BONTON_ENABLED is on and Bonton is configured; a test
-// or demo booking is never read from Bonton.
+// Runs only while SBT_BONTON_ENABLED is on and Bonton is configured, and only
+// for workspaces that have Bonton on (services/flightSuppliers/); a booking of
+// a switched-off workspace waits until it is on again. A test or demo booking
+// is never read from Bonton.
 import SBTBooking from "../../models/SBTBooking.js";
 import SBTPayment from "../../models/SBTPayment.js";
 import { sbtLogger } from "../../utils/logger.js";
@@ -27,6 +29,7 @@ import { bontonRetrieve } from "./bontonClient.js";
 import { bookingStateOf } from "./bontonErrors.js";
 import { refreshAmendment } from "./bontonCancel.js";
 import { bontonMasterOn, bontonConfigured } from "./bontonSwitch.js";
+import { supplierOnBookingFilter } from "../flightSuppliers/settings.js";
 
 type AnyObj = Record<string, any>;
 const H = 3_600_000;
@@ -164,16 +167,17 @@ export async function runBontonSync(opts: { now?: Date; limit?: number } = {}): 
   const out: Record<string, number> = {};
   const count = (k: string) => { out[k] = (out[k] || 0) + 1; };
   let budget = limit;
+  const onHere = await supplierOnBookingFilter("BONTON");
 
   const pending = (await SBTBooking.find({
-    provider: "BONTON", ticketingStatus: "PENDING", ...realBooking,
+    provider: "BONTON", ticketingStatus: "PENDING", ...realBooking, ...onHere,
     $or: [{ "bonton.sync.nextCheckAt": { $lte: now } }, { "bonton.sync.nextCheckAt": { $exists: false } }],
   }).sort({ "bonton.sync.nextCheckAt": 1 }).limit(budget).lean()) as AnyObj[];
   for (const d of pending) { count(`pending:${await syncPendingBooking(d, now)}`); budget--; }
 
   if (budget > 0) {
     const amending = (await SBTBooking.find({
-      provider: "BONTON", ...realBooking, "bonton.amendment.state": { $in: ["REQUESTED", "ACCEPTED"] },
+      provider: "BONTON", ...realBooking, ...onHere, "bonton.amendment.state": { $in: ["REQUESTED", "ACCEPTED"] },
     }).limit(budget).lean()) as AnyObj[];
     for (const d of amending) {
       const a = d.bonton?.amendment || {};
@@ -194,7 +198,7 @@ export async function runBontonSync(opts: { now?: Date; limit?: number } = {}): 
     const lookback = new Date(now.getTime() + 5.5 * H - LOOKBACK_DAYS * 24 * H).toISOString().slice(0, 19);
     const ticketed = (await SBTBooking.find({
       provider: "BONTON", ticketingStatus: "TICKETED", status: { $ne: "CANCELLED" }, cancellation: { $exists: false },
-      ...realBooking, "bonton.sync.done": { $ne: true }, departureTime: { $gte: lookback },
+      ...realBooking, ...onHere, "bonton.sync.done": { $ne: true }, departureTime: { $gte: lookback },
       $or: [{ "bonton.sync.nextCheckAt": { $lte: now } }, { "bonton.sync.nextCheckAt": { $exists: false } }],
     }).sort({ "bonton.sync.nextCheckAt": 1 }).limit(budget).lean()) as AnyObj[];
     for (const d of ticketed) count(`ticketed:${await syncTicketedBooking(d, now)}`);

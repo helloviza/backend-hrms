@@ -28,6 +28,9 @@ import {
   provisionNewTenant,
 } from "../services/tenantProvisioning.js";
 
+import flightSuppliersRouter from "./superadmin.flightSuppliers.js";
+import { flightBookingRefusal } from "../services/flightSuppliers/settings.js";
+
 const router = Router();
 
 // All routes require authentication
@@ -39,6 +42,9 @@ router.use((req: any, res, next) => {
   if (!roles.includes("SUPERADMIN")) return res.status(403).json({ error: "SUPERADMIN access required" });
   next();
 });
+
+// Flight suppliers: per workspace, and the defaults for new workspaces.
+router.use(flightSuppliersRouter);
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -516,6 +522,11 @@ router.put("/workspaces/:workspaceId", async (req, res) => {
       }
     }
 
+    if (safeUpdate.config?.features?.flightBookingEnabled === true) {
+      const refused = await flightBookingRefusal(req.params.workspaceId);
+      if (refused) return res.status(refused.status).json({ error: refused.error, code: refused.code });
+    }
+
     const workspace = await CustomerWorkspace.findByIdAndUpdate(
       req.params.workspaceId,
       { $set: safeUpdate },
@@ -549,6 +560,12 @@ router.put("/workspaces/:workspaceId/features", async (req: any, res) => {
       const v = before.config?.features?.[name];
       return typeof v === "boolean" ? v : null;
     };
+
+    // Flight booking needs a supplier to sell from.
+    if (feature === "flightBookingEnabled" && enabled) {
+      const refused = await flightBookingRefusal(req.params.workspaceId);
+      if (refused) return res.status(refused.status).json({ error: refused.error, code: refused.code });
+    }
 
     const $set: Record<string, any> = { [`config.features.${feature}`]: enabled };
 

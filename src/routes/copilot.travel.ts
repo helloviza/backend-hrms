@@ -90,6 +90,7 @@ import {
 } from "../services/flightService.js";
 
 import { searchFlights as tboSearchFlights } from "../services/tbo.flight.service.js";
+import { supplierOnForRequest, NOT_ONLINE } from "../services/flightSuppliers/settings.js";
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
 import { sellingFlight, customerHotelResults } from "../services/sbtQuote.js";
 import { flightRouteMargins } from "../services/sbtMargin.js";
@@ -451,6 +452,8 @@ router.post("/flights/search", async (req, res) => {
     };
     const cabinClass = cabinClassMap[cabin as string] ?? 2;
     const journeyType = tripType === "round-trip" && returnDate ? 2 : 1;
+
+    if (!(await supplierOnForRequest("TBO", req))) return res.status(409).json({ ok: false, ...NOT_ONLINE });
 
     // ── TBO Search (direct, no SerpAPI fallback) ──
     let tboRaw: any;

@@ -12,6 +12,7 @@ import { dateRangeOr400 } from "../utils/dateRange.js";
 import { companyNameFor } from "../services/companyNames.js";
 import { canManageWalletBilling, sbtBillingOf } from "../services/sbtWalletMode.js";
 import { isBontonResultIndex } from "../services/bonton/bontonShape.js";
+import { supplierOnForRequest } from "../services/flightSuppliers/settings.js";
 import { loadOffer } from "../services/bonton/bontonFlights.js";
 import { supplierBalance, supplierBuffer } from "../services/supplierBalance.js";
 
@@ -158,6 +159,12 @@ async function walletCheck(req: any, res: any, amount: number, ris: string[]) {
       }
       if (bontonRis.length === ris.length) return res.json({ sufficient: true, bookingAmount: amount });
       tboAmount = Math.max(0, amount - need);
+    }
+
+    // A TBO flight in a workspace with TBO off: not bookable, and TBO is not asked.
+    // (No legs = a hotel / older page: the flight switch doesn't apply.)
+    if (ris.length && !(await supplierOnForRequest("TBO", req))) {
+      return res.json({ sufficient: false, reason: "low_balance", bookingAmount: amount });
     }
 
     // TBO agency balance — Plumtrips' own deposit with the supplier.

@@ -25,6 +25,10 @@ const H = vi.hoisted(() => ({
   invokePlutoMock: vi.fn(),
 }));
 
+// No database in this file: every flight supplier is on.
+vi.mock("../services/flightSuppliers/settings.js", async (orig) => ({
+  ...(await orig<any>()), supplierOnFor: async () => true, supplierOnForRequest: async (id: string) => id === "TBO",
+}));
 vi.mock("../services/tbo.flight.service.js", () => ({ searchFlights: H.searchFlightsMock }));
 vi.mock("../utils/plutoMetricsSink.js", () => ({ emitMetric: vi.fn() }));
 vi.mock("../services/policyService.js", () => ({ loadWorkspacePolicyRules: vi.fn().mockResolvedValue(null) }));

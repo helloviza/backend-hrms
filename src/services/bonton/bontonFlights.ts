@@ -1,6 +1,6 @@
 // Bonton in the flight booking pages: search, fare quote, fare rules and
 // add-ons, all answered in the shapes the pages already read (bontonShape.ts).
-// Only called when bontonEnabledFor(req) is true (bontonSwitch.ts).
+// Only called when Bonton is on for the request (services/flightSuppliers/settings.ts).
 import { randomUUID } from "node:crypto";
 import SBTBontonOffer from "../../models/SBTBontonOffer.js";
 import { sbtLogger } from "../../utils/logger.js";
@@ -31,6 +31,43 @@ const BONTON_SEARCH_MAX = () => {
   return Number.isFinite(n) && n > 0 ? Math.min(n, 200) : 60;
 };
 
+/** Minutes a fare whose price check Bonton refused stays out of new searches
+ *  (BONTON_REFUSED_HIDE_MIN, default 20; 0 = never hidden). Bonton answers a
+ *  repeat search from its cache in about a second with the same fares, so
+ *  without this the customer meets the same refusal again (LKO-BOM, 18 Dec
+ *  2026: 9 searches in 4 minutes). */
+const REFUSED_HIDE_MS = () => {
+  const n = Number(process.env.BONTON_REFUSED_HIDE_MIN);
+  return (Number.isFinite(n) && n >= 0 ? n : 20) * 60_000;
+};
+
+const outboundSegs = (flt: AnyObj): AnyObj[] =>
+  (Array.isArray(flt?.fltseg) ? flt.fltseg : []).filter((x: AnyObj) => x && x.isreturn !== true);
+
+/** "6E 2134 / 6E 571". */
+export const flightNoOf = (flt: AnyObj) =>
+  outboundSegs(flt).map((x) => `${String(x.airco || "").trim()} ${String(x.fltno || "").trim()}`.trim()).join(" / ");
+
+export const fareClassOf = (flt: AnyObj) => String(flt?.farcls || outboundSegs(flt)[0]?.farcls || "");
+
+/** The same fare in any search: flights, departure, fare class, seats asked for. */
+export function productKeyOf(flt: AnyObj, seats: number): string {
+  const segs = outboundSegs(flt);
+  return [flightNoOf(flt), String(segs[0]?.deptm || flt?.stdt || "").slice(0, 16), fareClassOf(flt), seats].join("|");
+}
+
+/** Products refused at price check within the hide window. Never rejects. */
+async function refusedProducts(): Promise<Set<string>> {
+  const ms = REFUSED_HIDE_MS();
+  if (!ms) return new Set();
+  try {
+    const rows = (await SBTBontonOffer.find({ "quoteRefused.at": { $gte: new Date(Date.now() - ms) } }, { productKey: 1 }).lean()) as AnyObj[];
+    return new Set(rows.map((r) => String(r.productKey || "")).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
 /**
  * One one-way Bonton search: its results as TBO-shaped flights (NET figures;
  * the route applies the same margin as TBO's) and each result's ids kept on
@@ -47,6 +84,8 @@ export async function searchBontonOneWay(req: AnyObj, p: BontonOneWay, stop?: Ab
     firstFaresMs: stats.firstFaresMs, lastBatchMs: stats.lastBatchMs, fares: stats.fares,
     complete: stats.complete, ms: Date.now() - started,
   });
+  const hiddenP = refusedProducts();
+  let hiddenRefused = 0;
   try {
     const adt = Math.max(1, Number(p.adults) || 1);
     const chd = Math.max(0, Number(p.children) || 0);
@@ -69,9 +108,16 @@ export async function searchBontonOneWay(req: AnyObj, p: BontonOneWay, stop?: Ab
     const pages = stats.complete
       ? await nextPages(data, first.length, cap - flights.length, new Set(flights.map((f) => String(f.id))), stop)
       : [];
+    const fromNext = new Set(pages.map((f) => String(f.id)));
     flights.push(...pages.slice(0, cap - flights.length));
+    const hidden = await hiddenP;
+    if (hidden.size) {
+      const kept = flights.filter((f) => !hidden.has(productKeyOf(f, adt + chd)));
+      hiddenRefused = flights.length - kept.length;
+      flights.splice(0, flights.length, ...kept);
+    }
     if (!flights.length) {
-      sbtLogger.info("[bonton] search: no flights", timing());
+      sbtLogger.info("[bonton] search: no flights", { ...timing(), ...(hiddenRefused ? { hiddenRefused } : {}) });
       return [];
     }
     const sId = String(data?.sId || "");
@@ -94,10 +140,15 @@ export async function searchBontonOneWay(req: AnyObj, p: BontonOneWay, stop?: Ab
       destination: String(p.destination || "").toUpperCase(),
       departAt: String(flt.stdt || flt.fltseg?.[0]?.deptm || ""),
       adt, chd, inf,
+      flightNo: flightNoOf(flt),
+      fareClass: fareClassOf(flt),
+      searchComplete: stats.complete,
+      fromNext: fromNext.has(String(flt.id)),
+      productKey: productKeyOf(flt, adt + chd),
     })).filter((r) => r.sId && r.id);
     if (!rows.length) return [];
     await SBTBontonOffer.insertMany(rows, { ordered: false });
-    sbtLogger.info("[bonton] search", { ...timing(), results: rows.length });
+    sbtLogger.info("[bonton] search", { ...timing(), results: rows.length, ...(hiddenRefused ? { hiddenRefused } : {}) });
     const byId = new Map(rows.map((r) => [r.id, r.key]));
     return flights
       .filter((flt) => byId.has(String(flt.id)))

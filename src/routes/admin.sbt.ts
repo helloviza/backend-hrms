@@ -24,7 +24,7 @@ import SBTMarginChange from "../models/SBTMarginChange.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
 import { invalidateOverrideCache, liveOverride } from "../services/sbtMargin.js";
 import { HOUSE_WORKSPACE_ID } from "../utils/bookingAccess.js";
-import { bontonMasterOn, bontonConfigured, resetBontonSwitchCache } from "../services/bonton/bontonSwitch.js";
+import { bontonMasterOn, bontonConfigured } from "../services/bonton/bontonSwitch.js";
 import { bontonWalletBalance, bontonTokenStatus } from "../services/bonton/bontonClient.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
@@ -540,19 +540,17 @@ router.get("/margins/history", requireSuperAdmin, async (req: any, res: any) => 
 });
 
 // ─── Bonton (second flight supplier) — Plumtrips staff only ─────────────────
-// No Bonton route is open to customers: these three are the only HTTP doors,
+// No Bonton route is open to customers: these two are the only HTTP doors,
 // all behind requirePlatformAdmin (router.use above). Keys are never returned.
 
-// GET /api/admin/sbt/bonton — switch state, allow-list, token cache (no secrets)
+// GET /api/admin/sbt/bonton — switch state, token cache (no secrets). Which
+// workspaces use Bonton: Workspace Manager → Flight suppliers.
 router.get("/bonton", async (_req: any, res: any) => {
   try {
-    const doc = (await SBTConfig.findOne({ key: "global" }).select("bontonWorkspaceIds").lean()) as any;
     res.json({
       ok: true,
       masterOn: bontonMasterOn(),
       configured: bontonConfigured(),
-      workspaceIds: (doc?.bontonWorkspaceIds || []).map(String),
-      envWorkspaceIds: String(process.env.SBT_BONTON_WORKSPACES || "").split(",").map((x) => x.trim()).filter(Boolean),
       token: bontonTokenStatus(),
     });
   } catch (err: any) {
@@ -567,28 +565,6 @@ router.get("/bonton/wallet", async (_req: any, res: any) => {
     res.json({ ok: true, ...(await bontonWalletBalance()) });
   } catch (err: any) {
     res.status(502).json({ error: err?.message || "Bonton wallet not readable", code: err?.code });
-  }
-});
-
-// PUT /api/admin/sbt/bonton/workspaces { workspaceIds: string[] } — the allow-list (SUPERADMIN)
-router.put("/bonton/workspaces", requireSuperAdmin, async (req: any, res: any) => {
-  try {
-    const raw = req.body?.workspaceIds;
-    if (!Array.isArray(raw)) return res.status(400).json({ error: "workspaceIds must be a list" });
-    const ids = [...new Set(raw.map((x: unknown) => String(x).trim()).filter(Boolean))];
-    if (ids.some((id) => !mongoose.Types.ObjectId.isValid(id))) return res.status(400).json({ error: "Each workspace id must be a valid id" });
-    const found = await CustomerWorkspace.countDocuments({ _id: { $in: ids } });
-    if (found !== ids.length) return res.status(400).json({ error: "Unknown workspace id in the list" });
-    const userId = req.user?._id ?? req.user?.id ?? req.user?.sub ?? "";
-    await SBTConfig.findOneAndUpdate(
-      { key: "global" },
-      { $set: { bontonWorkspaceIds: ids, updatedBy: String(userId) } },
-      { upsert: true, new: true },
-    );
-    resetBontonSwitchCache();
-    res.json({ ok: true, workspaceIds: ids });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
   }
 });
 

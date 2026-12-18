@@ -17,10 +17,6 @@ const SBTConfigSchema = new Schema(
     // the checkout shows no Invoice-to block and stores no bill-to: bookings
     // are invoiced to the company, as before.
     invoiceToEnabled: { type: Boolean, default: false },
-    // Bonton (second flight supplier) allow-list, on the "global" row: the
-    // workspaces whose searches include Bonton fares. Only read while the env
-    // master switch SBT_BONTON_ENABLED is "true" (services/bonton/bontonSwitch.ts).
-    bontonWorkspaceIds: { type: [String], default: undefined },
     updatedBy: { type: String, default: "" },
   },
   { timestamps: true },

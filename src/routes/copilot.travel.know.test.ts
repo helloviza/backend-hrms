@@ -10,6 +10,10 @@ const H = vi.hoisted(() => ({
   ws: { id: "656565656565656565656565" },
 }));
 
+// No database in this file: every flight supplier is on.
+vi.mock("../services/flightSuppliers/settings.js", async (orig) => ({
+  ...(await orig<any>()), supplierOnFor: async () => true, supplierOnForRequest: async (id: string) => id === "TBO",
+}));
 vi.mock("../services/tbo.flight.service.js", () => ({ searchFlights: H.searchFlights }));
 vi.mock("../models/FareObservation.js", () => ({ default: { insertMany: H.insertMany, find: H.find } }));
 vi.mock("../utils/plutoMetricsSink.js", () => ({ emitMetric: H.emitMetric }));

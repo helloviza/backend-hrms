@@ -38,6 +38,18 @@ export interface SBTBontonOfferDoc {
   quotedSalpr?: number;
   /** The fare's rules once read (never a failed reply; no rules = no charge named). */
   fareRules?: { html: string; rules: unknown[] };
+  /** For the price-check log: flight numbers ("6E 2134 / 6E 571"), fare class
+   *  (Bonton's farcls), whether Bonton marked the search complete, and
+   *  whether the fare came from a Next page. */
+  flightNo?: string;
+  fareClass?: string;
+  searchComplete?: boolean;
+  fromNext?: boolean;
+  /** The same fare in any later search: airline, flight numbers, departure, fare class. */
+  productKey?: string;
+  /** Bonton refused this fare's price check (fare gone / supplier gave nothing):
+   *  later searches leave the same product out for a while. */
+  quoteRefused?: { at: Date; code: string };
   createdAt?: Date;
 }
 
@@ -70,12 +82,20 @@ const SBTBontonOfferSchema = new Schema<SBTBontonOfferDoc>(
     quotedPurpr: { type: Number },
     quotedSalpr: { type: Number },
     fareRules: { type: Schema.Types.Mixed },
+    flightNo: { type: String },
+    fareClass: { type: String },
+    searchComplete: { type: Boolean },
+    fromNext: { type: Boolean },
+    productKey: { type: String },
+    quoteRefused: { type: Schema.Types.Mixed },
   },
   { timestamps: true, collection: "sbt_bonton_offers" },
 );
 
 SBTBontonOfferSchema.index({ createdAt: 1 }, { expireAfterSeconds: 3 * 3600 });
 SBTBontonOfferSchema.index({ dId: 1 }, { sparse: true });
+// Refused fares of the last minutes, read at every search.
+SBTBontonOfferSchema.index({ "quoteRefused.at": 1 }, { sparse: true });
 
 export default (mongoose.models.SBTBontonOffer as mongoose.Model<SBTBontonOfferDoc>) ||
   mongoose.model<SBTBontonOfferDoc>("SBTBontonOffer", SBTBontonOfferSchema);

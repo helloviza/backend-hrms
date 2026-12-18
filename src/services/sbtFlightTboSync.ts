@@ -46,6 +46,7 @@ import ManualBooking from "../models/ManualBooking.js";
 import SBTPayment from "../models/SBTPayment.js";
 import { sbtLogger } from "../utils/logger.js";
 import { getBookingDetails, getChangeRequestStatus } from "./tbo.flight.service.js";
+import { supplierOnBookingFilter, supplierOnFor } from "./flightSuppliers/settings.js";
 import {
   hoursBeforeDeparture, itineraryOf, plumtripsCancellationFee, serviceFeeOf, withStatusReply,
   SERVICE_FEE_LABEL, type TicketSettlement,
@@ -429,6 +430,8 @@ export async function runTboStatusSync(opts: {
     // TBO bookings only: a Bonton booking syncs through Bonton's retrieve
     // (services/bonton/bontonSync.ts) — its ids mean nothing to TBO.
     provider: { $ne: "BONTON" },
+    // Only workspaces that have TBO on (services/flightSuppliers/).
+    ...(await supplierOnBookingFilter("TBO")),
     cancellation: { $exists: false },
     "tboSync.done": { $ne: true },
     departureTime: { $gte: istIso(new Date(now.getTime() - LOOKBACK_DAYS * 24 * H)) },
@@ -602,6 +605,13 @@ export async function followExternalRefunds(
   }).sort({ updatedAt: 1 }).limit(opts.limit ?? 25).lean()) as AnyObj[];
   const tally: Record<string, number> = {};
   for (const rec of recs) {
+    // TBO off for the booking's workspace: not asked; to the back of the queue.
+    const owner = (await SBTBooking.findById(rec.bookingDocId).select("workspaceId").lean()) as AnyObj | null;
+    if (!(await supplierOnFor("TBO", owner?.workspaceId))) {
+      await SBTFlightRefund.updateOne({ _id: rec._id }, { $set: { updatedAt: new Date() } });
+      tally.SUPPLIER_OFF = (tally.SUPPLIER_OFF || 0) + 1;
+      continue;
+    }
     const answers: TicketSettlement[] = [];
     for (const id of rec.changeRequestIds as number[]) {
       try {

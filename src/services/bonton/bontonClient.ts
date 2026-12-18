@@ -434,10 +434,37 @@ export async function bontonFareRules(req: { id: string; sId: string; tId: strin
   return String(data(await call({ method: "POST", path: BONTON_PATHS.fareRules, body: req, op: "fare-rules", timeoutMs: READ_MS() })) ?? "");
 }
 
+/** "Response from provider is null": the airline's system gave Bonton nothing
+ *  for this fare. Not a fare that is gone (seen 18 Dec 2026, 6E only, 15 s to
+ *  4 min after the search, the same fare's rules read fine seconds before). */
+const PROVIDER_NULL = /\bresponse (?:from provider )?is null\b/i;
+
+/**
+ * The code for a fare-quote refusal. Bonton's Error Codes page has QUOTE001
+ * "the requested fare is no longer available": sold out, flight / class not
+ * available. "Provider is null" is SUP001 (supplier error), so the customer is
+ * told to choose another flight, not to search again for the same one.
+ */
+export function fareQuoteRefusalCode(text: string, given = ""): string {
+  if (PROVIDER_NULL.test(text)) return "SUP001";
+  if (given) return given;
+  return /\b(?:price|fare) (?:has )?chang/i.test(text) ? "QUOTE002" : "QUOTE001";
+}
+
 export async function bontonFareQuote(req: { id: string; rId: string; sId: string; owtId: string; rwtId: string }): Promise<AnyObj> {
-  const d = data(await call({ method: "POST", path: BONTON_PATHS.fareQuote, body: req, op: "fare-quote", timeoutMs: READ_MS() }));
+  let body: AnyObj;
+  try {
+    body = await call({ method: "POST", path: BONTON_PATHS.fareQuote, body: req, op: "fare-quote", timeoutMs: READ_MS() });
+  } catch (err) {
+    if (err instanceof BontonError && !err.network && fareQuoteRefusalCode(err.message, err.code) !== err.code) {
+      throw new BontonError(err.message, { code: fareQuoteRefusalCode(err.message, err.code), httpStatus: err.httpStatus, op: "fare-quote", supplierCode: err.code });
+    }
+    throw err;
+  }
+  const d = data(body);
   if (!d || typeof d !== "object") throw new BontonError("Bonton fare-quote: empty reply", { code: "BAD_REPLY", op: "fare-quote" });
-  if (d.err) throw new BontonError(String(d.err), { code: "QUOTE001", op: "fare-quote" });
+  // success true with data.err: Bonton sent no code, the text says what happened.
+  if (d.err) throw new BontonError(String(d.err).trim(), { code: fareQuoteRefusalCode(String(d.err)), op: "fare-quote", supplierCode: "" });
   if (!d.dId) throw new BontonError("Bonton fare-quote: no dId", { code: "BAD_REPLY", op: "fare-quote" });
   return d;
 }

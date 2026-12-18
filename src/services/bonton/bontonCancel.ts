@@ -24,14 +24,15 @@ import {
   bontonAmendmentCancel, bontonRetrieve,
 } from "./bontonClient.js";
 import { amendmentStateOf, bookingStateOf, isBontonError } from "./bontonErrors.js";
-import { bontonMasterOn, bontonConfigured } from "./bontonSwitch.js";
+import { supplierOnFor } from "../flightSuppliers/settings.js";
 
 type AnyObj = Record<string, any>;
 
 const DESK = "Please contact the Plumtrips travel desk to cancel this booking.";
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const amendOf = (doc: AnyObj): AnyObj => doc?.bonton?.amendment || {};
-const bontonUsable = () => bontonMasterOn() && bontonConfigured();
+/** Bonton may be called for this booking: on for the booking's workspace. */
+const bontonUsable = (doc: AnyObj) => supplierOnFor("BONTON", doc.workspaceId);
 
 /** Bonton's quote figures from an amendment-retrieval reply. */
 export function quoteFigures(r: AnyObj): { charge: number; refund: number } | null {
@@ -55,7 +56,7 @@ export function customerRefundOf(doc: AnyObj, supplierRefund: number) {
 /** Read the amendment once and store what it says (state, quote). Returns the fresh booking. */
 export async function refreshAmendment(doc: AnyObj): Promise<AnyObj> {
   const a = amendOf(doc);
-  if (!a.code || !bontonUsable()) return doc;
+  if (!a.code || !(await bontonUsable(doc))) return doc;
   let r: AnyObj;
   try {
     r = await bontonAmendmentRetrieve(String(a.code));
@@ -124,7 +125,7 @@ export async function bontonCancelPreview(booking: AnyObj): Promise<AnyObj> {
   if (booking.ticketingStatus === "PENDING") {
     return { canCancel: false, reason: "This booking is still being confirmed by the airline. You can cancel it once it is confirmed, or contact the travel desk." };
   }
-  if (!bontonUsable()) return { canCancel: false, reason: DESK };
+  if (!(await bontonUsable(booking))) return { canCancel: false, reason: DESK };
 
   let doc = booking;
   const a0 = amendOf(doc);
@@ -161,7 +162,7 @@ export async function bontonCancelHandler(req: AnyObj, res: AnyObj, doc: AnyObj,
   if (doc.ticketingStatus === "PENDING") {
     return res.status(409).json({ error: "This booking is still being confirmed by the airline. Please try again once it is confirmed.", code: "BOOKING_PENDING" });
   }
-  if (!bontonUsable()) return res.status(409).json({ error: DESK, code: "TRAVEL_DESK" });
+  if (!(await bontonUsable(doc))) return res.status(409).json({ error: DESK, code: "TRAVEL_DESK" });
   const a = amendOf(doc);
   const b = req.body || {};
 

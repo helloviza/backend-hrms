@@ -10,6 +10,10 @@ vi.hoisted(() => {
 });
 
 const { searchFlightsMock } = vi.hoisted(() => ({ searchFlightsMock: vi.fn() }));
+// No database in this file: every flight supplier is on.
+vi.mock("../services/flightSuppliers/settings.js", async (orig) => ({
+  ...(await orig<any>()), supplierOnFor: async () => true, supplierOnForRequest: async (id: string) => id === "TBO",
+}));
 vi.mock("../services/tbo.flight.service.js", () => ({ searchFlights: searchFlightsMock }));
 
 const { emitMetricMock } = vi.hoisted(() => ({ emitMetricMock: vi.fn() }));

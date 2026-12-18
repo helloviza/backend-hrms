@@ -23,6 +23,10 @@ function strippedKeyPaths(v: any, path = "$"): string[] {
   return out;
 }
 
+// No database in this file: every flight supplier is on.
+vi.mock("../services/flightSuppliers/settings.js", async (orig) => ({
+  ...(await orig<any>()), supplierOnFor: async () => true, supplierOnForRequest: async (id: string) => id === "TBO",
+}));
 vi.mock("../middleware/auth.js", () => {
   const requireAuth = (req: any, _res: any, next: any) => {
     req.user = { id: "U1", _id: "U1", sub: "U1", email: "wl@cust.com", roles: ["WORKSPACE_LEADER"] };

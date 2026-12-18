@@ -166,7 +166,6 @@ function bontonHappy() {
 
 const { default: flightsRouter } = await import("./sbt.flights.js");
 const { sbtLogger } = await import("../utils/logger.js");
-const { resetBontonSwitchCache } = await import("../services/bonton/bontonSwitch.js");
 const { clearBontonToken } = await import("../services/bonton/bontonClient.js");
 const { runBontonSync } = await import("../services/bonton/bontonSync.js");
 const { runTboStatusSync } = await import("../services/sbtFlightTboSync.js");
@@ -187,7 +186,7 @@ const oid = () => new mongoose.Types.ObjectId();
 const HOUSE = "69679a7628330a58d29f2254";
 const CUSTOMER = oid();
 const CUST_WS = oid();
-const OTHER_WS = oid(); // a customer workspace NOT on the allow-list
+const OTHER_WS = oid(); // a customer workspace with Bonton off
 const OTHER_CUSTOMER = oid();
 const EMP = oid();
 const EMP2 = oid();
@@ -230,9 +229,10 @@ beforeEach(async () => {
     { _id: HOUSE_TEST, email: "t@plumtrips.test", sbtEnabled: true, workspaceId: house, roles: ["EMPLOYEE"] },
     { _id: DEMO, email: "demo@cust.test", customerId: CUSTOMER, sbtEnabled: true, roles: ["CUSTOMER"] },
   ] as any[]);
+  // Bonton ON for CUST_WS and HOUSE only; OTHER_WS has no setting at all.
   await col("customerworkspaces").insertMany([
-    { _id: house, status: "ACTIVE", customerId: oid(), sbtOfficialBooking: { enabled: true, creditLimit: 10000000, used: 0 } },
-    { _id: CUST_WS, status: "ACTIVE", customerId: CUSTOMER, sbtOfficialBooking: { enabled: true, creditLimit: 10000000, used: 0 } },
+    { _id: house, flightSuppliers: { TBO: true, BONTON: true }, status: "ACTIVE", customerId: oid(), sbtOfficialBooking: { enabled: true, creditLimit: 10000000, used: 0 } },
+    { _id: CUST_WS, flightSuppliers: { TBO: true, BONTON: true }, status: "ACTIVE", customerId: CUSTOMER, sbtOfficialBooking: { enabled: true, creditLimit: 10000000, used: 0 } },
     { _id: OTHER_WS, status: "ACTIVE", customerId: OTHER_CUSTOMER, sbtOfficialBooking: { enabled: true, creditLimit: 10000000, used: 0 } },
   ] as any[]);
   for (const m of [...Object.values(tbo), ...Object.values(rzp), ...Object.values(tboAuth), mail.sendMail]) (m as any).mockReset();
@@ -259,10 +259,7 @@ beforeEach(async () => {
   bontonCalls.length = 0;
   clearBontonToken();
   bontonHappy();
-  // Bonton ON for CUST_WS and HOUSE only (env allow-list).
   process.env.SBT_BONTON_ENABLED = "true";
-  process.env.SBT_BONTON_WORKSPACES = `${CUST_WS},${HOUSE}`;
-  resetBontonSwitchCache();
 });
 
 /* ── the booking pages' calls ── */
@@ -305,7 +302,6 @@ const rows = async () => (await col("sbtpayments").find({}).toArray()) as any[];
 describe("kill switch: off = today's TBO behaviour, zero Bonton calls", () => {
   it("SBT_BONTON_ENABLED off: TBO results only, no Bonton call (token included)", async () => {
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     const s = await search(WHO.employee);
     expect(s.status).toBe(200);
     expect(s.body.Response.Results[0].map((x: any) => x.ResultIndex)).toEqual(["OB"]);
@@ -314,13 +310,12 @@ describe("kill switch: off = today's TBO behaviour, zero Bonton calls", () => {
 
   it("off: a Bonton result index is refused before any call", async () => {
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     const fq = await as(request(app).post("/api/sbt/flights/farequote"), WHO.employee).send({ TraceId: "T", ResultIndex: "X2~abc" });
     expect(fq.status).toBe(410);
     expect(bontonCalls).toHaveLength(0);
   });
 
-  it("on, but the workspace is not on the allow-list: zero Bonton calls", async () => {
+  it("on, but the workspace has no Bonton setting: zero Bonton calls", async () => {
     const s = await search(WHO.outsider);
     expect(s.body.Response.Results[0].map((x: any) => x.ResultIndex)).toEqual(["OB"]);
     expect(bontonCalls).toHaveLength(0);
@@ -496,6 +491,76 @@ describe("search and fare quote", () => {
     expect(await col("sbtquotes").countDocuments()).toBe(0);
   });
 
+  describe("price check refused by Bonton (seen live 16–18 Dec 2026)", () => {
+    const quoteRefused = async (reply: () => any) => {
+      const s = await search(WHO.employee);
+      handlers["/flightapi/fare-quote"] = reply;
+      const warn = vi.spyOn(sbtLogger, "warn");
+      const fq = await as(request(app).post("/api/sbt/flights/farequote"), WHO.employee).send({ TraceId: s.body.Response.TraceId, ResultIndex: bontonResult(s).ResultIndex });
+      const line: any = warn.mock.calls.filter((c: any[]) => c[0] === "[bonton] fare-quote refused").pop()?.[1];
+      warn.mockRestore();
+      return { fq, line };
+    };
+    const refusedOffers = () => col("sbt_bonton_offers").countDocuments({ "quoteRefused.at": { $exists: true } });
+    afterEach(() => { delete process.env.BONTON_REFUSED_HIDE_MIN; delete process.env.BONTON_READ_TIMEOUT_MS; });
+
+    it("\"Response from provider is null\" → choose another flight (503), not \"search again\"; the log names the fare", async () => {
+      const { fq, line } = await quoteRefused(() => ({ json: ok({ ...QUOTE, err: "Response from provider is null", dId: "" }) }));
+      expect(fq.status).toBe(503);
+      expect(fq.body.code).toBe("FARE_UNAVAILABLE");
+      expect(line).toMatchObject({
+        code: "SUP001", supplierCode: "", err: "Response from provider is null",
+        airline: "ZZ", flight: "ZZ 101", fareClass: "SAVER", route: "DEL-BOM", seats: 1,
+        lcc: true, refundable: true, searchComplete: true, fromNext: false, quotedBefore: false,
+      });
+      expect(line.sinceSearchSec).toBeGreaterThanOrEqual(0);
+      // No supplier ids in the log.
+      expect(JSON.stringify(line)).not.toMatch(/FX-(FLIGHT|SEARCH|TRACE)/);
+      expect(await refusedOffers()).toBe(1);
+      expect(await col("sbtquotes").countDocuments()).toBe(0);
+    });
+
+    it("the same text under Bonton's own QUOTE001 is still a supplier error; Bonton's code is logged", async () => {
+      const { fq, line } = await quoteRefused(() => ({ json: fail("QUOTE001", "Response from provider is null") }));
+      expect(fq.status).toBe(503);
+      expect(line).toMatchObject({ code: "SUP001", supplierCode: "QUOTE001" });
+    });
+
+    it("\"Fare Sold Out\" / class not available → fare gone (410)", async () => {
+      const sold = await quoteRefused(() => ({ json: ok({ ...QUOTE, err: "Fare Sold Out", dId: "" }) }));
+      expect(sold.fq.status).toBe(410);
+      expect(sold.line.code).toBe("QUOTE001");
+      process.env.BONTON_REFUSED_HIDE_MIN = "0"; // the sold-out fare would be left out of the next search
+      const cls = await quoteRefused(() => ({ json: ok({ ...QUOTE, err: "Your reprice request failed due to non-availability of your requested flight or class.  Please search again to get the updated fare...   ", dId: "" }) }));
+      expect(cls.fq.status).toBe(410);
+    });
+
+    it("a refused fare is left out of the next searches (same seats), and comes back when the window is 0", async () => {
+      await quoteRefused(() => ({ json: ok({ ...QUOTE, err: "Fare Sold Out", dId: "" }) }));
+      const info = vi.spyOn(sbtLogger, "info");
+      const again = await search(WHO.employee);
+      const line: any = info.mock.calls.filter((c: any[]) => c[0] === "[bonton] search" || c[0] === "[bonton] search: no flights").pop()?.[1];
+      info.mockRestore();
+      expect(bontonResult(again)).toBeUndefined();
+      expect(line.hiddenRefused).toBe(1);
+      // Another seat count is another product.
+      const two = await as(request(app).post("/api/sbt/flights/search"), WHO.employee).send({ ...SEARCH, adults: 2 });
+      expect(bontonResult(two)).toBeTruthy();
+      process.env.BONTON_REFUSED_HIDE_MIN = "0";
+      expect(bontonResult(await search(WHO.employee))).toBeTruthy();
+    });
+
+    it("a timeout is not a refusal: the fare is not hidden", async () => {
+      process.env.BONTON_READ_TIMEOUT_MS = "50";
+      const { fq, line } = await quoteRefused(async () => { await new Promise((r) => setTimeout(r, 300)); return { json: ok(QUOTE) }; });
+      expect(fq.status).toBe(503);
+      expect(line.code).toBe("TIMEOUT");
+      expect(await refusedOffers()).toBe(0);
+      delete process.env.BONTON_READ_TIMEOUT_MS;
+      expect(bontonResult(await search(WHO.employee))).toBeTruthy();
+    });
+  });
+
   it("another user's result index is refused (offers are per user)", async () => {
     const s = await search(WHO.employee);
     bontonCalls.length = 0;
@@ -651,7 +716,6 @@ describe("checkout and booking", () => {
   it("switch turned off between quote and checkout: refused before money", async () => {
     const q = await quoteBonton(WHO.employee);
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     const r = await checkout(WHO.employee, q);
     expect(r.status).toBeGreaterThanOrEqual(400);
     expect(callsTo("/flightapi/book")).toHaveLength(0);
@@ -875,7 +939,6 @@ describe("Bonton bookings never go to TBO", () => {
 
   it("the Bonton sync does nothing while the switch is off", async () => {
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     bontonCalls.length = 0;
     await runBontonSync({ now: new Date() });
     expect(bontonCalls).toHaveLength(0);
@@ -1020,7 +1083,6 @@ describe("balancer 2 — supplier balances gate the search, the checkout and the
 
   it("switch off, no TBO credentials: no balance read at all", async () => {
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     await search(WHO.employee);
     expect(tboAuth.getAgencyBalance).not.toHaveBeenCalled();
     expect(bontonCalls).toHaveLength(0);
@@ -1143,7 +1205,6 @@ describe("balancer 2 — supplier balances gate the search, the checkout and the
     tbo.ticketLCC.mockImplementation(async (p: any) => ({ Response: { ResponseStatus: 1, TraceId: p.TraceId, Response: {
       BookingId: 770002, PNR: "TBOOW1", FlightItinerary: { Passenger: [{ Ticket: { TicketId: 992 } }] } } } }));
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     const w = WHO.employee;
     tboAuth.getAgencyBalance.mockResolvedValue({ CashBalance: 900000, CreditBalance: 0 }); // search: shown
     const s = await search(w);
@@ -1363,7 +1424,6 @@ describe("balancer 5 — the TBO gate is OFF by default; spendable = cash + avai
 describe("balancer 4 — switch off is exactly today's response", () => {
   it("round trip with TBO's outbound failing: no made-up trace id, TBO's lists untouched", async () => {
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     tbo.searchFlights.mockImplementation(async (p: any) => {
       if (p.origin === "DEL") throw new Error("TBO outbound down");
       return { Response: { ResponseStatus: 1, TraceId: "T-IB", Results: [[{
@@ -1401,7 +1461,6 @@ describe("balancer 4 — switch off is exactly today's response", () => {
 
   it("one-way, switch off: TBO's order and fares exactly as TBO sent them (priced)", async () => {
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     tboList(tboTwin(9000), tboTwin(4000, { B: 1 }), tboTwin(4000, { A: 1 }));
     const s = await search(WHO.employee);
     expect(ris(s)).toEqual([tboTwin(9000).ResultIndex, tboTwin(4000, { B: 1 }).ResultIndex, tboTwin(4000, { A: 1 }).ResultIndex]);
@@ -1462,7 +1521,7 @@ describe("supplier label (T / B) — Plumtrips staff only", () => {
     }
   });
 
-  it("customers never get it: allow-listed, not allow-listed, demo, or a customer login in HOUSE", async () => {
+  it("customers never get it: Bonton on, Bonton off, demo, or a customer login in HOUSE", async () => {
     for (const w of [WHO.employee, WHO.outsider, WHO.demo, { ...WHO.employee, ws: HOUSE }]) {
       const s = await search(w);
       expect(s.status).toBe(200);
@@ -1473,7 +1532,6 @@ describe("supplier label (T / B) — Plumtrips staff only", () => {
 
   it("switch off, staff: every result is T (no Bonton index)", async () => {
     process.env.SBT_BONTON_ENABLED = "false";
-    resetBontonSwitchCache();
     expect((await search(WHO.houseTest)).body.supplierTags).toEqual({ B: [] });
   });
 

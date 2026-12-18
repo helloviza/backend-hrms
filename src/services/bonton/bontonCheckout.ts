@@ -8,7 +8,7 @@
 //     will deduct. A test checkout never calls Bonton, so it is not checked.
 import { sbtLogger } from "../../utils/logger.js";
 import { bontonWalletBalance } from "./bontonClient.js";
-import { bontonEnabledFor } from "./bontonSwitch.js";
+import { supplierOnForRequest } from "../flightSuppliers/settings.js";
 import { loadOffer } from "./bontonFlights.js";
 import { bontonPaxProblem, isBontonResultIndex } from "./bontonShape.js";
 
@@ -50,7 +50,7 @@ export async function bontonCheckoutRefusal(
   if (!legs.length) return null;
   if (req?.user?.isDemoUser === true) return UNAVAILABLE;
   if (kind === "FLIGHT_MULTI" && request?.tripType !== "RETURN") return UNAVAILABLE; // multi-city is TBO-only
-  if (!(await bontonEnabledFor(req))) return UNAVAILABLE;
+  if (!(await supplierOnForRequest("BONTON", req))) return UNAVAILABLE;
   for (const leg of legs) {
     const offer = await loadOffer(req, leg.resultIndex);
     if (!offer?.dId) return EXPIRED;

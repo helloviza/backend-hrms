@@ -4,6 +4,9 @@
 //   1. "Cancellation | Amount" rows:  "Cancel within and before: 24HRS-4HRS | 4360"
 //   2. "Cancellation Charges" policy: "Adult | 0 Day - 365 Day | 100 Percentage - Per Passenger"
 //   3. One "Type | Cancellation Fee | Date Changes Fee" row of free text (IndiGo).
+// and, read from the reply's text when no table gave a charge (Dec 2026 logs):
+//   4. "CANCELLATION 5167 INR Before 5 hrs To 74 hrs …" (IX, 6E, QP, AI)
+//   5. IndiGo "Cancellation Reissue INR 4999 from 3 HOURS To 1 DAYS before dept …"
 // Anything not understood gives no rule: the page then says "As per airline
 // rules". A charge is never guessed.
 
@@ -43,8 +46,11 @@ function windowOf(s: string): Omit<Band, "Details"> | null {
   const m = s.match(/^(\d+)\s*(hrs?|hours?|days?)?(?:\s*-\s*(\d+)\s*(hrs?|hours?|days?)?)?$/i);
   if (!m) return null;
   const units = [m[2], m[4]].filter(Boolean).map((u) => (/^d/i.test(u) ? "Days" : "Hours"));
-  // "72 Hr - 365 Day": from 72 hours up to the whole booking window.
-  if (units.length === 2 && units[1] === "Days" && Number(m[3]) >= 360 && Number(m[1]) > 0) return { From: String(Number(m[1])), To: "", Unit: units[0] };
+  // "72 Hr - 365 Day": from 72 hours up to the whole booking window;
+  // "0 Hr - 365 Day": the whole booking window, any time.
+  if (units.length === 2 && units[1] === "Days" && Number(m[3]) >= 360) {
+    return Number(m[1]) > 0 ? { From: String(Number(m[1])), To: "", Unit: units[0] } : { From: "", To: "", Unit: "" };
+  }
   if (!units.length || (units.length === 2 && units[0] !== units[1])) return null;
   const ends = [Number(m[1]), ...(m[3] ? [Number(m[3])] : [])].sort((a, b) => a - b);
   // "0 Day - 365 Day" is the whole booking window: any time.
@@ -81,6 +87,104 @@ function textBands(cell: string): Band[] {
   return [{ From: cutoff ? String(Number(cutoff[1])) : "", To: "", Unit: cutoff ? "Hours" : "", Details: moneyText(only[0]) }];
 }
 
+/* ─────────────── layouts read from the reply's text ─────────────── */
+
+/** Per kind: its bands ([] = none named), or null = not understood. */
+type TextRead = Record<FlatRule["Type"], Band[] | null>;
+
+const BEFORE_TO = /\bBefore\s+(\d+)\s*hrs?\s+To\s+(\d+)\s*hrs?\b/i;
+const YEAR_HRS = 8760;
+
+/** The fee written before a "Before A hrs To B hrs" window; null = not understood. */
+function bandFee(s: string): string | null {
+  const t = s.trim();
+  const amt = t.match(/^(\d[\d,]*)\s*INR(\s*\+\s*(?:Fare Difference|Difference in Fare)(?:\s*\+\s*Taxes)?(?:\s+if any)?)?$/i);
+  if (amt) return inr(num(amt[1])) + (amt[2] ? " + fare difference" : "");
+  if (/^-\s*\+\s*(?:Fare Difference|Difference in Fare)(?:\s+if any)?$/i.test(t)) return "Fare difference only";
+  const no = t.match(/^-\s*(.+)$/);
+  return no && NOT_ALLOWED.test(no[1].trim()) ? no[1].trim() : null;
+}
+
+/** "<fee> Before A hrs To B hrs" pairs, nothing left over; null = not understood. */
+function bandsBefore(body: string): Band[] | null {
+  const parts = body.split(new RegExp(BEFORE_TO.source, "gi")); // [fee, A, B, fee, A, B, …, tail]
+  if (parts.length < 4 || parts[parts.length - 1].trim()) return null;
+  const bands: Band[] = [];
+  for (let i = 0; i + 3 < parts.length; i += 3) {
+    const fee = bandFee(parts[i]);
+    const a = Number(parts[i + 1]), b = Number(parts[i + 2]);
+    if (!fee || !(b > a)) return null;
+    const win = b >= YEAR_HRS ? (a ? { From: String(a), To: "", Unit: "Hours" } : { From: "", To: "", Unit: "" })
+      : { From: String(a), To: String(b), Unit: "Hours" };
+    bands.push({ ...win, Details: fee });
+  }
+  return bands;
+}
+
+/**
+ * 4. Sections in capitals, each fee followed by its window (IX, 6E, QP, AI):
+ *    "NO SHOW … Before 0 hrs To 5 hrs DATE CHANGE 3667 INR + Fare Difference if any
+ *     Before 5 hrs To 8760 hrs CANCELLATION 5167 INR Before 5 hrs To 74 hrs 4467 INR Before 74 hrs To 8760 hrs".
+ *    NO SHOW is not a cancellation charge and is left out. A kind listed twice
+ *    with different charges (two sectors) is not guessed between.
+ */
+function bandedText(all: string): TextRead | null {
+  if (!BEFORE_TO.test(all)) return null;
+  const marks = [...all.matchAll(/\b(NO[ _]SHOW|DATE CHANGE|RESCHEDULE|CANCELLATION)\b/g)];
+  if (!marks.length) return null;
+  const out: TextRead = { Cancellation: [], Reissue: [] };
+  const firstSeen: Partial<Record<FlatRule["Type"], string>> = {};
+  marks.forEach((m, i) => {
+    const type: FlatRule["Type"] | null = /^(DATE|RESCH)/.test(m[1]) ? "Reissue" : m[1] === "CANCELLATION" ? "Cancellation" : null;
+    if (!type || out[type] === null) return;
+    const body = all.slice(m.index! + m[0].length, i + 1 < marks.length ? marks[i + 1].index : all.length);
+    const bands = bandsBefore(body);
+    const key = JSON.stringify(bands);
+    if (bands === null || (firstSeen[type] !== undefined && firstSeen[type] !== key)) { out[type] = null; return; }
+    if (firstSeen[type] === undefined) { firstSeen[type] = key; out[type] = bands; }
+  });
+  return out;
+}
+
+/** "INR 4999 from 3 HOURS To 1 DAYS before dept" | "INR 3499 from 3 DAYS & above before dept". */
+const INDIGO_BAND = /INR\s*(\d[\d,]*)\s+from\s+(\d+)\s*(HOURS?|DAYS?)\s+(?:To\s+(\d+)\s*(HOURS?|DAYS?)|&\s*above)\s+before\s+dept\b/gi;
+
+/**
+ * 5. IndiGo's two lists under "Cancellation Reissue", each ending with an
+ *    "& above" band: the first list is cancellation, the second reissue.
+ *    "from 3 HOURS To 1 DAYS" is read as 3-24 hours.
+ */
+function indigoText(all: string): TextRead | null {
+  const head = all.match(/\bCancellation\s+Reissue\b/i);
+  if (!head) return null;
+  const groups: Band[][] = [[]];
+  let bad = false;
+  const rest = all.slice(head.index! + head[0].length).replace(INDIGO_BAND, (_m, amt, a, ua, b, ub) => {
+    const ha = /^d/i.test(ua) ? "Days" : "Hours";
+    const hb = ub ? (/^d/i.test(ub) ? "Days" : "Hours") : ha;
+    let band: Omit<Band, "Details">;
+    if (!b) band = { From: String(Number(a)), To: "", Unit: ha };
+    else if (ha === hb) band = { From: String(Number(a)), To: String(Number(b)), Unit: ha };
+    else if (ha === "Hours") band = { From: String(Number(a)), To: String(Number(b) * 24), Unit: "Hours" };
+    else { bad = true; band = { From: "", To: "", Unit: "" }; }
+    groups[groups.length - 1].push({ ...band, Details: inr(num(amt)) });
+    if (!b) groups.push([]);
+    return " ";
+  });
+  // Nothing else in it but the fare basis code; exactly two lists.
+  if (bad || rest.replace(/The FareBasisCode is:\s*\S+/i, "").trim()) return null;
+  if (groups.length !== 3 || groups[2].length || !groups[0].length || !groups[1].length) return null;
+  return { Cancellation: groups[0], Reissue: groups[1] };
+}
+
+/** Why a reply gave no rule, for the log: an error message instead of rules,
+ *  rules that name no charge at all, or a layout not read yet. */
+export function noRuleKind(html: string): "error_reply" | "no_figures" | "unread" {
+  const t = clean(html);
+  if (!t || /^response is null\b|^flight not found\b/i.test(t)) return "error_reply";
+  return /(?:INR|Rs\.?|₹)\s*\d|\d[\d,]*\s*(?:INR\b|Amount\b|Percentage\b|%)/i.test(t) ? "unread" : "no_figures";
+}
+
 export function parseBontonFareRules(html: string, journey: string): FlatRule[] {
   const found: Record<FlatRule["Type"], Band[]> = { Cancellation: [], Reissue: [] };
   const unread = new Set<FlatRule["Type"]>();
@@ -113,6 +217,25 @@ export function parseBontonFareRules(html: string, journey: string): FlatRule[] 
   // The whole reply is just "Non Refundable".
   const all = clean(html);
   if (!found.Cancellation.length && NOT_ALLOWED.test(all)) found.Cancellation.push({ From: "", To: "", Unit: "", Details: all });
+  // A short reply with no figure that says it plainly: "Special Non refundable
+  // fares / No show No Refund", "Non-Refundable, Non-Changeable as per Series Fare policy."
+  if (!found.Cancellation.length && !found.Reissue.length && !unread.size && all.length <= 200 && !/\d/.test(all)) {
+    if (/\bnon[- ]?refundable\b/i.test(all)) found.Cancellation.push({ From: "", To: "", Unit: "", Details: "Non-refundable" });
+    if (/\bnon[- ]?changeable\b/i.test(all)) found.Reissue.push({ From: "", To: "", Unit: "", Details: "Non-changeable" });
+  }
+
+  // No table gave a charge: the layouts that read as running text (their own
+  // strict reading replaces the tables' verdict).
+  if (!found.Cancellation.length && !found.Reissue.length) {
+    const t = bandedText(all) || indigoText(all);
+    if (t) {
+      unread.clear();
+      for (const k of ["Cancellation", "Reissue"] as const) {
+        if (t[k] === null) unread.add(k);
+        else found[k].push(...t[k]!);
+      }
+    }
+  }
 
   const seen = new Set<string>();
   return (["Cancellation", "Reissue"] as const).flatMap((Type) =>
