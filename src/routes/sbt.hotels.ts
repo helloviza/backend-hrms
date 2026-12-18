@@ -723,6 +723,11 @@ async function searchLocalCatalog(q: string, priorityCode: string): Promise<any[
   return [...cityResults, ...hotelResults];
 }
 
+/** Case-insensitive "name contains q". TBO's city, country and hotel-code
+ *  lists can carry an entry with no name: that entry just doesn't match. */
+export const nameHas = (name: unknown, q: string): boolean =>
+  typeof name === "string" && name.toLowerCase().includes(q);
+
 router.get("/cities", async (req: any, res: any) => {
   try {
     if (process.env.TBO_ENV === "mock") {
@@ -762,7 +767,7 @@ router.get("/cities", async (req: any, res: any) => {
     try {
       // Search the priority country's cities first (uses 24h in-memory cache)
       const cities = await fetchCityList(priorityCode);
-      let matches = cities.filter((c) => c.CityName.toLowerCase().includes(q));
+      let matches = cities.filter((c) => nameHas(c.CityName, q));
 
       if (!matches.length && q.length > 2) {
         const allCountries = await getCachedCountryList();
@@ -770,7 +775,7 @@ router.get("/cities", async (req: any, res: any) => {
         // (1) Country-name match: if q names a country, return that country's
         // cities directly — no all-countries sweep. e.g. "turkey" → TR cities.
         // Deterministic pick: exact name, then startsWith, then first includes.
-        const byName = allCountries.filter((c) => c.Name.toLowerCase().includes(q));
+        const byName = allCountries.filter((c) => nameHas(c.Name, q));
         const countryMatch =
           byName.find((c) => c.Name.toLowerCase() === q) ||
           byName.find((c) => c.Name.toLowerCase().startsWith(q)) ||
@@ -778,18 +783,18 @@ router.get("/cities", async (req: any, res: any) => {
 
         if (countryMatch) {
           matches =
-            countryMatch.Code.toUpperCase() === priorityCode
+            String(countryMatch.Code || "").toUpperCase() === priorityCode
               ? cities
               : await fetchCityList(countryMatch.Code);
         } else {
           // (3) Bounded fallback sweep: priority countries only (drop the
           // "then all the rest" tier that caused the ~50s cold-cache tail).
           const prioritised = allCountries.filter(
-            (c) => c.Code.toUpperCase() !== priorityCode && PRIORITY_COUNTRY_CODES.has(c.Code),
+            (c) => typeof c?.Code === "string" && c.Code.toUpperCase() !== priorityCode && PRIORITY_COUNTRY_CODES.has(c.Code),
           );
           for (const country of prioritised) {
             const intlCities = await fetchCityList(country.Code);
-            matches.push(...intlCities.filter((c) => c.CityName.toLowerCase().includes(q)));
+            matches.push(...intlCities.filter((c) => nameHas(c.CityName, q)));
             if (matches.length >= 10) break;
           }
         }
@@ -806,7 +811,7 @@ router.get("/cities", async (req: any, res: any) => {
     // ── Hotel name search — always runs, uses local in-memory index ──────────────
     const hotelMatches = q.length >= 3
       ? hotelNameIndex
-          .filter(h => h.HotelName.toLowerCase().includes(q.toLowerCase()))
+          .filter(h => nameHas(h?.HotelName, q))
           .slice(0, 8)
           .map(h => ({
             type: "hotel" as const,

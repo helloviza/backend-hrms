@@ -122,3 +122,53 @@ describe("GET /api/sbt/hotels/cities (local catalogue)", () => {
     expect(r.body).toEqual([]);
   });
 });
+
+// Prod 2026-12-18: q=delhiu → 500 "Cannot read properties of undefined (reading
+// 'toLowerCase')". A typo finds nothing in the catalogue, so the live fallback
+// runs, and TBO's lists can hold an entry with no name.
+describe("GET /api/sbt/hotels/cities — misspelt, empty and unknown queries never 500", () => {
+  beforeAll(async () => {
+    const { hotelNameIndex } = await import("../services/tbo.hotel.shared.js");
+    hotelNameIndex.push(
+      { HotelCode: "X1", CityCode: "L1", CityName: "Live City", CountryCode: "IN" } as any, // no HotelName
+      { HotelCode: "X2", HotelName: "Delhi Gate Inn", CityCode: "L1", CityName: "Live City", CountryCode: "IN" } as any,
+    );
+    live.fetchCityList.mockImplementation(async () => [
+      { CityId: "L0", CountryCode: "IN", CountryName: "India" }, // no CityName
+      { CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" },
+    ]);
+    live.getCachedCountryList.mockImplementation(async () => [{ Code: "AE" }, { Name: "India", Code: "IN" }]);
+  });
+  afterAll(async () => {
+    const { hotelNameIndex } = await import("../services/tbo.hotel.shared.js");
+    hotelNameIndex.length = 0;
+  });
+
+  it("a typo (delhiu) returns 200 and an empty list", async () => {
+    const r = await cities("delhiu");
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual([]);
+    expect(live.fetchCityList).toHaveBeenCalledWith("IN");
+  });
+
+  it("an empty or missing query returns 200 and an empty list", async () => {
+    for (const path of ["/api/sbt/hotels/cities?q=", "/api/sbt/hotels/cities", "/api/sbt/hotels/cities?q=%20%20"]) {
+      const r = await request(app).get(path);
+      expect([path, r.status, r.body]).toEqual([path, 200, []]);
+    }
+    expect(live.fetchCityList).not.toHaveBeenCalled();
+  });
+
+  it("a valid city still answers: from the catalogue, and from the live list past a nameless entry", async () => {
+    expect((await cities("Mumbai")).body[0]).toMatchObject({ type: "city", CityId: "144306", CityName: "Mumbai" });
+    const r = await cities("live city");
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual([{ type: "city", CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" }]);
+  });
+
+  it("a hotel name still matches in the live sweep, the nameless hotel is skipped", async () => {
+    const r = await cities("delhi gate");
+    expect(r.status).toBe(200);
+    expect(r.body.map((x: any) => x.HotelCode)).toEqual(["X2"]);
+  });
+});

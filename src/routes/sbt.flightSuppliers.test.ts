@@ -452,6 +452,20 @@ describe("migration from the old Bonton allow-list", () => {
     expect(((await col("sbtconfigs").findOne({ key: "global" })) as any).bontonWorkspaceIds).toBeUndefined();
   });
 
+  it("--bonton-off-all: TBO on everywhere, Bonton off everywhere (HOUSE too); the list only reported", async () => {
+    await wipe();
+    await col("sbtconfigs").deleteMany({});
+    await col("sbtconfigs").insertOne({ key: "global", bontonWorkspaceIds: [HOUSE] } as any);
+    const plan = await planFlightSuppliers({ bontonOffAll: true });
+    expect([plan.write.length, plan.bonton.length, plan.bontonOffAll]).toEqual([3, 0, true]);
+    expect(plan.skipped.map((s) => s.why)).toEqual(["HOUSE (Plumtrips): Bonton off for all"]);
+    expect(await applyFlightSuppliers(plan)).toEqual({ workspaces: 3, auditRows: 6, defaults: true });
+    expect(await stored(HOUSE)).toEqual({ TBO: true, BONTON: false });
+    expect(await stored()).toEqual({ TBO: true, BONTON: false });
+    await search();
+    expect(bonton.search.mock.calls.length).toBe(0);
+  });
+
   it("before it runs: TBO works as today and Bonton is off", async () => {
     await wipe();
     await search();

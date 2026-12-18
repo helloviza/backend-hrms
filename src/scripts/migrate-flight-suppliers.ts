@@ -9,6 +9,10 @@
 // One FlightSupplierAudit row (source MIGRATION) per switch written.
 //
 // A workspace that already has a value keeps it, so a second run changes nothing.
+// --bonton-off-all: the old list is ignored and Bonton is off for every
+// workspace, HOUSE too (decided 2026-12-18); it is then switched on per
+// workspace in Workspace Manager. --expect-bonton must then be empty.
+//
 // The old list itself is left alone by --apply (the previous release still
 // reads it, for a rollback); --retire removes it afterwards, and refuses while
 // any workspace has no setting.
@@ -20,6 +24,7 @@
 //
 //   MONGO_URI=… npx tsx src/scripts/migrate-flight-suppliers.ts --expect-db=<db>
 //   MONGO_URI=… npx tsx src/scripts/migrate-flight-suppliers.ts --expect-db=<db> --expect-count=<n> --expect-bonton=<id> --apply
+//   MONGO_URI=… npx tsx src/scripts/migrate-flight-suppliers.ts --expect-db=<db> --bonton-off-all [--expect-count=<n> --apply]
 //   MONGO_URI=… npx tsx src/scripts/migrate-flight-suppliers.ts --expect-db=<db> --retire
 //
 // Reads MONGO_URI from the shell only (no dotenv).
@@ -38,12 +43,14 @@ export interface Plan {
   flightBookingOn: number;
   write: Array<{ _id: mongoose.Types.ObjectId; name: string; set: { TBO: boolean; BONTON: boolean } }>;
   bonton: Array<{ id: string; name: string }>;
-  /** On the list but not given Bonton: no such workspace, or a demo one. */
+  /** On the list but not given Bonton: no such workspace, a demo one, or Bonton off for all. */
   skipped: Array<{ id: string; why: string }>;
   defaultsSaved: boolean;
+  bontonOffAll: boolean;
 }
 
-export async function planFlightSuppliers(): Promise<Plan> {
+export async function planFlightSuppliers(opts: { bontonOffAll?: boolean } = {}): Promise<Plan> {
+  const offAll = opts.bontonOffAll === true;
   const cfg = (await col("sbtconfigs").findOne({ key: "global" }, { projection: { bontonWorkspaceIds: 1 } })) as AnyObj | null;
   const list = [...new Set(((cfg?.bontonWorkspaceIds || []) as unknown[]).map(String))];
   const rows = (await col("customerworkspaces").find({}, {
@@ -53,13 +60,14 @@ export async function planFlightSuppliers(): Promise<Plan> {
   const plan: Plan = {
     total: rows.length, alreadySet: 0, demo: 0, flightBookingOn: 0, write: [], bonton: [], skipped: [],
     defaultsSaved: !!(await col("sbtconfigs").findOne({ key: CONFIG_KEY }, { projection: { _id: 1 } })),
+    bontonOffAll: offAll,
   };
   for (const w of rows) {
     const id = String(w._id);
     if (w.isDemo === true) plan.demo++;
     if (id === HOUSE || w.config?.features?.flightBookingEnabled === true) plan.flightBookingOn++;
     if (w.flightSuppliers) { plan.alreadySet++; continue; }
-    const BONTON = list.includes(id) && w.isDemo !== true;
+    const BONTON = !offAll && list.includes(id) && w.isDemo !== true;
     plan.write.push({ _id: w._id, name: nameOf(w), set: { TBO: true, BONTON } });
     if (BONTON) plan.bonton.push({ id, name: nameOf(w) });
   }
@@ -67,6 +75,7 @@ export async function planFlightSuppliers(): Promise<Plan> {
     const w = rows.find((r) => String(r._id) === id);
     if (!w) plan.skipped.push({ id, why: "no such workspace" });
     else if (w.isDemo === true) plan.skipped.push({ id, why: "demo workspace" });
+    else if (offAll) plan.skipped.push({ id, why: `${nameOf(w)}: Bonton off for all` });
   }
   return plan;
 }
@@ -110,6 +119,7 @@ function print(p: Plan) {
     `    Bonton off                 ${p.write.length - p.bonton.length}`,
     `  demo workspaces              ${p.demo}  (Bonton off)`,
     `  flight booking on            ${p.flightBookingOn}`,
+    `Bonton off for all:            ${p.bontonOffAll ? "YES (--bonton-off-all: the old list is ignored)" : "no (the old list decides)"}`,
     `Bonton on for:                 ${p.bonton.map((b) => `${b.name} [${b.id}]`).join(", ") || "none"}`,
     `on the old list, not given it: ${p.skipped.map((s) => `${s.id} (${s.why})`).join(", ") || "none"}`,
     `defaults for new workspaces:   ${p.defaultsSaved ? "already saved — left as they are" : "will be saved: TBO on, Bonton off"}`,
@@ -132,7 +142,7 @@ async function main() {
     const db = mongoose.connection.db!.databaseName;
     if (arg("expect-db") !== db) throw new Error(`connected to "${db}", --expect-db says "${arg("expect-db") ?? ""}"`);
     if (retire) { console.log(`old allow-list removed: ${await retireAllowList()}`); return; }
-    const plan = await planFlightSuppliers();
+    const plan = await planFlightSuppliers({ bontonOffAll: process.argv.includes("--bonton-off-all") });
     print(plan);
     if (!apply) return;
     if (Number(arg("expect-count")) !== plan.write.length) throw new Error("--expect-count does not match: nothing written");
