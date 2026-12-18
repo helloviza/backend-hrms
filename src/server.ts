@@ -1543,6 +1543,11 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
         const { startSbtHotelTboSyncCron } = await import("./jobs/sbt-hotel-tbo-sync.js");
         startSbtHotelTboSyncCron();
 
+        // Stored TBO hotel details (hotel search Stage 2): budgeted, resumable, nightly;
+        // never at boot. No-op while SBT_HOTEL_DETAILS_SYNC_ENABLED is off (default).
+        const { startHotelDetailsSyncCron } = await import("./jobs/hotel-details-sync.js");
+        startHotelDetailsSyncCron();
+
         // SBT refunds pending over 24 h: one Ops email a day at 10:00 IST, only when there are any
         const { startSbtRefundDigestCron } = await import("./jobs/sbt-refund-digest.js");
         startSbtRefundDigestCron();

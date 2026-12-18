@@ -42,6 +42,11 @@ import {
 } from "../services/tbo.hotel.shared.js";
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
 import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
+import {
+  hotelDetailsSyncStatus,
+  rememberHotelDetails,
+  startHotelDetailsSyncInBackground,
+} from "../services/hotelDetailsSync.js";
 import { searchHotelCatalog } from "../services/hotelCatalogSearch.js";
 import { fuzzyCities, type FuzzyCity } from "../services/hotelCityFuzzy.js";
 import { parseTBODate } from "../lib/tbo-date.js";
@@ -3304,6 +3309,37 @@ router.post("/admin/refresh-static-data", requirePlatformAdmin, async (_req: any
   }
 });
 
+// ─── Stored hotel details (hotel search Stage 2) ─────────────────────────────
+// services/hotelDetailsSync.ts. POST starts a budgeted run in the background
+// and answers 202 at once (409 while the switch is off or a run is going).
+// GET is read-only: switch, queue, last runs, stored size and the Atlas /
+// TBO-call estimate — it works with the switch off.
+
+router.post("/admin/hotel-details-sync", requirePlatformAdmin, async (_req: any, res: any) => {
+  try {
+    const r = await startHotelDetailsSyncInBackground("manual");
+    if (r.started) return res.status(202).json({ ok: true, started: true });
+    res.status(409).json({
+      ok: false,
+      started: false,
+      reason: r.reason,
+      error: r.reason === "off" ? "Hotel details sync is switched off (SBT_HOTEL_DETAILS_SYNC_ENABLED)" : "A hotel details run is already going",
+    });
+  } catch (err: unknown) {
+    sbtLogger.error("Hotel details sync trigger failed", { error: err instanceof Error ? err.message : String(err) });
+    res.status(500).json({ error: "Could not start the hotel details sync" });
+  }
+});
+
+router.get("/admin/hotel-details-sync", requirePlatformAdmin, async (_req: any, res: any) => {
+  try {
+    res.json({ ok: true, ...(await hotelDetailsSyncStatus()) });
+  } catch (err: unknown) {
+    sbtLogger.error("Hotel details sync status failed", { error: err instanceof Error ? err.message : String(err) });
+    res.status(500).json({ error: "Could not read the hotel details sync status" });
+  }
+});
+
 // ─── Hotel refund records (ops) — Admin → Booking Refunds ────────────────────
 // services/sbtHotelTboSync.ts. Plumtrips staff only (another company's
 // bookings) — requirePlatformAdmin, as the flight refund routes.
@@ -3733,7 +3769,12 @@ router.get("/details", requireAuth, async (req: any, res: any) => {
     const hotelCodes = (req.query.hotelCodes as string) || "";
     if (!hotelCodes) return res.status(400).json({ error: "hotelCodes required" });
 
-    res.json(await fetchHotelDetails(hotelCodes));
+    const data = await fetchHotelDetails(hotelCodes);
+    res.json(data);
+    // Stage 2 on-demand fill: keep this hotel's static content if it is not
+    // stored yet. Uses the reply just sent (no extra TBO call), after the
+    // response, switch-gated, never throws.
+    void rememberHotelDetails(data?.HotelDetails || data?.Hotels || []);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Hotel details failed";
     sbtLogger.error("Hotel details failed", { error: msg });
