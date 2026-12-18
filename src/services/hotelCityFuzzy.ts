@@ -43,11 +43,16 @@ let index: Entry[] | null = null;
 let indexAt = 0;
 let loading: Promise<Entry[]> | null = null;
 
-/** For tests: drop the in-memory city list. */
+/** Answers already worked out (a scan of the whole list takes ~0.1–0.2 s). */
+const MEMO_TTL_MS = 10 * 60 * 1000;
+const memo = new Map<string, { at: number; rows: FuzzyCity[] }>();
+
+/** For tests: drop the in-memory city list and remembered answers. */
 export function resetFuzzyCityIndex(): void {
   index = null;
   indexAt = 0;
   loading = null;
+  memo.clear();
 }
 
 async function loadIndex(): Promise<Entry[]> {
@@ -64,11 +69,16 @@ async function loadIndex(): Promise<Entry[]> {
   for (const d of docs) {
     const sn = typeof d?.searchName === "string" && d.searchName ? d.searchName : normalizeSearch(String(d?.name ?? ""));
     if (!sn || !d?.code) continue;
+    // TBO names are often several names in one ("Bengaluru/Bangalore,
+    // Karnataka", "Delhi NCR"): each word can be what the user is typing.
+    const words = sn.split(" ").filter((w) => w.length >= 3);
+    const names = new Set<string>([sn, ...words]);
+    for (const n of [sn, ...words]) for (const a of aliasesOf.get(n) ?? []) names.add(a);
     out.push({
       code: String(d.code),
       name: String(d.name ?? ""),
       countryCode: String(d.countryCode ?? ""),
-      names: [sn, ...(aliasesOf.get(sn) ?? [])],
+      names: [...names],
       known: known.has(String(d.code)),
     });
   }
@@ -124,14 +134,31 @@ export function typoDistance(a: string, b: string, max: number): number {
 }
 
 /**
- * Catalogue cities whose name (or old / new name) is within a few typos of
- * `q`. Closest first; ties go to the cities we index hotels for, then to the
- * priority country (a ranking hint, never a filter), then shorter names.
+ * Catalogue cities whose name — or one word of it, or an old / new name — is
+ * within a few typos of `q`. Fewest typos first (a match on the start of a
+ * longer name counts the same); ties go to the cities we index hotels for,
+ * then to the priority country (a ranking hint, never a filter), then the
+ * closer match, then shorter names. `strict` allows one typo at most.
  */
-export async function fuzzyCities(q: string, priorityCode: string, cap = 5): Promise<FuzzyCity[]> {
+export async function fuzzyCities(
+  q: string,
+  priorityCode: string,
+  cap = 5,
+  opts: { strict?: boolean } = {},
+): Promise<FuzzyCity[]> {
   const nq = normalizeSearch(q);
-  const max = maxTypos(nq.length);
+  const max = opts.strict ? Math.min(1, maxTypos(nq.length)) : maxTypos(nq.length);
   if (!max) return [];
+  const key = `${priorityCode}|${cap}|${max}|${nq}`;
+  const seen = memo.get(key);
+  if (seen && Date.now() - seen.at < MEMO_TTL_MS) return seen.rows;
+  const found = await scan(nq, max, priorityCode, cap);
+  if (memo.size >= 2000) memo.clear();
+  memo.set(key, { at: Date.now(), rows: found });
+  return found;
+}
+
+async function scan(nq: string, max: number, priorityCode: string, cap: number): Promise<FuzzyCity[]> {
   const rows = await getIndex();
   const hits: { e: Entry; d: number }[] = [];
   for (const e of rows) {
@@ -146,9 +173,10 @@ export async function fuzzyCities(q: string, priorityCode: string, cap = 5): Pro
     if (best <= max) hits.push({ e, d: best });
   }
   hits.sort((x, y) =>
-    x.d - y.d ||
+    Math.floor(x.d) - Math.floor(y.d) ||
     Number(y.e.known) - Number(x.e.known) ||
     Number(y.e.countryCode.toUpperCase() === priorityCode) - Number(x.e.countryCode.toUpperCase() === priorityCode) ||
+    x.d - y.d ||
     x.e.name.length - y.e.name.length ||
     x.e.name.localeCompare(y.e.name));
   const top = hits.slice(0, cap).map((h) => h.e);

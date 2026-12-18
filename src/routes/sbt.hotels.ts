@@ -43,7 +43,7 @@ import {
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
 import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
 import { searchHotelCatalog } from "../services/hotelCatalogSearch.js";
-import { fuzzyCities } from "../services/hotelCityFuzzy.js";
+import { fuzzyCities, type FuzzyCity } from "../services/hotelCityFuzzy.js";
 import { parseTBODate } from "../lib/tbo-date.js";
 import ManualDateChangeRequest from "../models/ManualDateChangeRequest.js";
 import {
@@ -847,10 +847,27 @@ router.get("/cities", async (req: any, res: any) => {
     const missKey = missKeyOf(q, priorityCode);
     if (isKnownMiss(missKey)) return res.json([]);
 
+    const cityRow = (c: FuzzyCity) => ({
+      type: "city" as const,
+      CityId: c.code,
+      CityName: c.name,
+      CountryCode: c.countryCode,
+      CountryName: c.countryName,
+    });
+
     // 1. Local Mongo catalogue (tbocities + tbohotelmasters).
     try {
       const dbResults = await searchLocalCatalog(q, priorityCode);
-      if (dbResults.length > 0) return res.json(dbResults);
+      if (dbResults.length > 0) {
+        // Hotels only (e.g. "banglore" matches hotels spelt that way): a city
+        // one typo away goes first, so the city can still be picked.
+        const words = q.split(/\s+/).filter(Boolean).length;
+        if (q.length >= 5 && words <= 2 && !dbResults.some((r) => r.type === "city")) {
+          const near = await fuzzyCities(q, priorityCode, 3, { strict: true }).catch(() => [] as FuzzyCity[]);
+          if (near.length) return res.json([...near.map(cityRow), ...dbResults]);
+        }
+        return res.json(dbResults);
+      }
     } catch (dbErr) {
       sbtLogger.info("[HOTEL-SEARCH] Local catalog query failed", {
         q,
@@ -862,13 +879,7 @@ router.get("/cities", async (req: any, res: any) => {
     try {
       const fuzzy = await fuzzyCities(q, priorityCode, 5);
       if (fuzzy.length) {
-        return res.json(fuzzy.map((c) => ({
-          type: "city" as const,
-          CityId: c.code,
-          CityName: c.name,
-          CountryCode: c.countryCode,
-          CountryName: c.countryName,
-        })));
+        return res.json(fuzzy.map(cityRow));
       }
     } catch (fuzzyErr) {
       sbtLogger.info("[HOTEL-SEARCH] Typo match failed", {

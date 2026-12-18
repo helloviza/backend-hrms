@@ -66,17 +66,21 @@ beforeAll(async () => {
     { code: "IN", name: "India", searchName: "india" },
     { code: "AE", name: "United Arab Emirates", searchName: "united arab emirates" },
     { code: "GB", name: "United Kingdom", searchName: "united kingdom" },
+    { code: "CA", name: "Canada", searchName: "canada" },
   ]);
   await col("tbocities").insertMany([
     { code: "144306", name: "Mumbai", searchName: "mumbai", countryCode: "IN" },
     { code: "115936", name: "Dubai", searchName: "dubai", countryCode: "AE" },
     { code: "115999", name: "Dubai Marina", searchName: "dubai marina", countryCode: "AE" },
-    { code: "130443", name: "Delhi", searchName: "delhi", countryCode: "IN" },
-    // TBO's spelling; the shared popular list calls it "Bengaluru".
-    { code: "111124", name: "Bangalore", searchName: "bangalore", countryCode: "IN" },
+    // Names as TBO has them on prod (seen 2026-12-18).
+    { code: "130443", name: "Delhi NCR", searchName: "delhi ncr", countryCode: "IN" },
+    { code: "CA-DEL", name: "Delhi", searchName: "delhi", countryCode: "CA" },
+    { code: "111124", name: "Bengaluru/Bangalore, Karnataka", searchName: "bengaluru bangalore karnataka", countryCode: "IN" },
     { code: "GB-BGR", name: "Bangor", searchName: "bangor", countryCode: "GB" },
   ]);
   await col("tbohotelmasters").insertMany([
+    // Hotels spelt with the typo: the catalogue answers "banglore" with hotels only.
+    { hotelCode: "B1", hotelName: "Villa Paradise- Banglore", searchName: "villa paradise banglore", cityCode: "111124", countryCode: "IN", rating: "ThreeStar" },
     { hotelCode: "H1", hotelName: "Mumbai House Hotel", searchName: "mumbai house hotel", cityCode: "144306", countryCode: "IN", rating: "ThreeStar" },
     { hotelCode: "H2", hotelName: "Taj Dubai", searchName: "taj dubai", cityCode: "115936", countryCode: "AE", rating: "FiveStar" },
     // No countryCode on the catalogue row: SBT has always reported "IN" here.
@@ -134,8 +138,9 @@ describe("GET /api/sbt/hotels/cities (local catalogue)", () => {
 // capped at ~3 s; a completed miss is answered [] at once for 10 minutes.
 // Prod 2026-12-18 had q=delhiu → 500 (a nameless TBO entry in the fallback).
 describe("GET /api/sbt/hotels/cities — typos, old names and misses: never a 500, never slow", () => {
-  const delhi = { type: "city", CityId: "130443", CityName: "Delhi", CountryCode: "IN", CountryName: "India" };
-  const bangalore = { type: "city", CityId: "111124", CityName: "Bangalore", CountryCode: "IN", CountryName: "India" };
+  const delhiNcr = { type: "city", CityId: "130443", CityName: "Delhi NCR", CountryCode: "IN", CountryName: "India" };
+  const delhiCanada = { type: "city", CityId: "CA-DEL", CityName: "Delhi", CountryCode: "CA", CountryName: "Canada" };
+  const bengaluru = { type: "city", CityId: "111124", CityName: "Bengaluru/Bangalore, Karnataka", CountryCode: "IN", CountryName: "India" };
   const defaultLive = async () => [{ CityId: "L1", CityName: "Live City", CountryCode: "IN", CountryName: "India" }];
 
   beforeAll(() => resetFuzzyCityIndex());
@@ -153,25 +158,32 @@ describe("GET /api/sbt/hotels/cities — typos, old names and misses: never a 50
     delete process.env.HOTEL_CITY_LIVE_FALLBACK_MS;
   });
 
-  it("a typo finds the city in the local catalogue, without asking TBO", async () => {
+  it("a typo finds the city in the local catalogue, without asking TBO; India's city first on a tie", async () => {
     const d = await cities("delhiu");
-    expect([d.status, d.body]).toEqual([200, [delhi]]);
+    expect(d.status).toBe(200);
+    expect(d.body.slice(0, 2)).toEqual([delhiNcr, delhiCanada]); // both one typo away
+    expect((await cities("bengalru")).body[0]).toEqual(bengaluru); // one word of a longer TBO name
+    expect(live.fetchCityList).not.toHaveBeenCalled();
+  });
+
+  it("a typo that the catalogue answers with hotels only still offers the city first", async () => {
     const b = await cities("banglore");
     expect(b.status).toBe(200);
-    expect(b.body[0]).toEqual(bangalore); // one typo from Bangalore beats two from Bangor
-    expect(b.body.map((x: any) => x.CityId)).toContain("GB-BGR");
+    expect(b.body[0]).toEqual(bengaluru);
+    expect(b.body.slice(1).map((x: any) => x.HotelCode)).toEqual(["B1"]);
+    expect(b.body.map((x: any) => x.CityId)).not.toContain("GB-BGR"); // two typos: not added in front of hotels
     expect(live.fetchCityList).not.toHaveBeenCalled();
   });
 
   it("an old or new city name finds the city the catalogue holds", async () => {
-    expect((await cities("bengaluru")).body).toEqual([bangalore]);
+    expect((await cities("bangalore")).body[0]).toEqual(bengaluru);
     expect((await cities("bombay")).body[0]).toMatchObject({ type: "city", CityId: "144306", CityName: "Mumbai" });
-    expect((await cities("bengalru")).body[0]).toEqual(bangalore); // a typo in the other name too
     expect(live.fetchCityList).not.toHaveBeenCalled();
   });
 
   it("valid cities are unchanged: catalogue answer, no typo list, no TBO call", async () => {
-    expect((await cities("delhi")).body).toEqual([delhi]);
+    expect((await cities("delhi")).body).toEqual([delhiCanada, delhiNcr]); // exact, then prefix — as before
+    expect((await cities("bengaluru")).body).toEqual([bengaluru]);
     expect((await cities("Mumbai")).body[0]).toEqual({ type: "city", CityId: "144306", CityName: "Mumbai", CountryCode: "IN", CountryName: "India" });
     expect(live.fetchCityList).not.toHaveBeenCalled();
   });
