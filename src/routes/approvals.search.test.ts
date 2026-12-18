@@ -14,7 +14,7 @@
 // Real: models, travelModeGuard, requireFeature, blockTravelForSaas, rate
 // limiters. Stubbed: requireAuth (user from a header), requireWorkspace
 // (workspace from a header), mail, email-action tokens.
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import mongoose from "mongoose";
@@ -805,6 +805,99 @@ describe("hotel picker: GET /search/hotel-cities and a picked city or hotel", ()
     const c = await searchHotelsAs({ city: "x", cityCode: "NOPE" });
     expect([c.status, c.body.code]).toEqual([400, "CITY_NOT_FOUND"]);
     expect(tbo.hotels).not.toHaveBeenCalled();
+  });
+});
+
+describe("hotel picker: areas (Stage 3, switch SBT_HOTEL_AREA_SEARCH_ENABLED)", () => {
+  const BLR = "111124";
+  const typeahead = (q: string) =>
+    as(request(app).get(`/api/approvals/search/hotel-cities?q=${encodeURIComponent(q)}`), oid(), WS);
+  const room = { Name: ["Deluxe"], MealType: "BreakFast", IsRefundable: true, TotalFare: 18000, DayRates: [[{ BasePrice: 9000 }]], CancelPolicies: [] };
+  const searchHotelsAs = (body: any) =>
+    as(request(app).post("/api/approvals/search/hotels"), oid(), WS).send({ checkIn: "2027-04-12", checkOut: "2027-04-14", adults: 2, rooms: 1, ...body });
+  const det = (code: string, address: string, lat: number, lng: number, rating = "4") => ({
+    hotelCode: code, hotelName: `Hotel ${code}`, cityCode: BLR, cityName: "Bangalore", countryCode: "IN", countryName: "India",
+    address, rating, location: { type: "Point", coordinates: [lng, lat] },
+  });
+  const KORA = { name: "Koramangala", lat: 12.935, lng: 77.624, radiusKm: 2 };
+  let fetchSpy: ReturnType<typeof vi.fn>;
+
+  beforeAll(async () => {
+    const { TBOHotelDetail, TBOHotelArea } = await import("../models/TBOHotelDetail.js");
+    const { rebuildAreasForCity } = await import("../services/hotelAreaSearch.js");
+    await Promise.all([(TBOHotelDetail as any).init(), (TBOHotelArea as any).init()]);
+    await col("tbohoteldetails").insertMany([
+      det("K1", "5th Block, Koramangala", 12.934, 77.623, "3"),
+      det("K2", "80 Feet Road, Koramangala", 12.936, 77.626, "5"),
+      det("K3", "Koramangala 1st Block", 12.933, 77.621, "4"),
+      det("FAR", "Whitefield", 12.97, 77.75),
+    ]);
+    await rebuildAreasForCity(BLR);
+  });
+  beforeEach(async () => {
+    tbo.hotels.mockReset();
+    const { clearPlacesCache } = await import("../services/hotelAreaSearch.js");
+    clearPlacesCache();
+    process.env.GOOGLE_PLACES_API_KEY = "test-key";
+    fetchSpy = vi.fn(async () => { throw new Error("Google must not be called here"); });
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.SBT_HOTEL_AREA_SEARCH_ENABLED;
+    delete process.env.GOOGLE_PLACES_API_KEY;
+  });
+
+  it("switch off: the typeahead has no areas and an \`area\` in the search body is ignored", async () => {
+    expect((await typeahead("koramangala")).body).toEqual({ ok: true, results: [] });
+    const r = await searchHotelsAs({ area: KORA });
+    expect([r.status, r.body.error]).toEqual([400, "Enter a city."]);
+    expect(tbo.hotels).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("switch on: area options come after cities and hotels, with position and radius, no prices", async () => {
+    process.env.SBT_HOTEL_AREA_SEARCH_ENABLED = "true";
+    const r = await typeahead("koramangala");
+    expect(r.body.results).toEqual([
+      expect.objectContaining({ type: "area", name: "Koramangala", city: "Bangalore", countryCode: "IN", cityCode: BLR, hotelCount: 3, lat: expect.any(Number), lng: expect.any(Number), radiusKm: expect.any(Number) }),
+    ]);
+    const taj = await typeahead("taj");
+    expect(taj.body.results.every((x: any) => x.type !== "area")).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("switch on: an area search prices the stored hotels inside the radius, nearest first, with distanceKm", async () => {
+    process.env.SBT_HOTEL_AREA_SEARCH_ENABLED = "true";
+    tbo.hotels.mockImplementation(async (p: any) => ({ ok: true, hotels: p.HotelCodes.map((c: string) => ({ HotelCode: c, Rooms: [room] })) }));
+    const r = await searchHotelsAs({ city: "Koramangala, Bangalore", area: KORA });
+    expect(r.status).toBe(200);
+    const p = tbo.hotels.mock.calls[0][0];
+    expect([...p.HotelCodes].sort()).toEqual(["K1", "K2", "K3"]);
+    expect(p).toMatchObject({ CityCode: BLR, CountryCode: "IN", CityName: "Koramangala" });
+    const km = r.body.hotels.map((h: any) => h.distanceKm);
+    expect(km.every((d: any) => typeof d === "number" && d <= 2)).toBe(true);
+    expect([...km].sort((a, b) => a - b)).toEqual(km);
+    expect(r.body.hotels[0]).toMatchObject({ name: expect.stringMatching(/^Hotel K/), latitude: expect.any(Number) });
+    expectNoPrices(r.body);
+  });
+
+  it("switch on: a bad area is a 400; nothing near is a plain message; neither calls TBO", async () => {
+    process.env.SBT_HOTEL_AREA_SEARCH_ENABLED = "true";
+    const bad = await searchHotelsAs({ area: { lat: 12.9, lng: 77.6, radiusKm: 99 } });
+    expect(bad.status).toBe(400);
+    const none = await searchHotelsAs({ area: { name: "Nowhere", lat: 20, lng: 70, radiusKm: 5 } });
+    expect(none.body).toMatchObject({ ok: true, hotels: [], message: "No hotels found within 5 km of Nowhere" });
+    expect(tbo.hotels).not.toHaveBeenCalled();
+  });
+
+  it("switch on: a city search without an area is unchanged", async () => {
+    process.env.SBT_HOTEL_AREA_SEARCH_ENABLED = "true";
+    tbo.hotels.mockResolvedValue({ ok: true, hotels: [{ HotelCode: "T2", Rooms: [room] }] });
+    const r = await searchHotelsAs({ city: "Dubai, United Arab Emirates", cityCode: "115936", countryCode: "AE" });
+    expect(r.status).toBe(200);
+    expect(tbo.hotels.mock.calls[0][0]).toMatchObject({ CityCode: "115936", CountryCode: "AE" });
+    expect(r.body.hotels[0].distanceKm).toBeUndefined();
   });
 });
 

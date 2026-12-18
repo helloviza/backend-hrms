@@ -104,6 +104,8 @@ export type HotelSearchResult = {
   checkIn: string;
   checkOut: string;
   rooms: HotelRoomOption[];
+  /** Area search only: km from the picked area's centre. */
+  distanceKm?: number;
 };
 
 /* ── helpers ─────────────────────────────────────────────────────────────── */

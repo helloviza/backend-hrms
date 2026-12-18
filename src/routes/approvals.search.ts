@@ -38,6 +38,7 @@ import { searchHotelCatalog } from "../services/hotelCatalogSearch.js";
 import { hotelContentForApproval } from "../services/approvalSearch/hotelContent.js";
 import { parseStars } from "../services/approvalSearch/selection.js";
 import { normalizeSearch } from "../jobs/static-data-refresh.js";
+import { areaSuggestions, hotelAreaSearchEnabled, isDemoUser } from "../services/hotelAreaSearch.js";
 
 const MIN = 60 * 1000;
 
@@ -130,9 +131,13 @@ async function hotelContent(req: Request, res: Response, next: NextFunction) {
   }
 }
 
-/** Typeahead result: a city or a specific hotel. No prices exist in the catalogue. */
+/**
+ * Typeahead result: a city, a specific hotel, or (Stage 3, switch
+ * SBT_HOTEL_AREA_SEARCH_ENABLED) an area with its centre and radius. No prices
+ * exist in the catalogue.
+ */
 export type HotelPlaceOption = {
-  type: "city" | "hotel";
+  type: "city" | "hotel" | "area";
   name: string;
   city: string;
   country: string;
@@ -140,6 +145,10 @@ export type HotelPlaceOption = {
   cityCode: string;
   hotelCode?: string;
   stars?: number | null;
+  lat?: number;
+  lng?: number;
+  radiusKm?: number;
+  hotelCount?: number | null;
 };
 
 export const TYPEAHEAD_MIN_CHARS = 2;
@@ -177,6 +186,20 @@ export async function hotelCityTypeahead(req: Request, res: Response, next: Next
         stars: parseStars(h.rating),
       })),
     ];
+    // Area options are added after the cities and hotels, never in their
+    // place. Demo sessions never reach here (blockDemoSearch on the router);
+    // the public partner form (no signed-in user) gets local areas only, never
+    // a Google call.
+    if (hotelAreaSearchEnabled()) {
+      const user = (req as any).user;
+      const areas = await areaSuggestions(q, { priorityCode, hasLocalResult: results.length > 0, demo: !user || isDemoUser(user) });
+      for (const a of areas) {
+        results.push({
+          type: "area", name: a.name, city: a.cityName, country: "", countryCode: a.countryCode, cityCode: a.cityCode,
+          lat: a.lat, lng: a.lng, radiusKm: a.radiusKm, hotelCount: a.hotelCount,
+        });
+      }
+    }
     res.json({ ok: true, results });
   } catch (err) {
     next(err);

@@ -44,6 +44,8 @@ export interface HotelSearchInput {
   GuestNationality?: string;
   CountryCode?: string;
   HotelCodes?: string[];
+  /** With HotelCodes: names / stars / address / position per code (area search, from tbohoteldetails). */
+  HotelMeta?: HotelCodeEntry[];
   Filters?: {
     Refundable?: boolean;
     NoOfRooms?: number;
@@ -167,6 +169,9 @@ export async function searchHotels(
   if (directCodes.length) {
     for (const entry of hotelNameIndex) {
       if (directCodes.includes(entry.HotelCode)) hotelMeta.set(entry.HotelCode, entry);
+    }
+    for (const entry of input.HotelMeta ?? []) {
+      if (entry?.HotelCode && directCodes.includes(entry.HotelCode)) hotelMeta.set(entry.HotelCode, entry);
     }
     allCodes = directCodes;
   } else {

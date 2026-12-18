@@ -32,6 +32,7 @@ import { supplierOnFor } from "../flightSuppliers/settings.js";
 import { searchHotels } from "../tbo.hotel.search.service.js";
 import { TBOCity, TBOHotelMaster, normalizeSearch } from "../../jobs/static-data-refresh.js";
 import { createSearchSession, optionRefFor } from "./optionRef.js";
+import { hotelAreaSearchEnabled, hotelsNearPoint, mainCountry, parseAreaInput, type NearHotel } from "../hotelAreaSearch.js";
 import { travelRequestLogger } from "../../utils/logger.js";
 import { sellingFlight, customerRoom } from "../sbtQuote.js";
 import { flightRouteMargins } from "../sbtMargin.js";
@@ -365,6 +366,14 @@ async function resolveSearchCity(input: any): Promise<{ city: CatalogCityRef; ho
   return city ? { city, hotelCode } : notFound;
 }
 
+/** The "city" of an area search: where most of the hotels near it are. */
+function areaCity(near: NearHotel[], input: any): { city: CatalogCityRef; hotelCode: string } {
+  const countryCode = mainCountry(near, "IN");
+  const first = near.find((h) => h.countryCode === countryCode) ?? near[0];
+  const name = String(input?.area?.name || "").trim();
+  return { city: { code: first.cityCode, name: name || first.cityName, countryCode }, hotelCode: "" };
+}
+
 function paxRooms(rooms: number, adults: number, children: number) {
   const out = Array.from({ length: rooms }, () => ({ Adults: 1, Children: 0, ChildrenAges: null as number[] | null }));
   for (let a = rooms; a < adults; a++) out[a % rooms].Adults++;
@@ -379,15 +388,30 @@ export async function searchHotelsForApproval(input: any, caller: Caller): Promi
   const checkIn = String(input?.checkIn ?? "").trim();
   const checkOut = String(input?.checkOut ?? "").trim();
 
-  if (!["city", "cityCode", "hotelCode"].some((k) => String(input?.[k] ?? "").trim())) return bad("Enter a city.");
+  // Stage 3 (switch SBT_HOTEL_AREA_SEARCH_ENABLED; off = `area` ignored): an
+  // area picked in the typeahead — its stored hotels within the radius.
+  const areaInput: { area: any; error?: string } = hotelAreaSearchEnabled() ? parseAreaInput(input?.area) : { area: null };
+  if (areaInput.error) return bad(areaInput.error);
+  const area = areaInput.area as import("../hotelAreaSearch.js").AreaPoint | null;
+
+  if (!area && !["city", "cityCode", "hotelCode"].some((k) => String(input?.[k] ?? "").trim())) return bad("Enter a city.");
   if (!DAY.test(checkIn) || !DAY.test(checkOut) || checkOut <= checkIn) {
     return bad("Enter a check-out date after the check-in date.");
+  }
+
+  let near: NearHotel[] | null = null;
+  if (area) {
+    near = await hotelsNearPoint(area, HOTEL_SEARCH_CAP);
+    if (!near.length) {
+      const name = area.name || "this place";
+      return { status: 200, body: { ok: true, city: { name, countryCode: "" }, hotels: [], message: `No hotels found within ${area.radiusKm} km of ${name}` } };
+    }
   }
   const rooms = int(input?.rooms, 1, 1, 6);
   const adults = Math.max(rooms, int(input?.adults, 1, 1, 24));
   const children = int(input?.children, 0, 0, 6);
 
-  const resolved = await resolveSearchCity(input);
+  const resolved = near ? areaCity(near, input) : await resolveSearchCity(input);
   if ("status" in resolved) return resolved;
   const { city, hotelCode: pickedCode } = resolved;
   const countryCode = city.countryCode;
@@ -395,11 +419,13 @@ export async function searchHotelsForApproval(input: any, caller: Caller): Promi
   // Top 100 of the city's catalog hotels by stars → priced by TBO. Same catalog
   // the SBT search ranks from; the cap is applied before TBO is called. A
   // picked hotel is always priced, even when it is outside the top 100.
-  const catalog: any[] = await (TBOHotelMaster as any)
-    .find({ cityCode: city.code })
-    .select("hotelCode hotelName rating address latitude longitude")
-    .lean();
-  catalog.sort((a, b) => (parseStars(b.rating) ?? 0) - (parseStars(a.rating) ?? 0));
+  const catalog: any[] = near
+    ? near.map((h) => ({ hotelCode: h.hotelCode, hotelName: h.hotelName, rating: h.rating, address: h.address, latitude: String(h.lat), longitude: String(h.lng) }))
+    : await (TBOHotelMaster as any)
+        .find({ cityCode: city.code })
+        .select("hotelCode hotelName rating address latitude longitude")
+        .lean();
+  if (!near) catalog.sort((a, b) => (parseStars(b.rating) ?? 0) - (parseStars(a.rating) ?? 0));
   const top = catalog.slice(0, HOTEL_SEARCH_CAP);
   const picked = pickedCode ? catalog.find((h) => String(h.hotelCode) === pickedCode) : undefined;
   if (picked && !top.includes(picked)) top.splice(HOTEL_SEARCH_CAP - 1, 1, picked);
@@ -455,6 +481,9 @@ export async function searchHotelsForApproval(input: any, caller: Caller): Promi
         (parseStars(b.HotelRating) ?? 0) - (parseStars(a.HotelRating) ?? 0) ||
         String(a.HotelName ?? "").localeCompare(String(b.HotelName ?? "")),
     );
+  // Area search: nearest first, each with its distance.
+  const km = near ? new Map(near.map((h) => [h.hotelCode, h.distanceKm])) : null;
+  if (km) hotels.sort((a: any, b: any) => (km.get(String(a.HotelCode)) ?? 99) - (km.get(String(b.HotelCode)) ?? 99));
   // The picked hotel goes first; the rest of its city follows.
   const pinnedAt = pickedCode ? hotels.findIndex((h: any) => String(h?.HotelCode) === pickedCode) : -1;
   if (pinnedAt > 0) hotels.unshift(...hotels.splice(pinnedAt, 1));
@@ -480,7 +509,8 @@ export async function searchHotelsForApproval(input: any, caller: Caller): Promi
   const searchedAt = session.createdAt ?? new Date();
   const showHotelPrices = await showPrices(caller, "hotel");
   const out: HotelSearchResult[] = hotels.map((hotel, i) => {
-    const result = toHotelSearchResult({ hotel, refFor: (j) => optionRefFor(session.sid, i, j), checkIn, checkOut });
+    const base = toHotelSearchResult({ hotel, refFor: (j) => optionRefFor(session.sid, i, j), checkIn, checkOut });
+    const result = km?.has(String(hotel?.HotelCode)) ? { ...base, distanceKm: km.get(String(hotel.HotelCode))! } : base;
     // A hotel the search service didn't price on a margin gets no display —
     // never fall back to our net.
     if (!showHotelPrices || typeof hotel?._marginPercent !== "number") return result;

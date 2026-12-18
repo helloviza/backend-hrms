@@ -48,6 +48,18 @@ import {
   startHotelDetailsSyncInBackground,
 } from "../services/hotelDetailsSync.js";
 import { searchHotelCatalog } from "../services/hotelCatalogSearch.js";
+import {
+  areaSuggestions,
+  hotelAreaSearchEnabled,
+  hotelsNearPoint,
+  isDemoUser,
+  mainCountry,
+  nearHotelMeta,
+  AREA_SEARCH_MAX_HOTELS,
+  type NearHotel,
+  parseAreaInput,
+  type AreaSuggestion,
+} from "../services/hotelAreaSearch.js";
 import { fuzzyCities, type FuzzyCity } from "../services/hotelCityFuzzy.js";
 import { parseTBODate } from "../lib/tbo-date.js";
 import ManualDateChangeRequest from "../models/ManualDateChangeRequest.js";
@@ -831,6 +843,94 @@ async function liveCityFallback(q: string, priorityCode: string): Promise<any[]>
   return [...cityResults, ...hotelMatches];
 }
 
+/** An area option in the /cities answer (Stage 3). */
+function areaRow(a: AreaSuggestion) {
+  return {
+    type: "area" as const,
+    AreaName: a.name,
+    CityCode: a.cityCode,
+    CityName: a.cityName,
+    CountryCode: a.countryCode,
+    Latitude: a.lat,
+    Longitude: a.lng,
+    RadiusKm: a.radiusKm,
+    HotelCount: a.hotelCount,
+    Source: a.source,
+  };
+}
+
+/** The Stage 1 typeahead (catalogue → typo match → capped live TBO). */
+async function stage1CityResults(q: string, priorityCode: string): Promise<any[]> {
+  const missKey = missKeyOf(q, priorityCode);
+  if (isKnownMiss(missKey)) return [];
+
+  const cityRow = (c: FuzzyCity) => ({
+    type: "city" as const,
+    CityId: c.code,
+    CityName: c.name,
+    CountryCode: c.countryCode,
+    CountryName: c.countryName,
+  });
+
+  // 1. Local Mongo catalogue (tbocities + tbohotelmasters).
+  try {
+    const dbResults = await searchLocalCatalog(q, priorityCode);
+    if (dbResults.length > 0) {
+      // Hotels only (e.g. "banglore" matches hotels spelt that way): a city
+      // one typo away goes first, so the city can still be picked.
+      const words = q.split(/\s+/).filter(Boolean).length;
+      if (q.length >= 5 && words <= 2 && !dbResults.some((r) => r.type === "city")) {
+        const near = await fuzzyCities(q, priorityCode, 3, { strict: true }).catch(() => [] as FuzzyCity[]);
+        if (near.length) return [...near.map(cityRow), ...dbResults];
+      }
+      return dbResults;
+    }
+  } catch (dbErr) {
+    sbtLogger.info("[HOTEL-SEARCH] Local catalog query failed", {
+      q,
+      error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+    });
+  }
+
+  // 2. A typo or an old city name ("delhiu", "banglore", "bombay").
+  try {
+    const fuzzy = await fuzzyCities(q, priorityCode, 5);
+    if (fuzzy.length) {
+      return fuzzy.map(cityRow);
+    }
+  } catch (fuzzyErr) {
+    sbtLogger.info("[HOTEL-SEARCH] Typo match failed", {
+      q,
+      error: fuzzyErr instanceof Error ? fuzzyErr.message : String(fuzzyErr),
+    });
+  }
+
+  // 3. Live TBO, capped. An empty answer that completed is remembered; one
+  // cut short is not (the lookup carries on and warms the cache).
+  const t0 = Date.now();
+  const live = liveCityFallback(q, priorityCode).then(
+    (rows) => {
+      if (!rows.length) rememberMiss(missKey);
+      return rows;
+    },
+    (err) => {
+      sbtLogger.info("[HOTEL-SEARCH] Live fallback failed", { q, error: err instanceof Error ? err.message : String(err) });
+      return [] as any[];
+    },
+  );
+  let timer: NodeJS.Timeout | undefined;
+  const capped = await Promise.race([
+    live,
+    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), liveFallbackCapMs()); }),
+  ]);
+  clearTimeout(timer);
+  if (capped === null) {
+    sbtLogger.info("[HOTEL-SEARCH] Live fallback cut short", { q, ms: Date.now() - t0 });
+    return [];
+  }
+  return capped;
+}
+
 router.get("/cities", async (req: any, res: any) => {
   try {
     if (process.env.TBO_ENV === "mock") {
@@ -849,74 +949,17 @@ router.get("/cities", async (req: any, res: any) => {
     // Defaults to "IN" so "search India first" comes from this param, not a
     // hardcoded country.
     const priorityCode = String(req.query.countryCode || "IN").toUpperCase();
-    const missKey = missKeyOf(q, priorityCode);
-    if (isKnownMiss(missKey)) return res.json([]);
+    const base = await stage1CityResults(q, priorityCode);
 
-    const cityRow = (c: FuzzyCity) => ({
-      type: "city" as const,
-      CityId: c.code,
-      CityName: c.name,
-      CountryCode: c.countryCode,
-      CountryName: c.countryName,
+    // Stage 3 area search (switch SBT_HOTEL_AREA_SEARCH_ENABLED, default OFF):
+    // area options are ADDED after the city / hotel rows, never in their place.
+    if (!hotelAreaSearchEnabled()) return res.json(base);
+    const areas = await areaSuggestions(q, {
+      priorityCode,
+      hasLocalResult: base.length > 0,
+      demo: isDemoUser(req.user),
     });
-
-    // 1. Local Mongo catalogue (tbocities + tbohotelmasters).
-    try {
-      const dbResults = await searchLocalCatalog(q, priorityCode);
-      if (dbResults.length > 0) {
-        // Hotels only (e.g. "banglore" matches hotels spelt that way): a city
-        // one typo away goes first, so the city can still be picked.
-        const words = q.split(/\s+/).filter(Boolean).length;
-        if (q.length >= 5 && words <= 2 && !dbResults.some((r) => r.type === "city")) {
-          const near = await fuzzyCities(q, priorityCode, 3, { strict: true }).catch(() => [] as FuzzyCity[]);
-          if (near.length) return res.json([...near.map(cityRow), ...dbResults]);
-        }
-        return res.json(dbResults);
-      }
-    } catch (dbErr) {
-      sbtLogger.info("[HOTEL-SEARCH] Local catalog query failed", {
-        q,
-        error: dbErr instanceof Error ? dbErr.message : String(dbErr),
-      });
-    }
-
-    // 2. A typo or an old city name ("delhiu", "banglore", "bombay").
-    try {
-      const fuzzy = await fuzzyCities(q, priorityCode, 5);
-      if (fuzzy.length) {
-        return res.json(fuzzy.map(cityRow));
-      }
-    } catch (fuzzyErr) {
-      sbtLogger.info("[HOTEL-SEARCH] Typo match failed", {
-        q,
-        error: fuzzyErr instanceof Error ? fuzzyErr.message : String(fuzzyErr),
-      });
-    }
-
-    // 3. Live TBO, capped. An empty answer that completed is remembered; one
-    // cut short is not (the lookup carries on and warms the cache).
-    const t0 = Date.now();
-    const live = liveCityFallback(q, priorityCode).then(
-      (rows) => {
-        if (!rows.length) rememberMiss(missKey);
-        return rows;
-      },
-      (err) => {
-        sbtLogger.info("[HOTEL-SEARCH] Live fallback failed", { q, error: err instanceof Error ? err.message : String(err) });
-        return [] as any[];
-      },
-    );
-    let timer: NodeJS.Timeout | undefined;
-    const capped = await Promise.race([
-      live,
-      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), liveFallbackCapMs()); }),
-    ]);
-    clearTimeout(timer);
-    if (capped === null) {
-      sbtLogger.info("[HOTEL-SEARCH] Live fallback cut short", { q, ms: Date.now() - t0 });
-      return res.json([]);
-    }
-    res.json(capped);
+    res.json(areas.length ? [...base, ...areas.map(areaRow)] : base);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "City search failed";
     sbtLogger.error("Hotel city search failed", { error: msg });
@@ -938,15 +981,34 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       });
     }
 
+    // Stage 3 area search (switch SBT_HOTEL_AREA_SEARCH_ENABLED, default OFF;
+    // off = LocationSearch ignored): the stored hotels within the radius,
+    // nearest first, are the codes TBO prices.
+    let near: NearHotel[] | null = null;
+    if (hotelAreaSearchEnabled()) {
+      const { area, error } = parseAreaInput(req.body?.LocationSearch);
+      if (error) return res.status(400).json({ error });
+      if (area) {
+        near = await hotelsNearPoint(area, AREA_SEARCH_MAX_HOTELS);
+        if (!near.length) {
+          return res.status(404).json({
+            message: `No hotels found within ${area.radiusKm} km of ${area.name || "this place"}`,
+            code: "NO_HOTELS_NEAR",
+          });
+        }
+      }
+    }
+
     const result = await searchHotels({
-      CityCode: req.body?.CityCode,
-      CityName: req.body?.CityName,
+      CityCode: near ? near[0].cityCode || req.body?.CityCode : req.body?.CityCode,
+      CityName: near ? undefined : req.body?.CityName,
       CheckIn: req.body?.CheckIn,
       CheckOut: req.body?.CheckOut,
       Rooms: req.body?.Rooms,
       GuestNationality: req.body?.GuestNationality || (req.user as any)?.nationality || "IN",
-      CountryCode: req.body?.CountryCode,
-      HotelCodes: req.body?.HotelCodes,
+      CountryCode: near ? mainCountry(near, req.body?.CountryCode || "IN") : req.body?.CountryCode,
+      HotelCodes: near ? near.map((h) => h.hotelCode) : req.body?.HotelCodes,
+      ...(near ? { HotelMeta: near.map(nearHotelMeta) } : {}),
       Filters: req.body?.Filters,
       workspaceId: req.workspaceObjectId,
     });
@@ -959,6 +1021,15 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
         return res.status(404).json({ message: result.message, code: result.code });
       }
       return res.status(502).json({ message: result.message, code: result.code });
+    }
+
+    // Area search: distance on each hotel ("x km away"), nearest first.
+    if (near) {
+      const km = new Map(near.map((h) => [h.hotelCode, h.distanceKm]));
+      result.hotels = (result.hotels as any[])
+        .filter((h) => km.has(String(h?.HotelCode)))
+        .map((h) => ({ ...h, distanceKm: km.get(String(h.HotelCode)) }))
+        .sort((a, b) => a.distanceKm - b.distanceKm);
     }
 
     // Register BookingCodes for 40-minute session-age validation used by

@@ -33,6 +33,7 @@ import { imageUrlsOf } from "./tbo.hotel.details.service.js";
 import { TBOCity, TBOHotelMaster, normalizeSearch } from "../jobs/static-data-refresh.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import { HOTEL_INDEX_CITIES } from "../shared/cities.js";
+import { rebuildAreasForCity } from "./hotelAreaSearch.js";
 import {
   TBOHotelDetail,
   TBOHotelDetailsCity,
@@ -367,6 +368,25 @@ export type HotelDetailsRunResult =
 
 type CityOutcome = "done" | "failed" | "stopped";
 
+/** Stage 3: a city's areas from its stored hotels. Never fails the city. */
+async function buildAreas(cityCode: string, recordError: (m: string) => void): Promise<void> {
+  try {
+    await rebuildAreasForCity(cityCode);
+    await (TBOHotelDetailsCity as any).updateOne({ cityCode }, { $set: { areasBuiltAt: new Date() } });
+  } catch (err: any) {
+    recordError(`areas ${cityCode}: ${err?.message}`);
+  }
+}
+
+/** Done cities whose areas are missing or older than their hotels (≤ 50 a run). */
+async function catchUpAreas(recordError: (m: string) => void): Promise<number> {
+  const due: any[] = await (TBOHotelDetailsCity as any)
+    .find({ status: "done", $expr: { $or: [{ $eq: [{ $ifNull: ["$areasBuiltAt", null] }, null] }, { $lt: ["$areasBuiltAt", "$doneAt"] }] } }, { cityCode: 1 })
+    .limit(50).lean();
+  for (const c of due) await buildAreas(c.cityCode, recordError);
+  return due.length;
+}
+
 async function syncCity(
   city: any, fetcher: StaticFetch, budget: TboCallBudget, stats: RunStats,
   cfg: ReturnType<typeof hotelDetailsSyncSettings>, now: Date, failStreak: { n: number },
@@ -474,6 +494,7 @@ async function syncCity(
       { _id: city._id },
       { $set: { ...base, status: "done", doneAt: now, attempts: 0, retryAfter: null, lastError: "" } },
     );
+    await buildAreas(city.cityCode, recordError);
     return { outcome: "done" };
   }
   const attempts = Number(city.attempts || 0) + 1;
@@ -538,6 +559,7 @@ export async function runHotelDetailsSync(
       if (r.outcome === "stopped") { stopReason = r.stopReason || "stopped"; break; }
       if (failStreak.n >= cfg.stopAfterFailedBatches) { stopReason = "tbo-errors"; break; }
     }
+    await catchUpAreas(recordError);
     // The run is complete when the hotels it could not store stay within the
     // tolerance; a TBO outage that stopped it is a failed run.
     const lost = stats.hotelsAsked - stats.hotelsStored;

@@ -70,6 +70,7 @@ const cityProgressSchema = new Schema(
     lastRunAt: { type: Date, default: null },
     doneAt: { type: Date, default: null },
     retryAfter: { type: Date, default: null },
+    areasBuiltAt: { type: Date, default: null }, // tbohotelareas rebuilt for this city (Stage 3)
   },
   { collection: "tbohoteldetailscities", timestamps: false },
 );
@@ -78,6 +79,34 @@ cityProgressSchema.index({ priority: 1, doneAt: 1 });
 export const TBOHotelDetailsCity =
   (mongoose.models["TBOHotelDetailsCity"] as ReturnType<typeof model>) ??
   model("TBOHotelDetailsCity", cityProgressSchema);
+
+// Stage 3 area search: each city's areas, derived from the addresses of its
+// stored hotels (services/hotelAreaSearch.ts rebuildAreasForCity). A derived
+// cache: a city's rows are replaced each time that city is rebuilt.
+const hotelAreaSchema = new Schema(
+  {
+    key: { type: String, required: true, unique: true }, // cityCode|searchName
+    name: { type: String, default: "" },
+    searchName: { type: String, default: "" },
+    words: { type: [String], default: [] },
+    cityCode: { type: String, default: "", index: true },
+    cityName: { type: String, default: "" },
+    countryCode: { type: String, default: "" },
+    hotelCount: { type: Number, default: 0 },
+    location: {
+      type: { type: String, enum: ["Point"] },
+      coordinates: { type: [Number], default: undefined },
+    },
+    radiusKm: { type: Number, default: 3 },
+    builtAt: { type: Date, default: Date.now },
+  },
+  { collection: "tbohotelareas", timestamps: false },
+);
+hotelAreaSchema.index({ words: 1 });
+
+export const TBOHotelArea =
+  (mongoose.models["TBOHotelArea"] as ReturnType<typeof model>) ??
+  model("TBOHotelArea", hotelAreaSchema);
 
 const syncRunSchema = new Schema(
   {

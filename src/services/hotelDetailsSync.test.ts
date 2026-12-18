@@ -98,7 +98,7 @@ afterAll(async () => {
   vi.unstubAllGlobals();
 });
 beforeEach(async () => {
-  await Promise.all(["tbohoteldetails", "tbohoteldetailscities", "tbohoteldetailssyncruns", "tbohoteldetailssynclock", "tbohotelmasters", "tbocities", "sbthotelbookings", "tbostaticrefreshlogs"]
+  await Promise.all(["tbohoteldetails", "tbohotelareas", "tbohoteldetailscities", "tbohoteldetailssyncruns", "tbohoteldetailssynclock", "tbohotelmasters", "tbocities", "sbthotelbookings", "tbostaticrefreshlogs"]
     .map((n) => col(n).deleteMany({})));
   tbo.codeList.clear();
   tbo.omit.clear();
@@ -305,6 +305,30 @@ describe("the run", () => {
     const run: any = await col("tbohoteldetailssyncruns").findOne({});
     expect(run).toMatchObject({ triggeredBy: "manual", scope: "india", status: "complete", hotelsStored: 1, tboCalls: 1 });
     expect(run.finishedAt).toBeInstanceOf(Date);
+  });
+});
+
+describe("areas (Stage 3): built when a city completes", () => {
+  it("a done city gets its areas rebuilt and areasBuiltAt stamped", async () => {
+    await masters("C1", 3);
+    await col("tbohotelareas").insertOne({ key: "C1|stale", cityCode: "C1", searchName: "stale", words: ["stale"], builtAt: new Date(0) });
+    await sync.runHotelDetailsSync({ fetcher });
+    const city: any = await col("tbohoteldetailscities").findOne({ cityCode: "C1" });
+    expect(city.status).toBe("done");
+    expect(city.areasBuiltAt).toBeInstanceOf(Date);
+    // the fixture's addresses ("1 Road") name no area: the stale row is gone
+    expect(await col("tbohotelareas").countDocuments({ cityCode: "C1" })).toBe(0);
+  });
+
+  it("cities done before Stage 3 are caught up at the end of a run", async () => {
+    await col("tbohoteldetailscities").insertOne({ cityCode: "OLD", status: "done", doneAt: new Date(), priority: 9 });
+    await col("tbohoteldetails").insertMany(["5th Block, Koramangala", "Koramangala 80 Feet Road", "Koramangala 1st Block"].map((address, i) => ({
+      hotelCode: `O${i}`, cityCode: "OLD", cityName: "Bangalore", countryName: "India", countryCode: "IN", address,
+      location: { type: "Point", coordinates: [77.62 + i * 0.001, 12.93] },
+    })));
+    await sync.runHotelDetailsSync({ fetcher });
+    expect((await col("tbohoteldetailscities").findOne({ cityCode: "OLD" }) as any).areasBuiltAt).toBeInstanceOf(Date);
+    expect(await col("tbohotelareas").distinct("searchName", { cityCode: "OLD" })).toEqual(["koramangala"]);
   });
 });
 

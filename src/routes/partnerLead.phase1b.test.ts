@@ -154,4 +154,21 @@ describe("public hotel city typeahead", () => {
       expect([r.status, r.body]).toEqual([404, { error: "This link is not available." }]);
     }
   });
+  it("with area search on (Stage 3): never asks Google for an anonymous visitor", async () => {
+    await col("partnerlinks").insertOne({ code: "HotelOk2", workspaceId: AMBER, customerId: String(AMBER_CUSTOMER), label: "x", services: ["hotel"], active: true } as any);
+    const fetchSpy = vi.fn(async () => { throw new Error("Google must not be called"); });
+    vi.stubGlobal("fetch", fetchSpy);
+    process.env.SBT_HOTEL_AREA_SEARCH_ENABLED = "true";
+    process.env.GOOGLE_PLACES_API_KEY = "test-key";
+    try {
+      const r = await request(app).get("/api/public/partner-links/HotelOk2/hotel-cities?q=manyata");
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ ok: true, results: [] });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.SBT_HOTEL_AREA_SEARCH_ENABLED;
+      delete process.env.GOOGLE_PLACES_API_KEY;
+    }
+  });
 });
