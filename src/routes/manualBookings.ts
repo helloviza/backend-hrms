@@ -62,6 +62,7 @@ import { HOTEL_TYPES, SUPPLIER_NAME_REQUIRED, GIVEN_BY_REQUIRED, CHECKOUT_REQUIR
 import { countedBookingMatch, countedStatusClause, countsInMetrics } from "../utils/bookingMetrics.js";
 import { cancelLinksAfterBookingCancelled } from "../services/paymentRequests.js";
 import { itemKeyOf } from "../services/requestItems.js";
+import { clientLockFor } from "../services/manualBookingClientLock.js";
 
 /** Who cancelled a booking's payment links (services/paymentRequests.ts). */
 const paymentLinkActor = (req: any) => ({ id: String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? ""), email: req.user?.email });
@@ -2326,7 +2327,7 @@ router.get("/:id", requirePermission("manualBookings", "READ"), async (req: any,
   try {
     const booking: any = await ManualBooking.findById(req.params.id)
       .populate("bookedBy", "name email")
-      .populate("workspaceId", "name companyName")
+      .populate("workspaceId", "name companyName legalName")
       .populate("invoiceId", "invoiceNo status")
       .lean();
     if (!booking) return res.status(404).json({ error: "Booking not found" });
@@ -2345,7 +2346,16 @@ router.get("/:id", requirePermission("manualBookings", "READ"), async (req: any,
     const partnerCase = booking.source === "ADMIN_QUEUE"
       ? await partnerCaseForBooking(await ManualBooking.findById(booking._id).select("workspaceId source sourceBookingId").lean())
       : null;
-    res.json({ ok: true, booking: { ...booking, invoicePendingDays: invoicePendingDays(booking) }, ...(partnerCase ? { partnerLead: true } : {}) });
+    // Client field: the display name (never blank in the form, locked or not)
+    // and whether it may still change (services/manualBookingClientLock.ts).
+    const ws: any = booking.workspaceId && typeof booking.workspaceId === "object" ? booking.workspaceId : null;
+    const clientName = String(ws?.legalName || ws?.companyName || ws?.name || "");
+    const clientLock = await clientLockFor(booking, canSeeBookingInternals(req));
+    res.json({
+      ok: true,
+      booking: { ...booking, invoicePendingDays: invoicePendingDays(booking), clientName, clientLock },
+      ...(partnerCase ? { partnerLead: true } : {}),
+    });
   } catch (err: any) {
     console.error("[ManualBookings GET one]", err.message);
     res.status(500).json({ error: err.message });
@@ -2371,7 +2381,8 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
 
     // Whitelisted, never assigned wholesale — workspaceId, source, bookedBy,
     // createdBy, bookingRef, attachments, invoiceId … are not on the list
-    // and so cannot be reached from here (see UPDATE_BODY_FIELDS).
+    // and so cannot be reached from here (see UPDATE_BODY_FIELDS). The one
+    // exception, workspaceId (the Client), is handled on its own just below.
     const body = pickBookingBody(req.body, "update");
     if (body.status != null) {
       const status = String(body.status).toUpperCase();
@@ -2404,6 +2415,43 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
       const itemErr = linkedReq ? sourceItemKeyError(linkedReq, body.sourceItemKey) : { error: "Only a booking made for an approval request names a service", code: "ITEM_NOT_ON_REQUEST" };
       if (itemErr) return res.status(400).json(itemErr);
     }
+    // Client change (2026-12-19): allowed until something is issued against
+    // the booking (services/manualBookingClientLock.ts — live invoice, linked
+    // request / SBT booking, open or paid payment link), by HOUSE staff only,
+    // to an ACTIVE registered client. An unchanged workspaceId (the form
+    // always sends it) is not a change. From a non-staff (tenant) caller it is
+    // dropped unread, exactly as before — a booking never moves tenant from
+    // the client side (manualBookings.hardening.test.ts). Applied
+    // conditionally just before save, so an invoice raised meanwhile wins (409).
+    let clientMove: any = null;
+    const wantWs = req.body?.workspaceId == null ? "" : String(req.body.workspaceId);
+    if (canSeeBookingInternals(req) && wantWs && wantWs !== String(booking.workspaceId ?? "")) {
+      const lock = await clientLockFor(booking, true);
+      if (lock.locked) {
+        return res.status(400).json({ error: lock.message, code: "CLIENT_LOCKED", reason: lock.reason });
+      }
+      if (!mongoose.isValidObjectId(wantWs) || wantWs === HOUSE_CUSTOMER_ID) {
+        return res.status(400).json({ error: "Pick a registered client.", code: "TARGET_INVALID" });
+      }
+      const [toClient, fromClient]: any[] = await Promise.all([
+        Customer.findById(wantWs).select("legalName name companyName status").lean(),
+        booking.workspaceId ? Customer.findById(booking.workspaceId).select("legalName name companyName").lean() : null,
+      ]);
+      if (!toClient || String(toClient.status || "ACTIVE").toUpperCase() !== "ACTIVE") {
+        return res.status(400).json({ error: "That client doesn't exist (or isn't active).", code: "TARGET_NOT_FOUND" });
+      }
+      clientMove = {
+        at: new Date(),
+        by: new mongoose.Types.ObjectId(bookingAccessBaseContext(req).callerId),
+        byName: personName(req.user) || String(req.user?.email || ""),
+        from: booking.workspaceId,
+        fromName: String(fromClient?.legalName || fromClient?.companyName || fromClient?.name || ""),
+        to: new mongoose.Types.ObjectId(wantWs),
+        toName: String(toClient.legalName || toClient.companyName || toClient.name || ""),
+        ...((booking as any).prospectCompanyName ? { prospectCompanyName: (booking as any).prospectCompanyName } : {}),
+      };
+    }
+
     const partnerCase = await partnerCaseForBooking(booking);
 
     // Linked SBT booking (spec §3.3): its cancellation comes from SBT, never
@@ -2461,6 +2509,18 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
     const gateErr = attachmentGateError(before, booking);
     if (gateErr) return res.status(400).json({ error: gateErr, code: "ATTACHMENT_REQUIRED" });
 
+    if (clientMove) {
+      // Only while it is still un-invoiced and on the client we read.
+      const moved = await ManualBooking.updateOne(
+        { _id: booking._id, workspaceId: before.workspaceId, invoiceId: null, status: { $ne: "INVOICED" } },
+        { $set: { workspaceId: clientMove.to }, $push: { clientMoves: clientMove } },
+      );
+      if (!moved.modifiedCount) {
+        return res.status(409).json({ error: "The booking changed meanwhile (an invoice may have been raised) — reload and try again.", code: "CLIENT_CONFLICT" });
+      }
+      booking.workspaceId = clientMove.to;
+    }
+
     await booking.save();
     // Saved Done → the linked request is Booked (documents + email); Pending /
     // WIP → it stays "Booking in progress". services/bookingDocuments.ts.
@@ -2481,10 +2541,11 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
 });
 
 /* ── POST /:id/move-client (2026-11-16) ─────────────────────────────────
- * The ONE sanctioned client change: a booking logged under the HOUSE customer
- * (e.g. "Client not registered yet") moves to the real client once that
- * client exists. PUT /:id still never accepts workspaceId; every other client
- * change stays blocked (cancel as Wrong Customer and re-create).
+ * A booking logged under the HOUSE customer (e.g. "Client not registered
+ * yet") moves to the real client once that client exists. Since 2026-12-19
+ * PUT /:id can also change the client (any status, until a live invoice /
+ * linked request / SBT link / payment link — services/manualBookingClientLock.ts);
+ * this route keeps its own narrower rules for the House panel.
  *
  * ALL must hold, else the move is refused:
  *  - caller: HOUSE staff (or SuperAdmin) with manualBookings WRITE, who can

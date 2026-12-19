@@ -7,7 +7,8 @@
 //   - it shows in the list (client label), list search and the export;
 //   - POST /:id/move-client moves a HOUSE booking to a real client at
 //     Pending / WIP, recorded in clientMoves, prospect name kept — and is
-//     refused in every other case; PUT still can't change workspaceId.
+//     refused in every other case. (Since 2026-12-19 PUT /:id can change the
+//     client too — manualBookings.clientChange.test.ts; prospectCompanyName stays.)
 //
 // Real: manual-bookings router, models, in-memory Mongo. Stubbed: the caller
 // (scope / access level / HOUSE or not), mail, S3.
@@ -156,12 +157,18 @@ describe("prospectCompanyName is server-written only", () => {
     expect((await stored(String(res.body.booking._id)) as any).prospectCompanyName).toBeUndefined();
   });
 
-  it("PUT can't set or change it, and still can't change workspaceId", async () => {
+  it("PUT can't set or change it; a client change via PUT keeps it and records it on the move", async () => {
     const id = await prospectBooking();
-    const res = await request(app).put(`${base}/${id}`).send({ prospectCompanyName: "Renamed", workspaceId: String(CLIENT), notes: "edited" });
+    const res = await request(app).put(`${base}/${id}`).send({ prospectCompanyName: "Renamed", notes: "edited" });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    const row: any = await stored(id);
+    let row: any = await stored(id);
     expect([row.prospectCompanyName, String(row.workspaceId), row.notes]).toEqual(["Zenith Exports", HOUSE, "edited"]);
+
+    const moved = await request(app).put(`${base}/${id}`).send({ prospectCompanyName: "Renamed", workspaceId: String(CLIENT) });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    row = await stored(id);
+    expect([row.prospectCompanyName, String(row.workspaceId)]).toEqual(["Zenith Exports", String(CLIENT)]);
+    expect(row.clientMoves[0]).toMatchObject({ prospectCompanyName: "Zenith Exports", toName: "Acme Travel Pvt Ltd" });
   });
 });
 

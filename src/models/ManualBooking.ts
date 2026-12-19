@@ -421,6 +421,8 @@ export interface IManualBooking extends Document {
     by: Schema.Types.ObjectId;
     byName?: string;
     from: Schema.Types.ObjectId;
+    /** Written by a PUT /:id client change; absent on a House move (from = Plumtrips (House)). */
+    fromName?: string;
     to: Schema.Types.ObjectId;
     toName?: string;
     prospectCompanyName?: string;
@@ -754,6 +756,7 @@ const ManualBookingSchema = new Schema<IManualBooking>(
             by: { type: Schema.Types.ObjectId, ref: "User", required: true },
             byName: { type: String },
             from: { type: Schema.Types.ObjectId, ref: "Customer", required: true },
+            fromName: { type: String },
             to: { type: Schema.Types.ObjectId, ref: "Customer", required: true },
             toName: { type: String },
             prospectCompanyName: { type: String },
