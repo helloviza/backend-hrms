@@ -701,3 +701,122 @@ describe("returns — every leg paid for is booked, each booking carries its own
     expect(tbo.bookFlight).not.toHaveBeenCalled();
   });
 });
+
+/* ── "Booked for" (services/sbtBookedFor.ts) ─────────────────────── */
+
+describe("Booked for — HOUSE staff only, validated before money, copied onto every booking", () => {
+  const ACME = oid();
+  const OLD = oid();
+  const HOUSE_CUST = "6a4e0d2ea90c293c9e129f48";
+  const houseMc = (q1: string, q2: string, extra: Record<string, any> = {}) =>
+    as(request(app).post("/api/sbt/flights/checkout"), BOOKER, HOUSE).send({
+      kind: "FLIGHT_MULTI", mode: "official", quoteIds: [q1, q2],
+      request: { legs: [
+        { isLCC: true, request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax() } },
+        { isLCC: true, request: { TraceId: "T1", ResultIndex: "LEG-2", Passengers: pax() } },
+      ] },
+      save: { common: { passengers: saveInfo.passengers }, legs: [saveInfo, { ...saveInfo, origin: { code: "BOM", city: "Mumbai" }, destination: { code: "GOI", city: "Goa" } }] },
+      ...extra,
+    });
+  const nothingMoved = async () => {
+    expect(await col("sbtpayments").countDocuments({})).toBe(0);
+    expect(await col("sbtwalletledgers").countDocuments({})).toBe(0);
+    expect(tbo.ticketLCC).not.toHaveBeenCalled();
+    expect(rzp.createRazorpayOrder).not.toHaveBeenCalled();
+  };
+
+  beforeEach(async () => {
+    await col("customers").deleteMany({});
+    await col("customers").insertMany([
+      { _id: ACME, name: "Acme", legalName: "Acme Industries Pvt Ltd", status: "ACTIVE" },
+      { _id: OLD, name: "Old Co", status: "INACTIVE" },
+      { _id: new mongoose.Types.ObjectId(HOUSE_CUST), name: "Plumtrips House", status: "ACTIVE" },
+    ] as any[]);
+    await col("customerworkspaces").insertOne({
+      _id: new mongoose.Types.ObjectId(HOUSE), status: "ACTIVE", customerId: oid(),
+      sbtOfficialBooking: { enabled: true, creditLimit: 10000000, used: 0 },
+    } as any);
+    // Holds real bookings (services/houseSbt.ts), so HOUSE checkouts are real, not TEST.
+    await col("userpermissions").insertOne({
+      userId: String(BOOKER), email: "booker@test", workspaceId: HOUSE, universe: "STAFF", status: "active", source: "manual",
+      modules: { sbtRealBookings: { access: "WRITE", scope: "ALL" } },
+    } as any);
+  });
+
+  it("a customer's own booker sending the field is refused (403), not silently dropped — nothing charged", async () => {
+    const r = await as(request(app).post("/api/sbt/flights/checkout"), BOOKER).send({
+      kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote()],
+      request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax() }, save: saveInfo,
+      bookedForCustomerId: String(ACME),
+    });
+    expect(r.status).toBe(403);
+    expect(r.body.code).toBe("BOOKED_FOR_NOT_ALLOWED");
+    await nothingMoved();
+  });
+
+  it("a SuperAdmin booking inside a customer's workspace is refused (that booking is already the customer's)", async () => {
+    const r = await request(app).post("/api/sbt/flights/checkout")
+      .set("x-test-user", JSON.stringify({ _id: String(BOOKER), id: String(BOOKER), sub: String(BOOKER), email: "sa@test", roles: ["SUPERADMIN"] }))
+      .set("x-test-ws", String(WS))
+      .send({ kind: "FLIGHT_LCC", mode: "official", quoteIds: [await quote()],
+        request: { TraceId: "T1", ResultIndex: "RI-1", Passengers: pax() }, save: saveInfo, bookedForCustomerId: String(ACME) });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("BOOKED_FOR_NOT_HOUSE");
+    await nothingMoved();
+  });
+
+  it("HOUSE staff naming an inactive, missing, House or malformed customer → 400, nothing charged", async () => {
+    for (const id of [String(OLD), String(oid()), HOUSE_CUST, "acme"]) {
+      const r = await houseMc(await quote("RI-1", BOOKER, HOUSE), await quote("LEG-2", BOOKER, HOUSE), { bookedForCustomerId: id });
+      expect(r.status, id).toBe(400);
+      expect(r.body.code, id).toBe("BOOKED_FOR_INVALID");
+    }
+    await nothingMoved();
+  });
+
+  it("multi-city: the payment row and EVERY leg's booking carry it (multiCityGroupId = the payment row)", async () => {
+    const r = await houseMc(await quote("RI-1", BOOKER, HOUSE), await quote("LEG-2", BOOKER, HOUSE), { bookedForCustomerId: String(ACME) });
+    expect(r.body.status).toBe("TICKETED");
+    const pay = (await col("sbtpayments").findOne({})) as any;
+    expect(String(pay.bookedForCustomerId)).toBe(String(ACME));
+    expect(pay.isTest).toBe(false);
+    const bookings = (await col("sbtbookings").find({}).sort({ legIndex: 1 }).toArray()) as any[];
+    expect(bookings).toHaveLength(2);
+    for (const b of bookings) {
+      expect(String(b.bookedForCustomerId)).toBe(String(ACME));
+      expect(String(b.multiCityGroupId)).toBe(String(pay._id));
+      expect(String(b.workspaceId)).toBe(HOUSE); // wallet / policy stay HOUSE
+    }
+  });
+
+  it("empty field from HOUSE staff → nothing stored (House, as today)", async () => {
+    const r = await houseMc(await quote("RI-1", BOOKER, HOUSE), await quote("LEG-2", BOOKER, HOUSE), { bookedForCustomerId: "" });
+    expect(r.body.status).toBe("TICKETED");
+    expect(((await col("sbtpayments").findOne({})) as any).bookedForCustomerId).toBeUndefined();
+    for (const b of (await col("sbtbookings").find({}).toArray()) as any[]) expect(b.bookedForCustomerId).toBeUndefined();
+  });
+
+  it("paying for a held room copies it onto the hotel booking from the payment row", async () => {
+    const held = oid();
+    await col("sbthotelbookings").insertOne({
+      _id: held, userId: BOOKER, workspaceId: new mongoose.Types.ObjectId(HOUSE), status: "HELD", isHeld: true, bookingId: "5555",
+      totalFare: 1, netAmount: 1, serverSellingTotal: 8450, isVouchered: false, isTest: false,
+    } as any);
+    hotelSvc.generateHotelVoucher.mockResolvedValueOnce({ GenerateVoucherResult: { ResponseStatus: 1, VoucherStatus: true, BookingStatus: "Vouchered", InvoiceNumber: "INV2" } });
+    const r = await as(request(app).post("/api/sbt/hotels/checkout"), BOOKER, HOUSE).send({
+      kind: "HOTEL_VOUCHER", mode: "official", heldBookingId: String(held), request: {}, save: {}, bookedForCustomerId: String(ACME),
+    });
+    expect(r.body.status).toBe("TICKETED");
+    expect(String(((await col("sbtpayments").findOne({})) as any).bookedForCustomerId)).toBe(String(ACME));
+    expect(String(((await col("sbthotelbookings").findOne({ _id: held })) as any).bookedForCustomerId)).toBe(String(ACME));
+  });
+
+  it("a TEST checkout (HOUSE staff without real bookings) never keeps it", async () => {
+    await col("userpermissions").deleteMany({});
+    const r = await houseMc(await quote("RI-1", BOOKER, HOUSE), await quote("LEG-2", BOOKER, HOUSE), { bookedForCustomerId: String(ACME) });
+    expect(r.status).toBe(200);
+    const pay = (await col("sbtpayments").findOne({})) as any;
+    expect(pay.isTest).toBe(true);
+    expect(pay.bookedForCustomerId).toBeUndefined();
+  });
+});

@@ -205,6 +205,9 @@ export interface ISBTBooking extends Document {
   billTo?: BillTo;
   /** Company GST sent to the supplier with this booking (unset = none sent). */
   supplierGst?: SupplierGstSnapshot;
+  /** "Booked for" (Customer._id), from the checkout payment row: the customer a
+   *  HOUSE staffer booked this for. clientFor (services/sbtManualLink.ts) uses it. */
+  bookedForCustomerId?: Schema.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -466,6 +469,7 @@ const SBTBookingSchema = new Schema(
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },
     billTo: { type: BillToSchema, default: undefined },
     supplierGst: { type: SupplierGstSchema, default: undefined },
+    bookedForCustomerId: { type: Schema.Types.ObjectId, ref: "Customer", default: undefined },
   },
   { timestamps: true },
 );

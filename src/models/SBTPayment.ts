@@ -111,6 +111,10 @@ export interface ISBTPayment extends Document {
   walletMode?: "PREPAID" | "POSTPAID" | null;
   /** Who the booking is invoiced to, chosen and validated at checkout (spec §3.7). */
   billTo?: BillTo;
+  /** "Booked for" (Customer._id): the customer a Plumtrips HOUSE staffer booked
+   *  this for, validated at checkout. Copied onto every SBT booking it pays for;
+   *  services/sbtManualLink.ts clientFor uses it for HOUSE bookings. */
+  bookedForCustomerId?: Schema.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -164,6 +168,7 @@ const SBTPaymentSchema = new Schema<ISBTPayment>(
     isTest: { type: Boolean, default: false, index: true },
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },
     billTo: { type: BillToSchema, default: undefined },
+    bookedForCustomerId: { type: Schema.Types.ObjectId, ref: "Customer", default: undefined },
   },
   { timestamps: true },
 );

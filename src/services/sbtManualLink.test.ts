@@ -583,6 +583,66 @@ describe("client of a linked booking", () => {
   });
 });
 
+/* ── "Booked for" (services/sbtBookedFor.ts) ─────────────────────── */
+
+describe("Booked for — a HOUSE staffer's booking for a customer", () => {
+  const ACME = oid();
+  const OLD = oid();
+  const seedClients = async () => {
+    await col("customers").insertMany([
+      { _id: ACME, name: "Acme", legalName: "Acme Industries Pvt Ltd", status: "ACTIVE" },
+      { _id: OLD, name: "Old Co", status: "INACTIVE" },
+    ]);
+  };
+
+  it("an ACTIVE customer → the Manual Booking goes to it, still HOUSE_STAFF, client editable; the SBT booking stays HOUSE", async () => {
+    await seedHouse();
+    await seedClients();
+    const sbt = await rawFlight({ workspaceId: HOUSE_WS, bookedForCustomerId: ACME });
+    expect(await svc.clientFor(sbt)).toEqual({ ok: true, customerId: String(ACME), bookerKind: "HOUSE_STAFF" });
+    expect((await svc.ensureLinkedManualBooking("SBTBooking", sbt, { via: "AUTO" })).status).toBe("created");
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    expect(String(mb.workspaceId)).toBe(String(ACME));
+    expect(mb.sbtLink.bookerKind).toBe("HOUSE_STAFF");
+    expect(mb.notes).toMatch(/^Booked online in SBT by Plumtrips staff/);
+    // Fix 1: a HOUSE_STAFF link never locks the client.
+    const { clientLockFor } = await import("./manualBookingClientLock.js");
+    expect(await clientLockFor(mb, true)).toEqual({ locked: false });
+    expect(String(((await col("sbtbookings").findOne({ _id: sbt._id })) as any).workspaceId)).toBe(String(HOUSE_WS));
+  });
+
+  it("a hotel booked for a customer links the same way", async () => {
+    await seedHouse();
+    await seedClients();
+    const doc = { _id: oid(), ...hotel({ workspaceId: HOUSE_WS, bookedForCustomerId: ACME }) };
+    await col("sbthotelbookings").insertOne(doc);
+    expect((await svc.ensureLinkedManualBooking("SBTHotelBooking", doc, { via: "AUTO" })).status).toBe("created");
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": doc._id }).lean();
+    expect(String(mb.workspaceId)).toBe(String(ACME));
+    expect(mb.sbtLink.bookerKind).toBe("HOUSE_STAFF");
+  });
+
+  it("empty, inactive, missing or the House customer itself → the House customer, as before", async () => {
+    await seedHouse();
+    await seedClients();
+    for (const bookedForCustomerId of [undefined, null, OLD, oid(), HOUSE_CUST, "not-an-id"]) {
+      expect(await svc.clientFor({ workspaceId: HOUSE_WS, bookedForCustomerId }))
+        .toEqual({ ok: true, customerId: String(HOUSE_CUST), bookerKind: "HOUSE_STAFF" });
+    }
+  });
+
+  it("a customer's own booking ignores the field: its workspace's customer, CLIENT", async () => {
+    await seedClients();
+    await col("customers").updateOne({ _id: CUSTOMER }, { $set: { workspaceId: CWS } });
+    const sbt = await rawFlight({ bookedForCustomerId: ACME });
+    expect(await svc.clientFor(sbt)).toEqual({ ok: true, customerId: String(CUSTOMER), bookerKind: "CLIENT" });
+    await svc.ensureLinkedManualBooking("SBTBooking", sbt, { via: "AUTO" });
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    expect(String(mb.workspaceId)).toBe(String(CUSTOMER));
+    expect(mb.sbtLink.bookerKind).toBe("CLIENT");
+  });
+});
+
 /* ── cost = what we owe TBO ───────────────────────────────────────── */
 
 /** A kept LCC Ticket reply carrying TBO's own fare (prod shape). */

@@ -2673,6 +2673,7 @@ router.post("/bookings/:id/generate-voucher", requireAuth, requireSBT, requireHo
         // Snapshots from the payment row (spec §3.6 / §3.7).
         ...(voucherPay.mode === "OFFICIAL" && voucherPay.walletMode ? { walletMode: voucherPay.walletMode } : {}),
         ...(voucherPay.billTo ? { billTo: voucherPay.billTo } : {}),
+        ...(voucherPay.bookedForCustomerId ? { bookedForCustomerId: voucherPay.bookedForCustomerId } : {}),
         ...(voucherPay.razorpayPaymentId ? { paymentId: voucherPay.razorpayPaymentId } : {}),
         ...(voucherPay.razorpayOrderId ? { razorpayOrderId: voucherPay.razorpayOrderId, razorpayAmount: voucherPay.amountPaise } : {}),
       } }).catch(() => {});
@@ -3025,6 +3026,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       // Snapshots from the payment row (spec §3.6 / §3.7) — never from the body.
       ...(payFacts?.walletMode ? { walletMode: payFacts.walletMode } : {}),
       ...(payFacts?.billTo ? { billTo: payFacts.billTo } : {}),
+      ...(payFacts?.bookedForCustomerId ? { bookedForCustomerId: payFacts.bookedForCustomerId } : {}),
       inclusion: typeof b.inclusion === "string" ? b.inclusion : "",
       rateConditions: Array.isArray(b.rateConditions) ? b.rateConditions.map(String) : [],
       amenities: Array.isArray(b.amenities) ? b.amenities.map(String) : [],

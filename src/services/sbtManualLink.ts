@@ -65,6 +65,7 @@ import { istDateString } from "../utils/dateIST.js";
 import { sbtLogger } from "../utils/logger.js";
 import { sbtLinkIndexAvailable } from "../bootstrap/ensureSbtManualLinkIndexes.js";
 import { HOUSE_CUSTOMER_ID, HOUSE_WORKSPACE_ID } from "../utils/bookingAccess.js";
+import { activeBookedForCustomer } from "./sbtBookedFor.js";
 
 type AnyObj = Record<string, any>;
 
@@ -404,7 +405,11 @@ export interface ClientResolution {
 
 /**
  * The client (Customer._id) of an SBT booking: its workspace's OWN Customer.
- *   HOUSE workspace → the Plumtrips house customer (Plumtrips staff booked it).
+ *   HOUSE workspace → the customer the staffer booked it for ("Booked for",
+ *     sbt.bookedForCustomerId — services/sbtBookedFor.ts) when that is an
+ *     ACTIVE non-House customer, else the Plumtrips house customer. Either
+ *     way bookerKind HOUSE_STAFF: Plumtrips staff booked it, and the Manual
+ *     Booking's client stays editable (services/manualBookingClientLock.ts).
  *   Other workspace → CustomerWorkspace.customerId, when that Customer exists,
  *   is not the house customer, and (if it names a workspace) names this one.
  * Never a fallback: anything else is refused and flagged for ops.
@@ -413,6 +418,8 @@ export async function clientFor(sbt: AnyObj): Promise<ClientResolution> {
   const ws = String(sbt?.workspaceId ?? "");
   if (!ws || !mongoose.isValidObjectId(ws)) return { ok: false, reason: "NO_CUSTOMER", error: "The SBT booking has no workspace" };
   if (ws === HOUSE_WORKSPACE_ID) {
+    const bookedFor = sbt?.bookedForCustomerId ? await activeBookedForCustomer(sbt.bookedForCustomerId) : null;
+    if (bookedFor) return { ok: true, customerId: String(bookedFor._id), bookerKind: "HOUSE_STAFF" };
     if (!(await Customer.exists({ _id: HOUSE_CUSTOMER_ID }))) {
       return { ok: false, reason: "NO_CUSTOMER", error: "The Plumtrips house customer record is missing" };
     }

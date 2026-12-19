@@ -29,6 +29,7 @@ import {
   addOnsByLeg,
   callerScope,
   isRefusal,
+  isTravelDeskCaller,
   loadScopedQuote,
   priceFlight,
   priceHotelQuote,
@@ -42,6 +43,7 @@ import { createRazorpayOrder, razorpayConfigured, razorpayKeyId } from "./sbtRaz
 import { requestBookingRefusal, markRequestBooked, requestIdOfSave } from "./sbtRequestBooking.js";
 import { isHouseTestCheckout, runInTestContext } from "./houseSbt.js";
 import { resolveCheckoutBillTo } from "./sbtInvoiceTo.js";
+import { resolveCheckoutBookedFor } from "./sbtBookedFor.js";
 import { billingModeOfWorkspace } from "./sbtWalletMode.js";
 import { hasPricedAddOns, legFlightOfSave, ownLegAddOns, type LegFlight } from "./sbtLegAddOns.js";
 import SBTBooking from "../models/SBTBooking.js";
@@ -1050,9 +1052,20 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
       // only while PENDING — refused here, before any money moves.
       const notBookable = await requestBookingRefusal(req, save, product === "FLIGHT" ? "flight" : "hotel");
       if (notBookable) return res.status(notBookable.status).json({ error: notBookable.error, code: notBookable.code });
+      // "Booked for" (services/sbtBookedFor.ts): the customer a HOUSE staffer
+      // books for — HOUSE staff in the HOUSE workspace only, an ACTIVE non-House
+      // customer; refused (never dropped) before any money moves.
+      const bookedFor = await resolveCheckoutBookedFor(b.bookedForCustomerId, {
+        isTravelDesk: isTravelDeskCaller(req as AnyObj), workspaceId: scope.workspaceId,
+      });
+      if ("error" in bookedFor) return res.status(bookedFor.status).json({ error: bookedFor.error, code: bookedFor.code });
       // Invoice to (spec §3.7): validated before any money moves; refused
-      // choices never reach the payment.
-      const invoiceTo = await resolveCheckoutBillTo(req as AnyObj, mode, b.invoiceTo);
+      // choices never reach the payment. Skipped when "Booked for" is set: the
+      // company choices offered to a HOUSE staffer are HOUSE's own GST
+      // registrations, not the customer's — invoicing follows the booking's client.
+      const invoiceTo: Awaited<ReturnType<typeof resolveCheckoutBillTo>> = bookedFor.customerId
+        ? { ok: true }
+        : await resolveCheckoutBillTo(req as AnyObj, mode, b.invoiceTo);
       if ("error" in invoiceTo) return res.status(invoiceTo.status).json({ error: invoiceTo.error, code: invoiceTo.code });
       let row: AnyObj;
       let heldIsTest = false;
@@ -1154,6 +1167,10 @@ export function createCheckoutHandler(product: "FLIGHT" | "HOTEL") {
         : await isHouseTestCheckout(req as AnyObj, { requestId: requestIdOfSave(save) });
       // Snapshots (spec §3.6 / §3.7): never re-read later.
       if (invoiceTo.billTo) row.billTo = invoiceTo.billTo;
+      // Not on a TEST checkout (never linked) or a demo one (demo realm only).
+      if (bookedFor.customerId && !isTest && (req as AnyObj).user?.isDemoUser !== true) {
+        row.bookedForCustomerId = bookedFor.customerId;
+      }
       if (mode === "official" && !isTest) row.walletMode = await billingModeOfWorkspace(scope.workspaceId);
       row.amountPaise = Math.round(row.amount * 100);
 

@@ -1149,6 +1149,8 @@ export async function paymentFactsForSave(
     // Snapshots for the booking (spec §3.6 / §3.7).
     walletMode: row.mode === "OFFICIAL" ? (row.walletMode ?? null) : null,
     billTo: row.billTo && typeof row.billTo === "object" ? row.billTo : null,
+    // "Booked for" (services/sbtBookedFor.ts), validated at checkout.
+    bookedForCustomerId: row.bookedForCustomerId ?? null,
     // A TEST checkout (services/houseSbt.ts) — the booking it saves is a test one.
     isTest: row.isTest === true,
   };

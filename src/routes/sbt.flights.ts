@@ -2243,6 +2243,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
       // Snapshots from the payment row (spec §3.6 / §3.7) — never from the body.
       ...(payFacts?.walletMode ? { walletMode: payFacts.walletMode } : {}),
       ...(payFacts?.billTo ? { billTo: payFacts.billTo } : {}),
+      ...(payFacts?.bookedForCustomerId ? { bookedForCustomerId: payFacts.bookedForCustomerId } : {}),
       ...(supplierGst ? { supplierGst } : {}),
       fareBreakdown: b.fareBreakdown || undefined,
       ticketingStatus: b.ticketingStatus || "NOT_ATTEMPTED",

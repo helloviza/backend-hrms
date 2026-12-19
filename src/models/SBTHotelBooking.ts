@@ -170,6 +170,9 @@ export interface ISBTHotelBooking extends Document {
   billTo?: BillTo;
   /** Company GST sent to the supplier with this booking (unset = none sent). */
   supplierGst?: SupplierGstSnapshot;
+  /** "Booked for" (Customer._id), from the checkout payment row: the customer a
+   *  HOUSE staffer booked this for. clientFor (services/sbtManualLink.ts) uses it. */
+  bookedForCustomerId?: Schema.Types.ObjectId;
   /** Set once the booking is cancelled under the refund-record rules
    *  (services/sbtHotelTboSync.ts): source PLUMBOX / EXTERNAL, refundStatus
    *  AWAITING_SUPPLIER → SETTLED, and the settled figures. */
@@ -339,6 +342,7 @@ const SBTHotelBookingSchema = new Schema(
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },
     billTo: { type: BillToSchema, default: undefined },
     supplierGst: { type: SupplierGstSchema, default: undefined },
+    bookedForCustomerId: { type: Schema.Types.ObjectId, ref: "Customer", default: undefined },
     cancellation: { type: Schema.Types.Mixed, default: undefined },
     externalCancellation: { type: Schema.Types.Mixed, default: undefined },
     cancelFollow: { type: Schema.Types.Mixed, default: undefined },
