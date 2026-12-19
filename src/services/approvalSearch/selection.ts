@@ -18,6 +18,7 @@
 // ...) and seats left are shown — neither is a price.
 
 import { stripPriceText } from "../../routes/approvals.security.js";
+import { freeCancellationOver } from "@plumtrips/shared/voucher-templates/cancellationPolicy";
 
 export type FlightPoint = { code: string; city: string; terminal: string };
 
@@ -298,8 +299,16 @@ function tboDay(v: unknown): string | null {
   return iso ? iso[1] : null;
 }
 
-/** Date from which cancelling costs anything; null when unknown or non-refundable. */
-export function cancelByDate(room: any): string | null {
+/** Today's date in IST, YYYY-MM-DD. */
+function istToday(now: Date): string {
+  return new Date(now.getTime() + 330 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+/**
+ * Date from which cancelling costs anything; null when unknown, non-refundable,
+ * or already reached (IST) — a free window that is over is never offered.
+ */
+export function cancelByDate(room: any, now: Date = new Date()): string | null {
   if (room?.IsRefundable === false) return null;
   const policies: any[] = Array.isArray(room?.CancelPolicies) ? room.CancelPolicies : [];
   const charged = policies
@@ -307,7 +316,15 @@ export function cancelByDate(room: any): string | null {
     .map((p) => tboDay(p?.FromDate))
     .filter((d): d is string => !!d)
     .sort();
-  return charged[0] ?? null;
+  const first = charged[0] ?? null;
+  return first && first > istToday(now) ? first : null;
+}
+
+/** TBO's IsRefundable, except a free window already over reads non-refundable (display rule shared with SBT). */
+function roomRefundable(room: any): boolean | null {
+  const v = bool(room?.IsRefundable);
+  if (v !== false && freeCancellationOver(room?.CancelPolicies)) return false;
+  return v;
 }
 
 function roomName(room: any): string {
@@ -343,7 +360,7 @@ export function toHotelSearchResult(args: {
         optionRef: args.refFor(j),
         roomName: roomName(room),
         mealPlan: formatMealPlan(room?.MealType),
-        refundable: bool(room?.IsRefundable),
+        refundable: roomRefundable(room),
         cancelBy: cancelByDate(room),
         inclusions: inclusions(room),
       }))
@@ -374,7 +391,7 @@ export function toHotelSelection(args: {
     checkOut: text(args.checkOut),
     roomName: roomName(room),
     mealPlan: formatMealPlan(room?.MealType),
-    refundable: bool(room?.IsRefundable),
+    refundable: roomRefundable(room),
     cancelBy: cancelByDate(room),
     inclusions: inclusions(room),
     searchedAt: args.searchedAt.toISOString(),

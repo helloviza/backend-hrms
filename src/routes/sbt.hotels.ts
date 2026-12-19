@@ -45,6 +45,7 @@ import {
 } from "../services/tbo.hotel.shared.js";
 import { normalizeSearch } from "../jobs/static-data-refresh.js";
 import { searchHotels, isHotelSearchError, type HotelSearchPending } from "../services/tbo.hotel.search.service.js";
+import SBTHotelSearchLate from "../models/SBTHotelSearchLate.js";
 import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
 import {
   areasRebuildStatus,
@@ -1024,28 +1025,49 @@ export function hotelFirstResultsMs(): number {
 }
 /** How long one /search/more waits for a batch when nothing new is in yet. */
 const MORE_WAIT_MS = 2500;
-/** A search's late batches are kept this long after it started (the browser stops at 25 s). */
-const PENDING_SEARCH_TTL_MS = 90_000;
+/** How often /search/more re-reads Mongo while it waits. */
+const MORE_POLL_MS = 400;
+/**
+ * A search whose late batches have not ended this long after it started is
+ * treated as over (the instance pricing it went away mid-search). TBO's worst
+ * case is ~20 s (one 9.5 s call + one retry); the browser stops at 25 s.
+ */
+const LATE_SEARCH_ABANDON_MS = 60_000;
 
-type PendingSearch = {
+/**
+ * Late hotels of a search, written to Mongo as they are priced (any instance
+ * can serve /search/more). Runs on the instance that ran the search, after the
+ * first reply. Each group is recorded for the session clock BEFORE it is
+ * published, so a /prebook straight after finds it. Never throws.
+ */
+async function publishLateHotels(args: {
+  searchId: string;
   userId: string;
   pending: HotelSearchPending;
-  /** Area distance / order, as the first page. */
   shape: (hotels: any[]) => any[];
   searchedAt: Date;
   marginPct: number;
-  createdAt: number;
-};
-/** Searches still pricing late batches, by SearchId (this instance; one runs in prod). */
-const pendingSearches = new Map<string, PendingSearch>();
-function sweepPendingSearches(now = Date.now()): void {
-  for (const [id, p] of pendingSearches) {
-    if (now - p.createdAt > PENDING_SEARCH_TTL_MS) pendingSearches.delete(id);
+}): Promise<void> {
+  const { searchId, userId, pending } = args;
+  let seq = 0;
+  try {
+    while (pending.outstanding() > 0 || pending.available() > 0) {
+      if (pending.available() === 0) await pending.waitForMore(60_000);
+      const hotels = args.shape(await pending.takeMore());
+      if (!hotels.length) continue;
+      await recordSearchedHotels(hotels, args.searchedAt);
+      await SBTHotelSearchLate.create({
+        searchId, seq: ++seq, kind: "batch", userId,
+        hotels: customerHotelResults(hotels, args.marginPct),
+      });
+    }
+  } catch (err: unknown) {
+    sbtLogger.warn("[HOTEL-SEARCH] late hotels not published", { searchId, error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    await SBTHotelSearchLate.create({ searchId, seq: ++seq, kind: "end", userId }).catch((err: unknown) =>
+      sbtLogger.warn("[HOTEL-SEARCH] late-hotels end marker not written", { searchId, error: err instanceof Error ? err.message : String(err) }),
+    );
   }
-}
-/** Tests: forget every pending search. */
-export function clearPendingHotelSearches(): void {
-  pendingSearches.clear();
 }
 
 /** Record a page of hotels for the 40-min session clock (PreBook / Book check it). */
@@ -1138,17 +1160,20 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
     const searchedAt = new Date(result.searchTs || Date.now());
     await recordSearchedHotels(result.hotels as any[], searchedAt);
 
-    const moreComing = !!result.pending && result.pending.outstanding() > 0;
+    let moreComing = !!result.pending && result.pending.outstanding() > 0;
     if (result.pending && moreComing) {
-      sweepPendingSearches();
-      pendingSearches.set(result.searchId, {
-        userId: String(req.user?.id ?? req.user?._id ?? ""),
-        pending: result.pending,
-        shape,
-        searchedAt,
-        marginPct: result.marginPct,
-        createdAt: Date.now(),
-      });
+      const userId = String(req.user?.id ?? req.user?._id ?? "");
+      try {
+        // Before replying, so /search/more on any instance finds the search.
+        await SBTHotelSearchLate.create({ searchId: result.searchId, seq: 0, kind: "start", userId });
+        void publishLateHotels({
+          searchId: result.searchId, userId, pending: result.pending, shape, searchedAt, marginPct: result.marginPct,
+        });
+      } catch (err: unknown) {
+        // No place to put late hotels: the first page stands on its own.
+        moreComing = false;
+        sbtLogger.warn("[HOTEL-SEARCH] late hotels off for this search", { searchId: result.searchId, error: err instanceof Error ? err.message : String(err) });
+      }
     }
 
     // Rooms from an allow-list: selling total + per-night selling rate, no net,
@@ -1174,29 +1199,43 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
 });
 
 // ─── 2b. POST /search/more ───────────────────────────────────────────────────
-// The hotels a search priced after its first reply, priced and recorded the
-// same way. Waits up to MORE_WAIT_MS when nothing new is in yet. An unknown or
-// expired SearchId (or another user's) answers "nothing more" — never an error:
-// late hotels are a bonus, the first page stands on its own.
+// The hotels a search priced after its first reply (Mongo, any instance), after
+// the browser's Cursor (the last seq it has; 0 at first). Waits up to
+// MORE_WAIT_MS when nothing new is in yet. An unknown or expired SearchId (or
+// another user's) answers "nothing more" — never an error: late hotels are a
+// bonus, the first page stands on its own.
 router.post("/search/more", requireSBT, requireHotelAccess, async (req: any, res: any) => {
   const searchId = String(req.body?.SearchId || "");
-  const done = () => res.json({ Hotels: [], SearchId: searchId, moreComing: false });
+  const cursorIn = Number(req.body?.Cursor);
+  const cursor = Number.isInteger(cursorIn) && cursorIn > 0 ? cursorIn : 0;
+  const done = () => res.json({ Hotels: [], SearchId: searchId, Cursor: cursor, moreComing: false });
   try {
-    sweepPendingSearches();
-    const p = pendingSearches.get(searchId);
-    if (!p || p.userId !== String(req.user?.id ?? req.user?._id ?? "")) return done();
-    if (p.pending.available() === 0 && p.pending.outstanding() > 0) {
-      await p.pending.waitForMore(MORE_WAIT_MS);
+    if (!searchId) return done();
+    const userId = String(req.user?.id ?? req.user?._id ?? "");
+    const deadline = Date.now() + MORE_WAIT_MS;
+    for (;;) {
+      // The start row (owner), what came after the cursor, and the end row
+      // wherever it is (a browser already past it must still hear "done").
+      const rows = await SBTHotelSearchLate.find({ searchId, $or: [{ seq: 0 }, { seq: { $gt: cursor } }, { kind: "end" }] })
+        .sort({ seq: 1 })
+        .lean();
+      const start = rows.find((r) => r.seq === 0);
+      if (!start || start.userId !== userId) return done();
+      const newer = rows.filter((r) => r.seq > cursor);
+      const hotels = newer.flatMap((r) => (r.kind === "batch" && Array.isArray(r.hotels) ? r.hotels : []));
+      const ended =
+        rows.some((r) => r.kind === "end") ||
+        Date.now() - new Date(start.createdAt).getTime() > LATE_SEARCH_ABANDON_MS;
+      if (hotels.length || ended || Date.now() + MORE_POLL_MS > deadline) {
+        return res.json({
+          Hotels: hotels,
+          SearchId: searchId,
+          Cursor: newer.length ? newer[newer.length - 1].seq : cursor,
+          moreComing: !ended,
+        });
+      }
+      await new Promise((r) => setTimeout(r, MORE_POLL_MS));
     }
-    const hotels = p.shape(await p.pending.takeMore());
-    await recordSearchedHotels(hotels, p.searchedAt);
-    const moreComing = p.pending.outstanding() > 0 || p.pending.available() > 0;
-    if (!moreComing) pendingSearches.delete(searchId);
-    res.json({
-      Hotels: customerHotelResults(hotels, p.marginPct),
-      SearchId: searchId,
-      moreComing,
-    });
   } catch (err: unknown) {
     sbtLogger.warn("[HOTEL-SEARCH] late hotels not returned", { searchId, error: err instanceof Error ? err.message : String(err) });
     done();

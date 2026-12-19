@@ -27,6 +27,24 @@ export function parseTBODate(input) {
     const d = new Date(input);
     return isNaN(d.getTime()) ? null : d;
 }
+/**
+ * A TBO date as an instant. TBO states cancellation times in IST
+ * ("DD-MM-YYYY HH:mm:ss"), so the same deadline is the same instant in the
+ * browser and on the (UTC) server. Use for comparing with now — parseTBODate
+ * stays the wall-clock reading used for display.
+ */
+export function tboDateIST(input) {
+    if (!input || typeof input !== "string")
+        return null;
+    const m = input.trim().match(/^(\d{2})-(\d{2})-(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+    if (m) {
+        const [, dd, mm, yyyy, hh = "00", mi = "00", ss = "00"] = m;
+        const t = Date.UTC(+yyyy, +mm - 1, +dd, +hh, +mi, +ss) - 330 * 60 * 1000;
+        return Number.isFinite(t) ? new Date(t) : null;
+    }
+    const d = new Date(input);
+    return isNaN(d.getTime()) ? null : d;
+}
 /** Format Date as "13 May 2026" (en-IN). */
 export function formatDateShort(date) {
     return date.toLocaleDateString("en-IN", {
@@ -79,6 +97,23 @@ export function getEffectiveCancelPolicies(policies, checkOut) {
     withDates.sort((a, b) => a.parsed.getTime() - b.parsed.getTime());
     return withDates.map((x) => x.raw);
 }
+/**
+ * The tiers that still matter at `now`: the one in force (latest FromDate
+ * at or before now, IST) and every later one. A tier whose successor has
+ * already begun is over — a free window that ended is never shown as free.
+ * Sorted by FromDate; undated tiers dropped (as getEffectiveCancelPolicies).
+ */
+export function currentCancelPolicies(policies, opts) {
+    const tiers = getEffectiveCancelPolicies(policies, opts?.checkOut);
+    const now = (opts?.now ?? new Date()).getTime();
+    let start = 0;
+    for (let i = 0; i < tiers.length; i++) {
+        const t = tboDateIST(tiers[i].FromDate)?.getTime();
+        if (t !== undefined && t <= now)
+            start = i;
+    }
+    return tiers.slice(start);
+}
 const isPercentageType = (ct) => ct === "Percentage" || ct === "Percent" || ct === 2 || ct === "2";
 const isFixedType = (ct) => ct === "Fixed" || ct === 1 || ct === "1";
 /**
@@ -104,7 +139,11 @@ const isFixedType = (ct) => ct === "Fixed" || ct === 1 || ct === "1";
 export function buildCancellationChips(policies, opts) {
     if (!Array.isArray(policies) || policies.length === 0)
         return [];
-    const filtered = getEffectiveCancelPolicies(policies, opts?.checkOut);
+    // Tiers already over (a free window whose deadline passed) are not shown:
+    // what is left is the policy as it stands now.
+    const filtered = currentCancelPolicies(policies, { checkOut: opts?.checkOut, now: opts?.now });
+    // Earlier tiers have ended (e.g. the free window): "from booking date" would be untrue.
+    const tiersEnded = filtered.length < getEffectiveCancelPolicies(policies, opts?.checkOut).length;
     const sorted = filtered
         .map((p) => ({ raw: p, parsed: parseTBODate(p.FromDate || "") }))
         .filter((x) => x.parsed !== null);
@@ -125,7 +164,7 @@ export function buildCancellationChips(policies, opts) {
         }
         if (isPercentageType(only.raw.ChargeType) && charge >= 100) {
             return [{
-                    label: "Non-refundable · 100% charge from booking date",
+                    label: tiersEnded ? "Non-refundable" : "Non-refundable · 100% charge from booking date",
                     tone: "danger",
                     icon: "cross",
                     isFree: false,
@@ -295,6 +334,33 @@ export function tboRoomRefundable(room) {
     // TBO's own fields only — never a lower-case flag a browser could have set.
     return cancelPoliciesRefundable(tboCancelPolicies(room.CancelPolicies ?? room.CancellationPolicies));
 }
+/**
+ * True when the tier in force now (IST) charges 100% and so does every later
+ * one — e.g. "free until 18 Dec, 100% from 19 Dec" seen on 20 Dec. False when
+ * no tier is in force yet (the time before the first tier is not a charge).
+ */
+export function freeCancellationOver(policies, opts) {
+    const tiers = currentCancelPolicies(tboCancelPolicies(policies), opts);
+    if (tiers.length === 0)
+        return false;
+    const first = tboDateIST(tiers[0].FromDate);
+    if (!first || first.getTime() > (opts?.now ?? new Date()).getTime())
+        return false;
+    return tiers.every((p) => isPercentageType(p.ChargeType) && Number(p.CancellationCharge) >= 100);
+}
+/**
+ * One room's refund status for DISPLAY (list badge, filters, tags): TBO's
+ * status (tboRoomRefundable), except that a free window already over reads
+ * non-refundable. Holds, /book and stored refund status keep TBO's own flag.
+ */
+export function roomRefundableNow(room, opts) {
+    const base = tboRoomRefundable(room);
+    if (base === false)
+        return false;
+    if (room && freeCancellationOver(room.CancelPolicies ?? room.CancellationPolicies, opts))
+        return false;
+    return base;
+}
 /** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
 export const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
 /** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */
@@ -312,19 +378,22 @@ export const HOTEL_RATE_REFUNDABLE_TEXT = "Refundable";
  *   null / not stated → "Cancellation as per hotel policy" — never either promise.
  */
 export function hotelRefundTag(refundable, policies, opts) {
-    if (refundable === false)
+    const now = opts?.now ?? new Date();
+    const over = freeCancellationOver(policies, { checkOut: opts?.checkOut, now });
+    if (refundable === false || (refundable === true && over)) {
         return { status: "non-refundable", label: HOTEL_RATE_NON_REFUNDABLE_TEXT, tone: "danger" };
+    }
     if (refundable !== true)
         return { status: "unknown", label: HOTEL_POLICY_UNSTATED_TEXT, tone: "info" };
-    const now = opts?.now ?? new Date();
     const tiers = getEffectiveCancelPolicies(tboCancelPolicies(policies), opts?.checkOut)
-        .map((p) => ({ from: parseTBODate(p.FromDate || ""), charge: Number(p.CancellationCharge) }))
-        .filter((t) => t.from !== null && Number.isFinite(t.charge));
+        .map((p) => ({ at: tboDateIST(p.FromDate || ""), shown: parseTBODate(p.FromDate || ""), charge: Number(p.CancellationCharge) }))
+        .filter((t) => t.at !== null && t.shown !== null && Number.isFinite(t.charge));
     for (let i = 0; i < tiers.length - 1; i++) {
         if (tiers[i].charge !== 0)
             continue;
-        const until = new Date(tiers[i + 1].from.getTime() - 1000);
-        if (until.getTime() > now.getTime()) {
+        // Compared as an IST instant; shown as TBO's own wall-clock date.
+        if (tiers[i + 1].at.getTime() - 1000 > now.getTime()) {
+            const until = new Date(tiers[i + 1].shown.getTime() - 1000);
             return { status: "free-until", label: `Free cancellation until ${formatDateTime(until)}`, tone: "success" };
         }
     }

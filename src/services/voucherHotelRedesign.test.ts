@@ -8,7 +8,7 @@
 // Chromium decides the page count. The running header ("continued") and the
 // footer are position:fixed (painted on every page) with matching thead/tfoot
 // spacers so content never runs under them.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { generateHotelVoucherRedesignHTML, repeatsCancellationPolicy } from "@plumtrips/shared/voucher-templates/hotelVoucherRedesign";
 import { LABEL_HOTEL_CONTINUED, PHOTO_HOTEL_ROOM, PLUMTRIPS_LOGO_WHITE } from "@plumtrips/shared/voucher-templates/brandAssets";
 import { HOTEL_FALLBACK_TERMS, splitHotelNotes } from "@plumtrips/shared/voucher-templates/hotelNotes";
@@ -52,6 +52,15 @@ const gst = (gstMode: "FULL" | "MARKUP", showGstAmount = false, actualPrice = 81
   voucherPriceFromStored({ kind: "GST", currency: "INR", actualPrice, quotedPrice: 10000, gstMode, gstRate: 18, showGstAmount });
 const SECRETS = ["8,123.45", "8123.45", "8123", "1,590.30", "1590.3", "1,876.55", "1876.55", "1,694.92", "1694.92"];
 const NOW = new Date("2026-12-08T10:00:00Z");
+// The voucher shows only cancellation tiers not yet over (a past free window is
+// never "free"): the clock is this voucher's own "today", before its deadlines.
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
 
 async function render(v: any, opts: { price?: any; demo?: boolean; offer?: any } = {}): Promise<string> {
   const params = adaptHotel({ ...v, displayPrice: opts.price ?? null, isDemo: !!opts.demo } as any, { createdAt: new Date("2026-12-02T08:00:00Z"), warnings: [] });

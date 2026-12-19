@@ -23,6 +23,13 @@ export declare const TONE_PALETTE: Record<CancellationTone, {
 }>;
 /** Parse TBO date "DD-MM-YYYY HH:mm:ss" (or ISO fallback) into Date. */
 export declare function parseTBODate(input: string | null | undefined): Date | null;
+/**
+ * A TBO date as an instant. TBO states cancellation times in IST
+ * ("DD-MM-YYYY HH:mm:ss"), so the same deadline is the same instant in the
+ * browser and on the (UTC) server. Use for comparing with now — parseTBODate
+ * stays the wall-clock reading used for display.
+ */
+export declare function tboDateIST(input: string | null | undefined): Date | null;
 /** Format Date as "13 May 2026" (en-IN). */
 export declare function formatDateShort(date: Date): string;
 /** Format Date as "11 Jul 2026 23:59" — deadline-style (24-hour HH:mm). */
@@ -38,6 +45,16 @@ export declare function isCancelDateValid(fromDate: string | null | undefined, c
  * "historical tier" pruning — users see the full multi-tier policy).
  */
 export declare function getEffectiveCancelPolicies(policies: CancelPolicy[] | undefined | null, checkOut?: string): CancelPolicy[];
+/**
+ * The tiers that still matter at `now`: the one in force (latest FromDate
+ * at or before now, IST) and every later one. A tier whose successor has
+ * already begun is over — a free window that ended is never shown as free.
+ * Sorted by FromDate; undated tiers dropped (as getEffectiveCancelPolicies).
+ */
+export declare function currentCancelPolicies(policies: CancelPolicy[] | undefined | null, opts?: {
+    checkOut?: string;
+    now?: Date;
+}): CancelPolicy[];
 /**
  * Convert N CancelPolicy tiers into N CancellationChip lines using
  * deadline-style labels for the free tier and any partial tier with
@@ -61,6 +78,7 @@ export declare function getEffectiveCancelPolicies(policies: CancelPolicy[] | un
 export declare function buildCancellationChips(policies: CancelPolicy[] | undefined | null, opts?: {
     checkOut?: string;
     currencyFallback?: string;
+    now?: Date;
 }): CancellationChip[];
 /**
  * Refundability as TBO's cancellation tiers state it — three states:
@@ -78,6 +96,24 @@ export declare function tboCancelPolicies(list: unknown): CancelPolicy[];
  * true / false only when TBO's data says so; null = not stated.
  */
 export declare function tboRoomRefundable(room: Record<string, any> | null | undefined): boolean | null;
+/**
+ * True when the tier in force now (IST) charges 100% and so does every later
+ * one — e.g. "free until 18 Dec, 100% from 19 Dec" seen on 20 Dec. False when
+ * no tier is in force yet (the time before the first tier is not a charge).
+ */
+export declare function freeCancellationOver(policies: CancelPolicy[] | undefined | null, opts?: {
+    checkOut?: string;
+    now?: Date;
+}): boolean;
+/**
+ * One room's refund status for DISPLAY (list badge, filters, tags): TBO's
+ * status (tboRoomRefundable), except that a free window already over reads
+ * non-refundable. Holds, /book and stored refund status keep TBO's own flag.
+ */
+export declare function roomRefundableNow(room: Record<string, any> | null | undefined, opts?: {
+    checkOut?: string;
+    now?: Date;
+}): boolean | null;
 /** Hotel voucher refund wording (SBT): TBO said the rate is non-refundable. */
 export declare const HOTEL_NON_REFUNDABLE_TEXT = "Non-refundable";
 /** Hotel voucher refund wording (SBT): TBO stated neither tiers nor refundability. */

@@ -86,9 +86,9 @@ const hotel = {
       DayRates: [[{ BasePrice: 12496 }, { BasePrice: 12496 }]],
       Supplements: [[{ Index: 1, Type: "AtProperty", Description: "City tax", Price: 300, Currency: "INR" }]],
       CancelPolicies: [
-        { Index: "1", FromDate: "10-10-2026 00:00:00", ChargeType: "Fixed", CancellationCharge: 0 },
-        { Index: "2", FromDate: "11-10-2026 00:00:00", ChargeType: "Percentage", CancellationCharge: 50 },
-        { Index: "3", FromDate: "12-10-2026 00:00:00", ChargeType: "Percentage", CancellationCharge: 100 },
+        { Index: "1", FromDate: "10-10-2099 00:00:00", ChargeType: "Fixed", CancellationCharge: 0 },
+        { Index: "2", FromDate: "11-10-2099 00:00:00", ChargeType: "Percentage", CancellationCharge: 50 },
+        { Index: "3", FromDate: "12-10-2099 00:00:00", ChargeType: "Percentage", CancellationCharge: 100 },
       ],
       _displayTotalFare: 30100, _netAmount: 25000, _markupAmount: 5100, _marginPercent: 6, _rsp: 30000,
     },
@@ -283,7 +283,7 @@ describe("approval search selection — price-free contract", () => {
     const h = hotelSel(0);
     expect(h).toMatchObject({
       hotelCode: "1001", name: "Taj Lands End", stars: 5, roomName: "Luxury Room, 1 King Bed",
-      mealPlan: "Breakfast", refundable: true, cancelBy: "2026-10-11", checkIn: "2026-10-12",
+      mealPlan: "Breakfast", refundable: true, cancelBy: "2099-10-11", checkIn: "2026-10-12",
     });
     expect(h.inclusions).toEqual(["Free WiFi", "spa credit", "Breakfast"]);
     expect(hotelSel(1)).toMatchObject({ mealPlan: "Room only", refundable: false, cancelBy: null, inclusions: [] });

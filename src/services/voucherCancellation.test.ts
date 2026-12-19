@@ -3,12 +3,23 @@
 // statedNonRefundable() reads what the model actually said, the adapter only
 // builds a free tier from an explicit signal, and the template prints
 // "As per supplier policy — contact support" when nothing was stated.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { notesSayNonRefundable, statedNonRefundable } from "./voucherNormalize.js";
 import { adaptHotel } from "./voucherAdapter.js";
 import { buildCancellationChips } from "@plumtrips/shared/voucher-templates/cancellationPolicy";
 import { generateHotelVoucherHTML } from "@plumtrips/shared/voucher-templates/hotelVoucherGenerator";
 import type { PlumtripsVoucher } from "../types/index.js";
+
+// These tests are about wording. Cancellation tiers already over are not shown
+// (a past free window is never "free"), so the clock is set before the
+// fixtures' October 2026 deadlines.
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-01T00:00:00Z"));
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
 
 function hotel(policies: Partial<PlumtripsVoucher["policies"]> = {}): PlumtripsVoucher {
   return {

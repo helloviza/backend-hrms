@@ -596,7 +596,8 @@ describe("POST /search/hotels", () => {
     Name: [name], MealType: meal, IsRefundable: refundable, Inclusion: "Free WiFi",
     TotalFare: total, TotalTax: 3000, DayRates: [[{ BasePrice: total / 2 }]], RecommendedSellingRate: total + 900,
     _displayTotalFare: total + 1700, _netAmount: total - 2000, _markupAmount: 1700, BookingCode: `BC-${name}`,
-    CancelPolicies: refundable ? [{ FromDate: "11-10-2026 00:00:00", ChargeType: "Percentage", CancellationCharge: 100 }] : [],
+    // Ahead of any run date: a cancel-by already passed is (rightly) not offered.
+    CancelPolicies: refundable ? [{ FromDate: "11-10-2099 00:00:00", ChargeType: "Percentage", CancellationCharge: 100 }] : [],
     Supplements: [[{ Description: "City tax", Price: 300, Currency: "INR" }]],
   });
 
@@ -642,7 +643,7 @@ describe("POST /search/hotels", () => {
     const h3 = r.body.hotels[1];
     expect(h3.rooms.map((x: any) => [x.roomName, x.mealPlan, x.refundable, x.cancelBy])).toEqual([
       ["Deluxe", "Room only", false, null],
-      ["Luxury", "Breakfast", true, "2026-10-11"],
+      ["Luxury", "Breakfast", true, "2099-10-11"],
     ]);
     expect(h3.address).toBe("Street 3, Mumbai");
     expectNoPrices(r.body);
@@ -964,13 +965,13 @@ describe("the picked option in emails, and no snapshot for a Workspace Leader", 
   it("hotel selection in the approver email: name, stars, room, meal plan, cancel-by", async () => {
     const h = await createSearchSession({
       workspaceId: WS, userId: String(U.req), kind: "hotel", params: { CheckIn: "2027-03-12", CheckOut: "2027-03-14" },
-      results: [{ ...hotelRaw, Rooms: [{ ...hotelRaw.Rooms[0], CancelPolicies: [{ FromDate: "10-10-2026 00:00:00", CancellationCharge: 100 }] }] }],
+      results: [{ ...hotelRaw, Rooms: [{ ...hotelRaw.Rooms[0], CancelPolicies: [{ FromDate: "10-10-2099 00:00:00", CancellationCharge: 100 }] }] }],
     });
     await createReq(U.req, WS, [{ type: "hotel", title: "Mumbai", qty: 1, meta: { travellers: TRAV, city: "Mumbai", checkIn: "2027-03-12", checkOut: "2027-03-14", rooms: 1, optionRef: optionRefFor(h.sid, 0, 0) } }]);
     const approver = mails.find((m) => String(m.to).includes("approver@cust.test"));
     expect(approver!.html).toContain("Taj Lands End (5★)");
     expect(approver!.html).toContain("Luxury Room · Breakfast");
-    expect(approver!.html).toContain("free cancellation before 10 Oct 2026");
+    expect(approver!.html).toContain("free cancellation before 10 Oct 2099");
     expect(approver!.html).not.toMatch(/₹|\bINR\b|28400|14200/);
   });
 

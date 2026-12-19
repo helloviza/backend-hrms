@@ -123,7 +123,8 @@ function stubFetch() {
   });
 }
 
-const { default: hotelsRouter, clearPendingHotelSearches } = await import("./sbt.hotels.js");
+const { default: hotelsRouter } = await import("./sbt.hotels.js");
+const { default: SBTHotelSearchLate } = await import("../models/SBTHotelSearchLate.js");
 const { searchHotels, clearHotelSearchCache, SEARCH_CACHE_TTL_MS } = await import("../services/tbo.hotel.search.service.js");
 const { hotelMarginBase, applyMarginWithFloor } = await import("../utils/margin.js");
 const session = await import("../services/sbtSessionAge.js");
@@ -144,6 +145,20 @@ const searchInput = (n = 400, extra: Record<string, unknown> = {}) => ({
 });
 const post = (path: string, body: unknown, user: any = USER, ws = WS_A) =>
   request(app).post(`/api/sbt/hotels${path}`).set("x-test-user", JSON.stringify(user)).set("x-test-ws", ws).send(body);
+/** Ask /search/more as the browser does (Cursor carried) until moreComing is false. */
+async function drainMore(searchId: string, user: any = USER) {
+  const late: any[] = [];
+  let cursor = 0;
+  let body: any;
+  let calls = 0;
+  do {
+    body = (await post("/search/more", { SearchId: searchId, Cursor: cursor }, user)).body;
+    calls++;
+    late.push(...body.Hotels);
+    cursor = body.Cursor;
+  } while (body.moreComing && calls < 40);
+  return { late, cursor, last: body, calls };
+}
 
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();
@@ -158,12 +173,12 @@ afterAll(async () => {
   await mongoose.disconnect();
   await mongod.stop();
 });
-beforeEach(() => {
+beforeEach(async () => {
   plan = () => "ok";
   searchCalls = [];
   attempts.clear();
   clearHotelSearchCache();
-  clearPendingHotelSearches();
+  await SBTHotelSearchLate.deleteMany({});
   margins.byWs.clear();
   stubFetch();
   process.env.SBT_SEARCH_CALL_TIMEOUT_MS = "300";
@@ -234,14 +249,9 @@ describe("a slow call: first page at the budget, the rest after", () => {
     const lateCode = codeOf(399);
     expect(first.body.Hotels.some((h: any) => h.HotelCode === lateCode)).toBe(false);
 
-    let more = await post("/search/more", { SearchId: first.body.SearchId });
-    const late: any[] = [...more.body.Hotels];
-    while (more.body.moreComing) {
-      more = await post("/search/more", { SearchId: first.body.SearchId });
-      late.push(...more.body.Hotels);
-    }
+    const { late, cursor, last } = await drainMore(first.body.SearchId);
     expect(late).toHaveLength(50);
-    expect(more.body.moreComing).toBe(false);
+    expect(last.moreComing).toBe(false);
     // Customer shape: no net / cost keys, like the first page.
     expect(late[0].Rooms[0]).toHaveProperty("_displayTotalFare");
     expect(late[0].Rooms[0]).not.toHaveProperty("TotalFare");
@@ -262,9 +272,11 @@ describe("a slow call: first page at the budget, the rest after", () => {
     expect(pre.body.priceChanged).toBe(false);
     expect(new Date(pre.body.sessionExpiresAt).getTime()).toBe(a!.getTime() + 40 * 60_000);
 
-    // Done: the SearchId is forgotten.
-    const after = await post("/search/more", { SearchId: first.body.SearchId });
+    // Done: asking again past the end answers "nothing more" at once.
+    const t0 = Date.now();
+    const after = await post("/search/more", { SearchId: first.body.SearchId, Cursor: cursor });
     expect(after.body).toMatchObject({ Hotels: [], moreComing: false });
+    expect(Date.now() - t0).toBeLessThan(1500);
   });
 
   it("route: another user's (or an unknown) SearchId → nothing, never an error", async () => {
@@ -302,12 +314,7 @@ describe("timeouts: one retry, then left out quietly", () => {
     clearHotelSearchCache();
     const first = await post("/search", searchInput(200, { CheckIn: "2027-03-12", CheckOut: "2027-03-13" }));
     expect(first.status).toBe(200);
-    let more = first.body;
-    const got = [...first.body.Hotels];
-    while (more.moreComing) {
-      more = (await post("/search/more", { SearchId: first.body.SearchId })).body;
-      got.push(...more.Hotels);
-    }
+    const got = [...first.body.Hotels, ...(first.body.moreComing ? (await drainMore(first.body.SearchId)).late : [])];
     expect(got).toHaveLength(150);
   });
 
@@ -385,5 +392,101 @@ describe("F22 price floor: margin on max(TotalFare, NetAmount − TDS)", () => {
     const r = await post("/prebook", { BookingCode: BC });
     expect(r.status).toBe(200);
     expect(r.body.displayTotalFare).toBe(1100);
+  });
+});
+
+describe("search state in Mongo: any instance answers /search/more", () => {
+  const until = async (fn: () => Promise<boolean>, ms = 5000) => {
+    const end = Date.now() + ms;
+    while (!(await fn()) && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  };
+
+  it("late hotels are stored customer-shaped with a 10-min TTL; one search = few reads and writes", async () => {
+    const creates = vi.spyOn(SBTHotelSearchLate, "create");
+    const finds = vi.spyOn(SBTHotelSearchLate, "find");
+    plan = (b) => (b === 7 ? 250 : "ok");
+    const first = await post("/search", searchInput(400));
+    expect(first.body.moreComing).toBe(true);
+    const { late, calls } = await drainMore(first.body.SearchId);
+    expect(late).toHaveLength(50);
+    await until(async () => (await SBTHotelSearchLate.countDocuments({ searchId: first.body.SearchId, kind: "end" })) === 1);
+
+    const rows = await SBTHotelSearchLate.find({ searchId: first.body.SearchId }).sort({ seq: 1 }).lean();
+    expect(rows.map((r) => r.kind)).toEqual(["start", "batch", "end"]);
+    expect(rows.every((r) => r.userId === USER.id)).toBe(true);
+    const stored = JSON.stringify(rows[1].hotels);
+    for (const k of ['"TotalFare"', '"NetAmount"', '"_marginPercent"', '"RecommendedSellingRate"', '"AgentCommission"']) {
+      expect(stored).not.toContain(k);
+    }
+    const ttl = (await SBTHotelSearchLate.collection.indexes()).find((i) => i.key?.createdAt === 1);
+    expect(ttl?.expireAfterSeconds).toBe(600);
+
+    // Writes: start + one per late group + end. Reads: one per /search/more poll.
+    const mine = (c: any[]) => (c[0] as any)?.searchId === first.body.SearchId;
+    expect(creates.mock.calls.filter(mine)).toHaveLength(3);
+    const reads = finds.mock.calls.filter(mine).length;
+    expect(reads).toBeGreaterThanOrEqual(calls);
+    expect(reads).toBeLessThanOrEqual(calls * 7);
+    creates.mockRestore();
+    finds.mockRestore();
+  });
+
+  it("rows written by ANOTHER instance are served here; the Cursor makes repeats safe", async () => {
+    const searchId = "from-another-instance";
+    const hotel = (code: string) => ({ HotelCode: code, Rooms: [{ BookingCode: `${code}!TB!1`, _displayTotalFare: 1100 }] });
+    await SBTHotelSearchLate.create([
+      { searchId, seq: 0, kind: "start", userId: USER.id },
+      { searchId, seq: 1, kind: "batch", userId: USER.id, hotels: [hotel("X1"), hotel("X2")] },
+    ]);
+    const a = (await post("/search/more", { SearchId: searchId, Cursor: 0 })).body;
+    expect(a).toMatchObject({ Cursor: 1, moreComing: true });
+    expect(a.Hotels.map((h: any) => h.HotelCode)).toEqual(["X1", "X2"]);
+    // The same Cursor again (a retried request) gives the same hotels, no more.
+    const again = (await post("/search/more", { SearchId: searchId, Cursor: 0 })).body;
+    expect(again.Hotels).toHaveLength(2);
+
+    await SBTHotelSearchLate.create([
+      { searchId, seq: 2, kind: "batch", userId: USER.id, hotels: [hotel("X3")] },
+      { searchId, seq: 3, kind: "end", userId: USER.id },
+    ]);
+    const b = (await post("/search/more", { SearchId: searchId, Cursor: 1 })).body;
+    expect(b).toMatchObject({ Cursor: 3, moreComing: false });
+    expect(b.Hotels.map((h: any) => h.HotelCode)).toEqual(["X3"]);
+  });
+
+  it("rows gone (expired / deleted) mid-search: nothing more, quietly", async () => {
+    plan = (b) => (b === 1 ? 1500 : "ok");
+    const first = await post("/search", searchInput(100));
+    expect(first.body.moreComing).toBe(true);
+    await SBTHotelSearchLate.deleteMany({ searchId: first.body.SearchId });
+    const r = await post("/search/more", { SearchId: first.body.SearchId, Cursor: 0 });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ Hotels: [], moreComing: false });
+  });
+
+  it("the pricing instance went away (no end row): done once the search is 60 s old", async () => {
+    const searchId = "abandoned";
+    const old = new Date(Date.now() - 61_000);
+    await SBTHotelSearchLate.create([
+      { searchId, seq: 0, kind: "start", userId: USER.id, createdAt: old },
+      { searchId, seq: 1, kind: "batch", userId: USER.id, hotels: [{ HotelCode: "Z1", Rooms: [] }], createdAt: old },
+    ]);
+    const t0 = Date.now();
+    const r = (await post("/search/more", { SearchId: searchId, Cursor: 0 })).body;
+    expect(r).toMatchObject({ Cursor: 1, moreComing: false });
+    expect(r.Hotels).toHaveLength(1);
+    expect(Date.now() - t0).toBeLessThan(1500);
+  });
+
+  it("Mongo refuses the start row: the first page still comes back, with no 'more coming'", async () => {
+    const real = SBTHotelSearchLate.create.bind(SBTHotelSearchLate);
+    const spy = vi.spyOn(SBTHotelSearchLate, "create").mockImplementation(((doc: any, ...rest: any[]) =>
+      doc?.kind === "start" ? Promise.reject(new Error("db down")) : (real as any)(doc, ...rest)) as any);
+    plan = (b) => (b === 7 ? 250 : "ok");
+    const first = await post("/search", searchInput(400));
+    expect(first.status).toBe(200);
+    expect(first.body.Hotels).toHaveLength(350);
+    expect(first.body.moreComing).toBe(false);
+    spy.mockRestore();
   });
 });
