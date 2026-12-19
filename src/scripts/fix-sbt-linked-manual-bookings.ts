@@ -11,6 +11,8 @@
 //   - cost = what we owe TBO (TBO_NET) where the net is believable.
 // Invoiced bookings only get the label; the rest is listed for Finance.
 // Never guesses a client: a workspace without a safe link is listed, not moved.
+// Never touches a booking whose client was changed by hand (clientMoves —
+// planLinkCorrection's CLIENT_CHANGED_BY_HAND; re-checked at apply time).
 //
 // DRY RUN by default: every driver write is blocked for the whole run.
 //
@@ -74,6 +76,8 @@ export async function applyOne(row: PlannedRow, now = new Date()): Promise<boole
   const { plan } = row;
   const mb: any = await ManualBooking.findById(row.mbId);
   if (!mb) return false;
+  // Changed by hand since the plan was made: leave it (see planLinkCorrection).
+  if (Array.isArray(mb.clientMoves) && mb.clientMoves.length) return false;
   if (plan.client && String(mb.workspaceId) !== plan.client.from) return false;
   if (plan.close && mb.status === "CANCELLED") return false;
 

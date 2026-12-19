@@ -14,9 +14,18 @@
  *                   so both readings agree; checking both is belt and braces.
  *                   There is no proforma for manual bookings, and a DRAFT
  *                   invoice already claims the booking, so it counts as live.
- *  - LINKED_REQUEST booked for an approval request (sourceBookingId), incl.
- *                   partner lead cases: the client is the request's company.
- *  - SBT_LINKED     a linked SBT booking: the client is the SBT workspace.
+ *  - SBT_LINKED     linked to an SBT booking the CLIENT made (sbtLink.bookerKind
+ *                   "CLIENT"): its client is that SBT workspace's company.
+ *                   Since 2026-12-19 NOT for one Plumtrips staff booked
+ *                   ("HOUSE_STAFF"): those land on the House customer because
+ *                   the SBT flow has no "booked for" yet, and Ops set the real
+ *                   client here. No bookerKind (older rows): locked only when
+ *                   the booking's client is not the House customer.
+ *                   Checked BEFORE sourceBookingId: on an SBT-linked booking
+ *                   that field holds the SBT booking's id, not a request.
+ *  - LINKED_REQUEST booked for an approval request (sourceBookingId on a
+ *                   booking with no SBT link), incl. partner lead cases: the
+ *                   client is the request's company.
  *  - PAYMENT_LINKS  a payment link for it that is not cancelled (open, partly
  *                   paid or paid): it was raised on the old client.
  *  - HOUSE_ONLY     the caller isn't Plumtrips staff or a SuperAdmin.
@@ -27,6 +36,7 @@
 import mongoose from "mongoose";
 import Invoice from "../models/Invoice.js";
 import PaymentRequest from "../models/PaymentRequest.js";
+import { HOUSE_CUSTOMER_ID } from "../utils/bookingAccess.js";
 
 export type ClientLockReason = "INVOICED" | "LINKED_REQUEST" | "SBT_LINKED" | "PAYMENT_LINKS" | "HOUSE_ONLY";
 
@@ -37,7 +47,7 @@ export type ClientLock =
 const MESSAGES: Record<ClientLockReason, string> = {
   INVOICED: "The client can't be changed: an invoice has been generated for this booking. Cancel the invoice (or cancel it for reissue) first.",
   LINKED_REQUEST: "The client can't be changed: this booking was made for an approval request, so the client is the request's company.",
-  SBT_LINKED: "The client can't be changed: this booking is linked to an SBT booking.",
+  SBT_LINKED: "The client can't be changed: this booking is linked to an SBT booking the client made, so its client comes from SBT.",
   PAYMENT_LINKS: "The client can't be changed while a payment link for this booking is open or paid. Cancel the link first.",
   HOUSE_ONLY: "Only Plumtrips staff can change a booking's client.",
 };
@@ -66,13 +76,27 @@ export async function liveInvoiceFor(booking: any): Promise<{ invoiceNo?: string
   return null;
 }
 
+/** Does an SBT link fix this booking's client? CLIENT-booked: yes. Booked by
+ *  Plumtrips staff: no (Ops set the real customer). bookerKind missing or
+ *  unknown: only when the client is already a real customer, not House. */
+export function sbtLinkLocksClient(booking: any): boolean {
+  const kind = booking?.sbtLink?.bookerKind;
+  if (kind === "CLIENT") return true;
+  if (kind === "HOUSE_STAFF") return false;
+  const ws = booking?.workspaceId;
+  return String(ws?._id ?? ws ?? "") !== HOUSE_CUSTOMER_ID;
+}
+
 /** Why this booking's client can't change, or { locked: false }.
  *  `canChangeClient` = the caller is HOUSE staff or a SuperAdmin. */
 export async function clientLockFor(booking: any, canChangeClient: boolean): Promise<ClientLock> {
   const inv = await liveInvoiceFor(booking);
   if (inv) return locked("INVOICED", inv.invoiceNo ? { invoiceNo: inv.invoiceNo } : {});
-  if (booking?.sourceBookingId) return locked("LINKED_REQUEST");
-  if (booking?.sbtLink) return locked("SBT_LINKED");
+  if (booking?.sbtLink) {
+    if (sbtLinkLocksClient(booking)) return locked("SBT_LINKED");
+  } else if (booking?.sourceBookingId) {
+    return locked("LINKED_REQUEST");
+  }
   if (booking?._id) {
     const links = await PaymentRequest.countDocuments({ bookingIds: booking._id, status: { $ne: "CANCELLED" } });
     if (links) return locked("PAYMENT_LINKS");

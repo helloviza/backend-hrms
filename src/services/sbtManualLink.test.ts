@@ -752,6 +752,27 @@ describe("planLinkCorrection + the correction script", () => {
     expect(svc.correctionHasChanges(again[0].plan)).toBe(false);
   });
 
+  it("never touches a booking whose client Ops changed by hand (clientMoves), at plan or apply time", async () => {
+    const script = await import("../scripts/fix-sbt-linked-manual-bookings.js");
+    const { sbt } = await oldHouseRow();
+    const realClient = new mongoose.Types.ObjectId();
+    // A plan made BEFORE the hand change (would move it to House).
+    const [stale] = await script.planAll();
+    expect(stale.plan.client?.to).toBe(String(HOUSE_CUST));
+    // Ops set the real customer in the Manual Booking form.
+    await col("manualbookings").updateOne({ "sbtLink.bookingId": sbt._id }, {
+      $set: { workspaceId: realClient },
+      $push: { clientMoves: { at: new Date(), by: new mongoose.Types.ObjectId(), from: HOUSE_CUST, to: realClient, toName: "Real Client Ltd" } } as any,
+    });
+    const [row] = await script.planAll();
+    expect(row.plan).toEqual({ blocked: [svc.CLIENT_CHANGED_BY_HAND] });
+    expect(svc.correctionHasChanges(row.plan)).toBe(false);
+    // Applying the stale plan is refused too.
+    expect(await script.applyOne(stale)).toBe(false);
+    const mb: any = await ManualBooking.findOne({ "sbtLink.bookingId": sbt._id }).lean();
+    expect(String(mb.workspaceId)).toBe(String(realClient));
+  });
+
   it("known actuals replace the SBT booking's estimate figures, and the sync never overwrites them", async () => {
     const script = await import("../scripts/fix-sbt-linked-manual-bookings.js");
     // MB-2612-0314: the wallet got the whole fare back; SBT still holds the ₹3,000 estimate.

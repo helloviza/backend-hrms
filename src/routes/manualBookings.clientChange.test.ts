@@ -168,15 +168,84 @@ describe("GET /:id — client name and lock", () => {
     await col("manualbookings").updateOne({ _id: oid(a) }, { $set: { sourceBookingId: new mongoose.Types.ObjectId() } });
     expect((await getOne(a)).body.booking.clientLock).toMatchObject({ locked: true, reason: "LINKED_REQUEST" });
 
-    const b = await newBooking();
-    await col("manualbookings").updateOne({ _id: oid(b) }, { $set: { sbtLink: { model: "SBTBooking", bookingId: new mongoose.Types.ObjectId() } } });
-    expect((await getOne(b)).body.booking.clientLock).toMatchObject({ locked: true, reason: "SBT_LINKED" });
-
     const c = await newBooking();
     await col("paymentrequests").insertOne({ subject: "BOOKING", subjectId: oid(c), bookingIds: [oid(c)], status: "OPEN" });
     expect((await getOne(c)).body.booking.clientLock).toMatchObject({ locked: true, reason: "PAYMENT_LINKS" });
     await col("paymentrequests").updateMany({}, { $set: { status: "CANCELLED" } });
     expect((await getOne(c)).body.booking.clientLock).toEqual({ locked: false });
+  });
+});
+
+// SBT-linked bookings (2026-12-19 narrowing). Shaped as services/sbtManualLink.ts
+// links them: sourceBookingId = the SBT booking's id, sbtLink.bookerKind set,
+// a staff booking on the House customer.
+describe("SBT-linked bookings — only the client's own SBT bookings lock the client", () => {
+  async function sbtLinked(bookerKind: "CLIENT" | "HOUSE_STAFF" | null, workspaceId: string) {
+    const id = await newBooking();
+    const sbtId = new mongoose.Types.ObjectId();
+    await col("manualbookings").updateOne({ _id: oid(id) }, {
+      $set: {
+        workspaceId: oid(workspaceId), source: "SBT_AUTO", sourceBookingId: sbtId, status: "CONFIRMED",
+        sbtLink: {
+          model: "SBTBooking", bookingId: sbtId, createdVia: "AUTO", pricingBasis: "MARGIN_RECORD", sbtStatus: "CONFIRMED",
+          ...(bookerKind ? { bookerKind } : {}),
+        },
+      },
+    });
+    return id;
+  }
+
+  it("staff-booked (HOUSE_STAFF), not invoiced: editable, and staff can set the real customer", async () => {
+    const id = await sbtLinked("HOUSE_STAFF", HOUSE_CUSTOMER_ID);
+    const r = await getOne(id);
+    expect(r.body.booking.clientName).toBe("Plumtrips (House)");
+    expect(r.body.booking.clientLock).toEqual({ locked: false });
+    const moved = await put(id, { workspaceId: CLIENT_B });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    const doc = await row(id);
+    expect(String(doc.workspaceId)).toBe(CLIENT_B);
+    expect(doc.clientMoves[0]).toMatchObject({ fromName: "Plumtrips (House)", toName: "Beta Industries Ltd" });
+    expect(doc.sbtLink.bookerKind).toBe("HOUSE_STAFF");
+    // Still a staff booking after the move: Ops can correct it again.
+    expect((await getOne(id)).body.booking.clientLock).toEqual({ locked: false });
+  });
+
+  it("client-booked (CLIENT): locked as SBT_LINKED with the SBT message, not the approval-request one", async () => {
+    const id = await sbtLinked("CLIENT", CLIENT_A);
+    const lock = (await getOne(id)).body.booking.clientLock;
+    expect(lock).toMatchObject({ locked: true, reason: "SBT_LINKED" });
+    expect(lock.message).toContain("linked to an SBT booking");
+    expect(lock.message).not.toContain("approval request");
+    const r = await put(id, { workspaceId: CLIENT_B });
+    expect([r.status, r.body.code, r.body.reason]).toEqual([400, "CLIENT_LOCKED", "SBT_LINKED"]);
+    expect(String((await row(id)).workspaceId)).toBe(CLIENT_A);
+  });
+
+  it("staff-booked with a live invoice: still locked (INVOICED guard unchanged)", async () => {
+    const id = await sbtLinked("HOUSE_STAFF", HOUSE_CUSTOMER_ID);
+    const invId = await invoiceIt(id);
+    expect((await getOne(id)).body.booking.clientLock).toMatchObject({ locked: true, reason: "INVOICED" });
+    await col("manualbookings").updateOne({ _id: oid(id) }, { $set: { status: "CONFIRMED" } }); // invoice still live
+    const r = await put(id, { workspaceId: CLIENT_B });
+    expect([r.status, r.body.reason]).toEqual([400, "INVOICED"]);
+    await cancelInvoice(id, invId);
+    expect((await getOne(id)).body.booking.clientLock).toEqual({ locked: false });
+  });
+
+  it("staff-booked with an open payment link, or seen by a tenant: still locked", async () => {
+    const id = await sbtLinked("HOUSE_STAFF", HOUSE_CUSTOMER_ID);
+    await col("paymentrequests").insertOne({ subject: "BOOKING", subjectId: oid(id), bookingIds: [oid(id)], status: "PAID" });
+    expect((await getOne(id)).body.booking.clientLock).toMatchObject({ locked: true, reason: "PAYMENT_LINKS" });
+    // (a tenant can't read a House booking at all, so: one moved to its company)
+    const other = await sbtLinked("HOUSE_STAFF", CLIENT_A);
+    expect((await getOne(other, TENANT_A)).body.booking.clientLock).toMatchObject({ locked: true, reason: "HOUSE_ONLY" });
+  });
+
+  it("no bookerKind (older rows): editable on House, locked on a real customer", async () => {
+    const onHouse = await sbtLinked(null, HOUSE_CUSTOMER_ID);
+    expect((await getOne(onHouse)).body.booking.clientLock).toEqual({ locked: false });
+    const onClient = await sbtLinked(null, CLIENT_A);
+    expect((await getOne(onClient)).body.booking.clientLock).toMatchObject({ locked: true, reason: "SBT_LINKED" });
   });
 });
 

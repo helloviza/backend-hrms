@@ -710,9 +710,16 @@ export interface LinkCorrection {
  * What a linked booking needs to match today's rules. Pure: the caller looks
  * up the client (clientFor) and whether it is invoiced. An invoiced booking
  * only gets its label; client, status and price are Finance's call.
+ *
+ * A booking whose client was changed by hand (any clientMoves entry — the
+ * Manual Booking form or POST /:id/move-client) is left alone entirely
+ * (2026-12-19): clientFor would put a staff booking back on House, undoing
+ * the customer Ops chose (scripts/fix-sbt-linked-manual-bookings.ts).
  */
+export const CLIENT_CHANGED_BY_HAND = "CLIENT CHANGED BY HAND: left alone (it has a client move on record)";
 export function planLinkCorrection(input: { mb: AnyObj; sbt: AnyObj; client: ClientResolution; invoiced: boolean }): LinkCorrection {
   const { mb, sbt, client, invoiced } = input;
+  if (Array.isArray(mb.clientMoves) && mb.clientMoves.length) return { blocked: [CLIENT_CHANGED_BY_HAND] };
   const out: LinkCorrection = { blocked: [] };
   if (!client.ok) {
     out.blocked.push(`${client.reason}: ${client.error}`);
