@@ -1242,6 +1242,94 @@ router.post("/search/more", requireSBT, requireHotelAccess, async (req: any, res
   }
 });
 
+// ─── PreBook reply checks ────────────────────────────────────────────────────
+// A PreBook is only a success when TBO says so AND gives a room with a price:
+// TBO can answer HTTP 200 with Status {Code: 500, "Unexpected Error"} and no
+// HotelResult (dry run 2026-12-20), which used to become a 200 with a ₹0 quote.
+
+/** Customer wording for any PreBook that did not confirm a price. */
+export const PREBOOK_FAILED_MESSAGE = "We couldn't confirm this room's price right now";
+/** One TBO PreBook call's time limit (TBO answers in ~1.5–3 s). */
+const PREBOOK_CALL_TIMEOUT_MS = 30_000;
+/** Pause before the one automatic retry. */
+const PREBOOK_RETRY_DELAY_MS = (() => {
+  const n = Number(process.env.SBT_PREBOOK_RETRY_DELAY_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 500;
+})();
+
+type PrebookCall =
+  | { kind: "reply"; httpStatus: number; data: any }
+  | { kind: "transport"; reason: "timeout" | "network" | "unreadable"; httpStatus?: number; message: string };
+
+/** One TBO PreBook call; never throws. */
+async function callTboPrebook(payload: Record<string, unknown>, traceId: string): Promise<PrebookCall> {
+  const t0 = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), PREBOOK_CALL_TIMEOUT_MS);
+  try {
+    const r = await fetch(TBO_URLS.PREBOOK, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: hotelAuthHeader() },
+      body: JSON.stringify(payload),
+      signal: ac.signal,
+    });
+    const text = await r.text();
+    let d: any;
+    try {
+      d = JSON.parse(text);
+    } catch {
+      logTBOCall({ method: "HotelPreBook", traceId, request: payload, response: { httpStatus: r.status, unreadable: text.slice(0, 200) }, durationMs: Date.now() - t0 });
+      return { kind: "transport", reason: "unreadable", httpStatus: r.status, message: `HTTP ${r.status}, unreadable body` };
+    }
+    logTBOCall({ method: "HotelPreBook", traceId, request: payload, response: d, durationMs: Date.now() - t0 });
+    return { kind: "reply", httpStatus: r.status, data: d };
+  } catch (err: unknown) {
+    const aborted = ac.signal.aborted;
+    return { kind: "transport", reason: aborted ? "timeout" : "network", message: aborted ? `no answer in ${PREBOOK_CALL_TIMEOUT_MS} ms` : (err instanceof Error ? err.message : String(err)) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export type PrebookVerdict =
+  | { ok: true; hotel: any; room: any }
+  | { ok: false; retryable: boolean; reason: string; tboStatusCode: number | null; tboMessage: string };
+
+/**
+ * Is this PreBook a usable success? (Price changes are a success with new
+ * prices — compared later — so they are never retried.)
+ *   retryable: TBO 5xx (in the body or HTTP), timeout, network, unreadable body.
+ *   not retryable: any other non-success status (sold out, invalid…), no
+ *   hotel/room in the reply, no price.
+ */
+export function prebookVerdict(call: PrebookCall): PrebookVerdict {
+  if (call.kind === "transport") {
+    return { ok: false, retryable: true, reason: call.reason, tboStatusCode: call.httpStatus ?? null, tboMessage: call.message };
+  }
+  const d = call.data;
+  const code = d?.Status?.Code;
+  const statusCode = code === undefined || code === null || code === "" ? null : Number(code);
+  const tboMessage = String(
+    d?.Status?.Description || d?.Error?.ErrorMessage || d?.PreBookResult?.Error?.ErrorMessage || "",
+  ).slice(0, 300);
+  if (call.httpStatus >= 500) {
+    return { ok: false, retryable: true, reason: "tbo_http_5xx", tboStatusCode: call.httpStatus, tboMessage };
+  }
+  if (statusCode !== null && statusCode !== 200) {
+    return { ok: false, retryable: statusCode >= 500, reason: "tbo_status", tboStatusCode: statusCode, tboMessage };
+  }
+  const hotel = d?.HotelResult?.[0] || d?.PreBookResult?.HotelResult?.[0];
+  const room = hotel?.Rooms?.[0];
+  if (!hotel || !room) {
+    return { ok: false, retryable: false, reason: "no_room_in_reply", tboStatusCode: statusCode, tboMessage };
+  }
+  const price = Number(room.NetAmount ?? room.TotalFare);
+  if (!Number.isFinite(price) || price <= 0) {
+    return { ok: false, retryable: false, reason: "no_price_in_reply", tboStatusCode: statusCode, tboMessage };
+  }
+  return { ok: true, hotel, room };
+}
+
 // ─── 3. POST /prebook ────────────────────────────────────────────────────────
 
 router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
@@ -1270,23 +1358,31 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
     // PreBook uses Basic Auth (tokenId ignored in fn body) but TBO can still return ErrorCode=6.
     // PREBOOK-011: PaymentMode="Limit" added defensively — matches spec sample (SQ-01).
     const tboPayload = { BookingCode, PaymentMode: "Limit" };
-    const t0 = Date.now();
-    const data = await withTBOSessionRetry(
-      async (_tokenId) => {
-        const res = await fetch(
-          TBO_URLS.PREBOOK,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: hotelAuthHeader() },
-            body: JSON.stringify(tboPayload),
-          }
-        );
-        const d = (await res.json()) as any;
-        logTBOCall({ method: "HotelPreBook", traceId: BookingCode.split("!TB!")[2] || "hotel-prebook", request: tboPayload, response: d, durationMs: Date.now() - t0 });
-        return d;
-      },
-      (r: any) => r?.Error?.ErrorCode === 6 || r?.ResponseStatus === 4,
-    );
+    const prebookTraceId = BookingCode.split("!TB!")[2] || "hotel-prebook";
+    // One automatic retry on a TBO 5xx / timeout / network blip (the dry run's
+    // "Unexpected Error" went through at once on retry). Never on a sold-out,
+    // invalid or price-changed reply.
+    let call: PrebookCall = { kind: "transport", reason: "network", message: "not called" };
+    let verdict: PrebookVerdict | null = null;
+    let attempts = 0;
+    for (; attempts < 2; ) {
+      attempts++;
+      await withTBOSessionRetry(
+        async (_tokenId) => {
+          call = await callTboPrebook(tboPayload, prebookTraceId);
+          return call.kind === "reply" ? call.data : null;
+        },
+        (r: any) => r?.Error?.ErrorCode === 6 || r?.ResponseStatus === 4,
+      );
+      const v = prebookVerdict(call);
+      verdict = v;
+      if (v.ok === true || !v.retryable || attempts >= 2) break;
+      sbtLogger.warn("[PREBOOK] TBO PreBook failed — retrying once", {
+        traceId: prebookTraceId, reason: v.reason, tboStatusCode: v.tboStatusCode, tboMessage: v.tboMessage,
+      });
+      await new Promise((r) => setTimeout(r, PREBOOK_RETRY_DELAY_MS));
+    }
+    const data: any = (call as PrebookCall).kind === "reply" ? (call as any).data : null;
 
     // CROSS-003: explicit handling for ResponseStatus 2/3/5 in PreBook flow.
     const prebookRS = data?.ResponseStatus ?? data?.PreBookResult?.ResponseStatus;
@@ -1305,8 +1401,19 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
       return res.status(502).json({ code: "TBO_INVALID_CREDENTIALS", error: "Authentication configuration error. Please contact support.", responseStatus: 5 });
     }
 
-    const prebookHotel = data?.HotelResult?.[0] || data?.PreBookResult?.HotelResult?.[0];
-    const room0 = prebookHotel?.Rooms?.[0];
+    if (!verdict || !verdict.ok) {
+      const v = verdict as Exclude<PrebookVerdict, { ok: true }> | null;
+      // TBO's status and message only — PreBook carries no guest data.
+      sbtLogger.warn("[PREBOOK] TBO PreBook failed — no price confirmed", {
+        traceId: prebookTraceId, reason: v?.reason ?? "no_reply", tboStatusCode: v?.tboStatusCode ?? null,
+        tboMessage: v?.tboMessage ?? "", attempts, retryable: v?.retryable ?? true,
+      });
+      return res.status(502).json({ code: "PREBOOK_FAILED", error: PREBOOK_FAILED_MESSAGE, retryable: v?.retryable ?? true });
+    }
+    if (attempts > 1) sbtLogger.info("[PREBOOK] TBO PreBook succeeded on retry", { traceId: prebookTraceId });
+
+    const prebookHotel = verdict.hotel;
+    const room0 = verdict.room;
 
     const netAmount = room0?.NetAmount ?? room0?.TotalFare ?? 0;
     const prebookTotalFare = room0?.TotalFare ?? netAmount;
@@ -1342,6 +1449,13 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
       prebookMarginPct,
       recommendedSellingRate,
     );
+
+    if (!(Number.isFinite(displayTotalFare) && displayTotalFare > 0)) {
+      sbtLogger.warn("[PREBOOK] TBO PreBook failed — no price confirmed", {
+        traceId: prebookTraceId, reason: "selling_price_not_positive", tboStatusCode: 200, tboMessage: "", attempts, retryable: false,
+      });
+      return res.status(502).json({ code: "PREBOOK_FAILED", error: PREBOOK_FAILED_MESSAGE, retryable: false });
+    }
 
     // Price change: the browser sends the SELLING total it showed (search
     // _displayTotalFare); compare it with the same selling computation now.

@@ -1,6 +1,6 @@
 // The Summary's dates must be the PDF's dates: compare voucherDisplayDates
 // with the adapter's own output on the same records.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { voucherDisplayDates } from "./voucherDisplayDates.js";
 import { adapterInput, adaptFlight, adaptHotel } from "./voucherAdapter.js";
 import { generateHotelVoucherHTML } from "@plumtrips/shared/voucher-templates/hotelVoucherGenerator";
@@ -96,6 +96,10 @@ describe("the Summary's cancellation lines are the PDF's (item 6)", () => {
   }
 
   it("a deadline printed without a year is marked", () => {
+    // Read before the deadline: a free window already over prints Non-refundable (hotel follow-ups 2026-12-20).
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-01T06:00:00Z"));
+    try {
     const shown: any = voucherDisplayDates({
       docType: "hotel",
       createdAt,
@@ -103,5 +107,8 @@ describe("the Summary's cancellation lines are the PDF's (item 6)", () => {
     });
     expect(shown.cancellation.deadlineYearAssumed).toBe(true);
     expect(shown.cancellation.lines[0].text).toBe("Free cancellation before 13 Oct 2026");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
