@@ -54,6 +54,7 @@ afterAll(async () => {
 
 let fetchSpy: ReturnType<typeof vi.fn>;
 beforeEach(async () => {
+  area.clearAreaCityCache();
   await Promise.all([
     col("tbohoteldetails").deleteMany({}), col("tbohotelareas").deleteMany({}),
     col("tbohoteldetailscities").deleteMany({}), col("tbocities").deleteMany({}),
@@ -450,5 +451,136 @@ describe("area lookup among many areas (prod 2026-12-19)", () => {
     expect((await area.localAreas("andheri east")).map((a) => a.name)).toEqual(["Andheri East"]);
     expect((await area.localAreas("andheri")).map((a) => a.name)).toEqual(["Andheri East"]);
     expect((await area.localAreas("andhery east")).map((a) => a.name)).toEqual(["Andheri East"]); // typo path too
+  });
+});
+
+describe("words never an area alone (FU-1)", () => {
+  it("Gandhi, Naka, Saki, Compound, Airport, Vaddo / Waddo are not areas on their own", () => {
+    const p = area.areaPhrases("Gandhi, Naka, Saki, Compound, Airport, Vaddo, Waddo", new Set(), [["mumbai"]]);
+    expect(p).toEqual([]);
+    expect(area.areaPhrases("Airport Mumbai", new Set(), [["mumbai"]])).toEqual([]); // "<word> <city>" = the word alone
+  });
+
+  it("longer names with them still count: Saki Naka, Gandhi Nagar, Airport Road, Bouta Waddo, Mahatma Gandhi", () => {
+    const p = area.areaPhrases("Saki Naka, Gandhi Nagar, Airport Road, Bouta Waddo, Mahatma Gandhi", new Set(), []);
+    for (const n of ["saki naka", "gandhi nagar", "airport road", "bouta waddo", "mahatma gandhi"]) expect(p).toContain(n);
+    for (const n of ["saki", "naka", "gandhi", "airport", "waddo"]) expect(p).not.toContain(n);
+  });
+
+  it("deriveAreas: hotels near the airport give 'Airport Road', never 'Airport'", () => {
+    const hs = [0, 1, 2].map((i) => at(`A${i}`, "Bengaluru", "Near Airport, Airport Road", 13.19 + i * 0.001, 77.70));
+    const a = area.deriveAreas(hs as any, "Bengaluru/Bangalore, Karnataka", "India").map((x) => x.searchName);
+    expect(a).toContain("airport road");
+    expect(a).not.toContain("airport");
+  });
+});
+
+describe("another city's name is not an area (FU-3)", () => {
+  const mumbai = [["mumbai"], ["bombay"]];
+  it("'Mumbai' / 'Mumbai Maharashtra' under another city are dropped; roads and gates named after a city stay", () => {
+    const p = area.areaPhrases("Mumbai, Mumbai Maharashtra, Mumbai Goa Highway, Inside Delhi Gate, Jaipur Road", new Set(), [["mahad"]], [
+      ...mumbai, ["new", "delhi"], ["delhi"], ["jaipur"],
+    ]);
+    expect(p).not.toContain("mumbai");
+    expect(p).not.toContain("mumbai maharashtra");
+    expect(p).toContain("mumbai goa highway");
+    expect(p).toContain("inside delhi gate");
+    expect(p).toContain("jaipur road");
+  });
+
+  it("the city's own name is its own: 'Vashi Navi Mumbai' under Navi Mumbai, 'Mumbai Central' under Mumbai", () => {
+    const navi = area.areaPhrases("Sector 17, Vashi Navi Mumbai", new Set(), [["navi", "mumbai"]], mumbai);
+    expect(navi).toContain("vashi");
+    expect(navi).toContain("vashi navi mumbai");
+    const hs = [0, 1, 2].map((i) => at(`M${i}`, "Mumbai", "Mumbai Central", 18.97 + i * 0.001, 72.82, "144306"));
+    // its own TBO name among the foreign names is ignored
+    const a = area.deriveAreas(hs as any, "Mumbai/Bombay, Maharashtra", "India", [], ["Mumbai/Bombay,   Maharashtra"]).map((x) => x.searchName);
+    expect(a).toContain("mumbai central");
+  });
+
+  it("rebuild: only big cities (1,000+ hotels) of the same country count; Calangute under Goa and Goa Gajah in Bali stay", async () => {
+    const three = (code: string, city: string, address: string, lat: number, lng: number, cc = "IN", country = "India") =>
+      [0, 1, 2].map((i) => ({ ...at(`${code}-${address}-${i}`, city, address, lat + i * 0.001, lng, code), countryCode: cc, countryName: country }));
+    await col("tbohoteldetails").insertMany([
+      ...three("103781", "Mahad", "Mumbai Goa Road, Mumbai", 18.08, 73.42),
+      ...three("103781", "Mahad", "Kranti Nagar", 18.081, 73.421),
+      ...three("119805", "Goa", "Calangute", 15.54, 73.76),
+      ...three("119805", "Goa", "Goa Velha", 15.44, 73.88),
+      ...three("900100", "Bali", "Goa Gajah", -8.523, 115.287, "ID", "Indonesia"),
+    ]);
+    await col("tbohoteldetailscities").insertMany([
+      { cityCode: "144306", cityName: "Mumbai/Bombay,   Maharashtra", countryCode: "IN", status: "done", storedCount: 2757 },
+      { cityCode: "103781", cityName: "Mahad,   Maharashtra", countryCode: "IN", status: "done", storedCount: 7 },
+      { cityCode: "119805", cityName: "Goa,   Goa", countryCode: "IN", status: "done", storedCount: 2367 },
+      { cityCode: "112868", cityName: "Calangute,   Goa", countryCode: "IN", status: "done", storedCount: 909 },
+      { cityCode: "900100", cityName: "Bali", countryCode: "ID", status: "done", storedCount: 5000 },
+    ]);
+    for (const c of ["103781", "119805", "900100"]) await area.rebuildAreasForCity(c);
+    const names = async (cityCode: string) => (await col("tbohotelareas").find({ cityCode }).toArray()).map((r: any) => r.searchName).sort();
+    const mahad = await names("103781");
+    expect(mahad).not.toContain("mumbai");
+    expect(mahad).toContain("mumbai goa road");
+    expect(mahad).toContain("kranti nagar");
+    expect(await names("119805")).toContain("calangute"); // Calangute has 909 hotels: not a big city
+    expect(await names("119805")).toContain("goa velha"); // its own name
+    expect(await names("900100")).toContain("goa gajah"); // Goa is in another country
+  });
+});
+
+describe("'<area> <city>' queries (FU-2)", () => {
+  const row = (cityCode: string, cityName: string, name: string, hotelCount: number, lat: number, lng: number) => ({
+    key: `${cityCode}|${name.toLowerCase()}`, name, searchName: name.toLowerCase(), words: name.toLowerCase().split(" "), cityCode, cityName,
+    countryCode: "IN", hotelCount, location: { type: "Point", coordinates: [lng, lat] }, radiusKm: 2, builtAt: new Date(),
+  });
+  beforeEach(async () => {
+    await col("tbohoteldetailscities").insertMany([
+      { cityCode: "111124", cityName: "Bengaluru/Bangalore,   Karnataka", countryCode: "IN", status: "done" },
+      { cityCode: "119805", cityName: "Goa,   Goa", countryCode: "IN", status: "done" },
+      { cityCode: "112868", cityName: "Calangute,   Goa", countryCode: "IN", status: "done" },
+      { cityCode: "144306", cityName: "Mumbai/Bombay,   Maharashtra", countryCode: "IN", status: "done" },
+      { cityCode: "128734", cityName: "Navi Mumbai,   Maharashtra", countryCode: "IN", status: "done" },
+      { cityCode: "200001", cityName: "London", countryCode: "GB", status: "done" },
+      { cityCode: "200002", cityName: "East London", countryCode: "ZA", status: "pending" },
+    ]);
+    await col("tbohotelareas").insertMany([
+      row("119805", "Goa", "Baga", 61, 15.555, 73.75),
+      row("112868", "Calangute", "Baga", 72, 15.556, 73.752),
+      row("111124", "Bengaluru", "Koramangala", 138, 12.935, 77.624),
+      row("144306", "Mumbai", "Andheri East", 285, 19.115, 72.87),
+      row("144306", "Mumbai", "Mumbai Central", 10, 18.97, 72.82),
+      row("144306", "Mumbai", "Central Avenue", 4, 19.06, 72.83),
+      row("128734", "Navi Mumbai", "Vashi", 40, 19.07, 73.0),
+      row("200001", "London", "East Ham", 5, 51.53, 0.05),
+    ]);
+    setSwitch("true");
+  });
+
+  it("'baga goa' → Baga in Goa only; 'koramangala bangalore', 'andheri east mumbai' → the area", async () => {
+    expect((await area.localAreas("baga goa")).map((a) => `${a.name}/${a.cityName}`)).toEqual(["Baga/Goa"]);
+    expect((await area.localAreas("koramangala bangalore")).map((a) => a.name)).toEqual(["Koramangala"]);
+    expect((await area.localAreas("koramangala bengaluru")).map((a) => a.name)).toEqual(["Koramangala"]);
+    expect((await area.localAreas("andheri east mumbai")).map((a) => a.name)).toEqual(["Andheri East"]);
+    expect((await area.localAreas("bombay andheri east")).map((a) => a.name)).toEqual(["Andheri East"]); // city first
+    expect((await area.localAreas("vashi navi mumbai")).map((a) => a.name)).toEqual(["Vashi"]); // longest city name
+    expect((await area.localAreas("koramangla bangalore")).map((a) => a.name)).toEqual(["Koramangala"]); // typo too
+  });
+
+  it("'mumbai central': the area named so first, then the city's other matches", async () => {
+    expect((await area.localAreas("mumbai central")).map((a) => a.name)).toEqual(["Mumbai Central", "Central Avenue"]);
+  });
+
+  it("a city name alone is never split; a query with no city works as before", async () => {
+    for (const q of ["mumbai", "navi mumbai", "goa", "east london", "bangalore"]) expect(await area.splitQueryCity(q)).toBeNull();
+    expect(await area.localAreas("east london")).toEqual([]); // not East Ham: East London is a city of its own
+    expect((await area.localAreas("mumbai")).map((a) => a.name)).toEqual(["Mumbai Central"]);
+    expect((await area.localAreas("baga")).map((a) => a.cityName)).toEqual(["Calangute", "Goa"]);
+    expect(await area.splitQueryCity("baga goa")).toEqual({ rest: "baga", codes: ["119805"] });
+    expect(await area.splitQueryCity("xy goa")).toBeNull(); // nothing usable left
+  });
+
+  it("switch off: '<area> <city>' gives no area either", async () => {
+    setSwitch(undefined);
+    expect(await area.areaSuggestions("baga goa", { hasLocalResult: false, demo: false })).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

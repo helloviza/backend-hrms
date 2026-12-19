@@ -33,7 +33,7 @@ import { imageUrlsOf } from "./tbo.hotel.details.service.js";
 import { TBOCity, TBOHotelMaster, normalizeSearch } from "../jobs/static-data-refresh.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import { HOTEL_INDEX_CITIES } from "../shared/cities.js";
-import { AREA_RULES_VERSION, rebuildAreasForCity } from "./hotelAreaSearch.js";
+import { AREA_RULES_VERSION, clearAreaCityCache, rebuildAreasForCity } from "./hotelAreaSearch.js";
 import {
   TBOHotelDetail,
   TBOHotelDetailsCity,
@@ -422,6 +422,7 @@ export async function rebuildStaleAreas(maxCities = 2000): Promise<AreasRebuildR
   let errorCount = 0;
   let rebuilt = 0;
   try {
+    clearAreaCityCache(); // big-city names as they are now
     const due: any[] = await (TBOHotelDetailsCity as any).find(AREAS_DUE, { cityCode: 1 }).limit(maxCities).lean();
     for (const c of due) {
       const ok = await buildAreas(c.cityCode, (m) => {

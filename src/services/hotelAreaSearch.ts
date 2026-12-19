@@ -29,8 +29,10 @@ import { TBOHotelArea, TBOHotelDetail, TBOHotelDetailsCity } from "../models/TBO
  * is due again (hotelDetailsSync catchUpAreas / rebuildStaleAreas).
  * 2 = short names ("HSR Layout", "MG Road"), TBO city label + aliases,
  *     no numbers, "<area> <city>" merged into "<area>".
+ * 3 = words never an area alone ("Gandhi", "Airport", "Vaddo"); no area
+ *     named after another big city of the country ("Mumbai" under Mahad).
  */
-export const AREA_RULES_VERSION = 2;
+export const AREA_RULES_VERSION = 3;
 
 export function hotelAreaSearchEnabled(): boolean {
   return String(process.env.SBT_HOTEL_AREA_SEARCH_ENABLED || "").trim().toLowerCase() === "true";
@@ -101,6 +103,16 @@ const KIND_WORDS = new Set([
   // a district of the city, not a place in it ("Mumbai Suburban")
   "suburban", "suburbs", "urban", "rural",
 ]);
+// Words that are part of many names but never an area on their own: "Gandhi"
+// (of "Gandhi Nagar", "Mahatma Gandhi Road"), "Saki" / "Naka" (of "Saki
+// Naka"), "Airport" (of "Airport Road"), Goa's "Vaddo" / "Waddo" (ward). A
+// longer name with them still counts.
+const NEVER_ALONE = new Set(["gandhi", "naka", "saki", "compound", "airport", "vaddo", "waddo"]);
+// A name with one of these is a road / gate named after a city, a real place:
+// "Jaipur Road", "Inside Delhi Gate", "Ahmedabad Highway".
+const ROUTE_WORDS = new Set([
+  "road", "rd", "marg", "highway", "bypass", "expressway", "gate", "darwaza", "street", "st", "avenue", "ave", "lane", "rue",
+]);
 // Words that join a longer name: an area never ends on one ("Sheikh Mohammed Bin").
 const CONNECTORS = new Set(["bin", "al", "el", "de", "la", "da", "di", "du", "le", "ki", "ka", "ke", "ul", "e", "y"]);
 /** Any digit: house numbers, "5th", pincodes ("560025") — never part of an area name. */
@@ -147,8 +159,13 @@ function aliasSpans(g: string[], aliases: string[][]): Array<[number, number]> {
  *    and merged into "Koramangala" by deriveAreas.
  * Short names count when joined to a kind of place: "HSR Layout", "JP Nagar",
  * "MG Road" (2+ letters); a single word needs 4.
+ *  - `foreign`: other big cities of the country. A phrase naming one ("Mumbai"
+ *    under Mahad, "Mumbai Maharashtra" under Navi Mumbai) is not an area of
+ *    this city, unless it is a road / gate ("Jaipur Road", "Delhi Gate"). A
+ *    foreign name inside the city's own name ("mumbai" of "Navi Mumbai") is
+ *    the city's own.
  */
-export function areaPhrases(address: string, exclude: Set<string>, aliases: string[][] = []): string[] {
+export function areaPhrases(address: string, exclude: Set<string>, aliases: string[][] = [], foreign: string[][] = []): string[] {
   const out = new Set<string>();
   for (const segment of String(address || "").split(/[,;()\-–|/]+/)) {
     // TBO glues words together ("FloorBangalore", "5th BlockJayanagar"): split camel humps.
@@ -172,6 +189,11 @@ export function areaPhrases(address: string, exclude: Set<string>, aliases: stri
           if (s === 0) nameWords = g.slice(e); // "Mumbai Central": the rest must name a place
           else nameWords = g.slice(0, s); // "Koramangala Bangalore": judged as "Koramangala"
         }
+        if (foreign.length && !g.some((w) => ROUTE_WORDS.has(w))) {
+          const inOwn = ([fs, fe]: [number, number]) => spans.some(([s, e]) => s <= fs && fe <= e);
+          if (aliasSpans(g, foreign).some((f) => !inOwn(f))) continue;
+        }
+        if (nameWords.length === 1 && NEVER_ALONE.has(nameWords[0])) continue;
 
         const meaningful = nameWords.filter((w) => !GENERIC.has(w) && !KIND_WORDS.has(w));
         if (!meaningful.length) continue;
@@ -234,14 +256,19 @@ export type DerivedArea = { searchName: string; name: string; hotelCount: number
  * Bangalore") is merged into "<area>" when that is the bigger name; when it
  * is not ("Navi Mumbai" vs "Navi") the longer name stays.
  * `cityName` may be TBO's ("Bengaluru/Bangalore, Karnataka"); `otherNames`
- * are more names the city's addresses use.
+ * are more names the city's addresses use; `foreignNames` the other big
+ * cities of its country (TBO names), whose names are not its areas.
  */
-export function deriveAreas(hotels: HotelForAreas[], cityName: string, countryName: string, otherNames: string[] = []): DerivedArea[] {
+export function deriveAreas(
+  hotels: HotelForAreas[], cityName: string, countryName: string, otherNames: string[] = [], foreignNames: string[] = [],
+): DerivedArea[] {
   const exclude = new Set(normalizeSearch(countryName).split(" ").filter((w) => w.length > 2));
   const aliases = cityAliases([cityName, ...otherNames]);
+  const own = new Set(aliases.map((a) => a.join(" ")));
+  const foreign = cityAliases(foreignNames).filter((a) => !own.has(a.join(" ")));
   const byPhrase = new Map<string, Set<number>>();
   hotels.forEach((h, i) => {
-    for (const p of areaPhrases(h.address || "", exclude, aliases)) {
+    for (const p of areaPhrases(h.address || "", exclude, aliases, foreign)) {
       let set = byPhrase.get(p);
       if (!set) byPhrase.set(p, (set = new Set()));
       set.add(i);
@@ -320,6 +347,88 @@ async function cityListName(cityCode: string): Promise<string> {
   return String(c?.name || "");
 }
 
+// ── Known cities (details queue) ────────────────────────────────────────────
+
+/** A city with this many stored hotels is "big": its name is never another city's area. */
+export const BIG_CITY_MIN_HOTELS = 1000;
+const CITY_CACHE_TTL_MS = 10 * 60 * 1000;
+type QueueCity = { cityCode: string; cityName: string; countryCode: string; status: string; storedCount: number };
+let queueCities: { at: number; rows: QueueCity[] } | null = null;
+let cityIndex: { at: number; anyCity: Set<string>; doneCodes: Map<string, Set<string>> } | null = null;
+
+/** Forget the cached city lists (tests; a cache lives 10 minutes otherwise). */
+export function clearAreaCityCache(): void {
+  queueCities = null;
+  cityIndex = null;
+}
+
+async function loadQueueCities(): Promise<QueueCity[]> {
+  if (queueCities && Date.now() - queueCities.at < CITY_CACHE_TTL_MS) return queueCities.rows;
+  const rows: any[] = await (TBOHotelDetailsCity as any)
+    .find({}, { cityCode: 1, cityName: 1, countryCode: 1, status: 1, storedCount: 1, _id: 0 })
+    .lean();
+  const mapped = rows.map((r) => ({
+    cityCode: String(r.cityCode || ""), cityName: String(r.cityName || ""), countryCode: String(r.countryCode || "").toUpperCase(),
+    status: String(r.status || ""), storedCount: Number(r.storedCount) || 0,
+  }));
+  queueCities = { at: Date.now(), rows: mapped };
+  return mapped;
+}
+
+/** TBO names of the country's big cities (downloaded, 1,000+ hotels), this one left out. */
+async function bigCityNames(countryCode: string, exceptCode: string): Promise<string[]> {
+  const cc = String(countryCode || "").toUpperCase();
+  if (!cc) return [];
+  return (await loadQueueCities())
+    .filter((c) => c.countryCode === cc && c.cityCode !== exceptCode && c.status === "done" && c.storedCount >= BIG_CITY_MIN_HOTELS)
+    .map((c) => c.cityName);
+}
+
+/**
+ * The query's city: every name of every queued city ("goa", "bangalore",
+ * "navi mumbai"), and which downloaded cities each name is.
+ */
+async function queryCityIndex() {
+  if (cityIndex && Date.now() - cityIndex.at < CITY_CACHE_TTL_MS) return cityIndex;
+  const anyCity = new Set<string>();
+  const doneCodes = new Map<string, Set<string>>();
+  for (const c of await loadQueueCities()) {
+    for (const part of cityNameParts(c.cityName)) {
+      const n = normalizeSearch(part);
+      if (n.replace(/ /g, "").length < 3) continue;
+      anyCity.add(n);
+      if (c.status !== "done") continue;
+      const s = doneCodes.get(n) ?? new Set<string>();
+      s.add(c.cityCode);
+      doneCodes.set(n, s);
+    }
+  }
+  cityIndex = { at: Date.now(), anyCity, doneCodes };
+  return cityIndex;
+}
+
+/**
+ * "baga goa" → { rest: "baga", codes: Goa's }; "mumbai central" → { rest:
+ * "central", codes: Mumbai's }. A city name at the end (checked first) or the
+ * start, up to 3 words. null when the whole text is a city name ("mumbai",
+ * "navi mumbai", "east london") or nothing would be left.
+ */
+export async function splitQueryCity(nq: string): Promise<{ rest: string; codes: string[] } | null> {
+  const words = nq.split(" ").filter(Boolean);
+  if (words.length < 2) return null;
+  const idx = await queryCityIndex();
+  if (idx.anyCity.has(words.join(" "))) return null;
+  for (let k = Math.min(3, words.length - 1); k >= 1; k--) {
+    for (const atEnd of [true, false]) {
+      const city = (atEnd ? words.slice(-k) : words.slice(0, k)).join(" ");
+      const rest = (atEnd ? words.slice(0, -k) : words.slice(k)).join(" ");
+      const codes = idx.doneCodes.get(city);
+      if (codes && rest.replace(/ /g, "").length >= AREA_MIN_CHARS) return { rest, codes: [...codes] };
+    }
+  }
+  return null;
+}
+
 /** Replace a city's rows in tbohotelareas from its stored hotels. Returns the count. */
 export async function rebuildAreasForCity(cityCode: string, now = new Date()): Promise<number> {
   const hotels: HotelForAreas[] = await (TBOHotelDetail as any)
@@ -338,7 +447,9 @@ export async function rebuildAreasForCity(cityCode: string, now = new Date()): P
   const usual = mostCommon(hotels.map((h) => h.cityName));
   const cityName = cityDisplayName(tboName) || cityDisplayName(usual);
   const countryCode = mostCommon(hotels.map((h) => String(h.countryCode || "").toUpperCase()));
-  const areas = deriveAreas(hotels, tboName || usual, mostCommon(hotels.map((h) => h.countryName)), [usual]);
+  const areas = deriveAreas(
+    hotels, tboName || usual, mostCommon(hotels.map((h) => h.countryName)), [usual], await bigCityNames(countryCode, cityCode),
+  );
   if (areas.length) {
     await area.bulkWrite(
       areas.map((a) => ({
@@ -410,9 +521,7 @@ function wordMatches(typed: string, word: string, fuzzy: boolean): boolean {
 export async function localAreas(q: string, priorityCode = "IN", limit = 5): Promise<AreaSuggestion[]> {
   const nq = normalizeSearch(q);
   if (nq.length < AREA_MIN_CHARS) return [];
-  const qWords = nq.split(" ");
-  const first = qWords[0];
-  const matching = (rows: any[], fuzzy: boolean) =>
+  const matching = (rows: any[], qWords: string[], fuzzy: boolean) =>
     rows.filter((r) => {
       const words: string[] = r.words ?? [];
       // every typed word matches some word of the area, in order
@@ -420,20 +529,42 @@ export async function localAreas(q: string, priorityCode = "IN", limit = 5): Pro
       for (const w of words) if (j < qWords.length && wordMatches(qWords[j], w, fuzzy)) j++;
       return j === qWords.length;
     });
-  const rowsFrom = (prefix: string): Promise<any[]> =>
+  const rowsFrom = (prefix: string, codes?: string[]): Promise<any[]> =>
     // $elemMatch: ONE word must be inside the range. Without it Mongo lets two
     // different words meet the two bounds, which nearly every area does, and
     // the 300-row limit then returns arbitrary areas (prod 2026-12-19).
-    (TBOHotelArea as any).find({ words: { $elemMatch: { $gte: prefix, $lt: `${prefix}￿` } } }).limit(300).lean();
+    (TBOHotelArea as any)
+      .find({ words: { $elemMatch: { $gte: prefix, $lt: `${prefix}￿` } }, ...(codes ? { cityCode: { $in: codes } } : {}) })
+      .limit(300)
+      .lean();
+  const exact = async (text: string, codes?: string[]) => {
+    const w = text.split(" ");
+    return matching(await rowsFrom(w[0], codes), w, false);
+  };
+  const fuzzy = async (text: string, codes?: string[]) => {
+    if (text.replace(/ /g, "").length < AREA_FUZZY_MIN_CHARS) return [];
+    const w = text.split(" ");
+    const stem = w[0].length >= AREA_FUZZY_MIN_CHARS ? w[0].slice(0, 3) : w[0];
+    return matching(await rowsFrom(stem, codes), w, true);
+  };
 
-  let hit = matching(await rowsFrom(first), false);
-  if (!hit.length && nq.replace(/ /g, "").length >= AREA_FUZZY_MIN_CHARS) {
-    const stem = first.length >= AREA_FUZZY_MIN_CHARS ? first.slice(0, 3) : first;
-    hit = matching(await rowsFrom(stem), true);
+  // "<area> <city>" / "<city> <area>" ("baga goa", "mumbai central"): the
+  // area part, inside that city only. A city name alone is not split.
+  const split = await splitQueryCity(nq);
+  let inCity: any[] = [];
+  if (split) {
+    inCity = await exact(split.rest, split.codes);
+    if (!inCity.length) inCity = await fuzzy(split.rest, split.codes);
   }
+  let hit = await exact(nq);
+  if (!hit.length && !inCity.length) hit = await fuzzy(nq);
+  const seen = new Set(hit.map((r) => `${r.cityCode}|${r.searchName}`));
+  for (const r of inCity) if (!seen.has(`${r.cityCode}|${r.searchName}`)) hit.push(r);
+  const rest = split?.rest ?? nq;
   hit.sort(
     (a, b) =>
       Number(b.searchName.startsWith(nq)) - Number(a.searchName.startsWith(nq)) ||
+      Number(b.searchName.startsWith(rest)) - Number(a.searchName.startsWith(rest)) ||
       Number(b.countryCode === priorityCode) - Number(a.countryCode === priorityCode) ||
       b.hotelCount - a.hotelCount,
   );
