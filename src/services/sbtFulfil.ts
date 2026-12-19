@@ -243,6 +243,74 @@ const bontonLegsIn = (kind: string, request: AnyObj) => kind === "FLIGHT_MULTI"
   ? (Array.isArray(request?.legs) ? request.legs : []).some((l: AnyObj) => isBontonResultIndex(l?.request?.ResultIndex))
   : isBontonResultIndex(request?.ResultIndex) || isBontonResultIndex(request?.returnResultIndex);
 
+/** What a TBO-confirmed hotel booking saves (from Book's reply, or from TBO's
+ *  booking record when an unknown outcome is settled). */
+interface BookedHotelData {
+  bookingId: string;
+  confirmationNo: string;
+  bookingRefNo: string;
+  isHeld: boolean;
+  lastVoucherDate: unknown;
+  priceChangedDuringBook: boolean;
+  priceChangeAmount: number;
+  clientReferenceId: string;
+}
+
+/** TBO booked the hotel: save the booking (bookings/save) and close the row
+ *  TICKETED — or NEEDS_OPS when the save fails (never refunded: it is booked). */
+async function saveBookedHotel(row: AnyObj, hotelData: BookedHotelData, opsCtx: string[]): Promise<void> {
+  const f = row.fulfilment as AnyObj;
+  await SBTPayment.updateOne({ _id: row._id }, { $set: { tboBookingId: hotelData.bookingId, clientReferenceId: hotelData.clientReferenceId } });
+  const saved = await invokeHandler("hotelSave", await fakeRequest(row, {
+    ...(f.save || {}),
+    paymentMode: row.mode === "OFFICIAL" ? "official" : "personal",
+    razorpayOrderId: row.razorpayOrderId,
+    ...hotelData,
+  }));
+  const docId = String(saved.body?.booking?._id || "");
+  if (saved.status >= 400 || !docId) {
+    await SBTPayment.updateOne({ _id: row._id }, { $set: { status: "NEEDS_OPS", failureCode: "SAVE_FAILED", failureReason: reasonOf(saved.body, saved.status), result: hotelData } });
+    await alertOps(row, "Hotel BOOKED but not saved", ["The supplier confirmed the booking; our record failed to save. Do NOT refund.", `TBO BookingId ${hotelData.bookingId}, confirmation ${hotelData.confirmationNo}`, ...opsCtx]);
+    return;
+  }
+  await SBTPayment.updateOne({ _id: row._id }, { $set: {
+    status: "TICKETED", completedAt: new Date(), bookingDocIds: [docId], result: { ...hotelData, bookingDocId: docId },
+  } });
+  await markCheckoutRequestBooked("HOTEL", [docId], row.workspaceId);
+}
+
+/**
+ * A hotel checkout left NEEDS_OPS / SUPPLIER_UNCERTAIN (Book's outcome unknown),
+ * settled from TBO's own booking record (services/sbtHotelUncertain.ts):
+ *   CONFIRMED → the booking is saved and the checkout TICKETED;
+ *   FAILED    → TBO says nothing was booked: refunded.
+ * Claimed NEEDS_OPS → CLAIMED first, so a checkout Ops already handled (or a
+ * second settler) is left alone. Returns what happened to the row.
+ */
+export async function settleUncertainHotelCheckout(
+  clientReferenceId: string,
+  outcome: "CONFIRMED" | "FAILED",
+  info: { hotel?: BookedHotelData; reason: string },
+): Promise<"TICKETED" | "REFUNDED" | "NOT_FOUND"> {
+  if (!clientReferenceId) return "NOT_FOUND";
+  const row = (await SBTPayment.findOneAndUpdate(
+    { clientReferenceId, status: "NEEDS_OPS", failureCode: "SUPPLIER_UNCERTAIN", "fulfilment.kind": "HOTEL_BOOK" },
+    { $set: { status: "CLAIMED", claimedAt: new Date(), fulfilledVia: "retry" } },
+    { new: true },
+  ).lean()) as AnyObj | null;
+  if (!row) return "NOT_FOUND";
+  const opsCtx = ["Settled automatically from TBO's booking record.", `Client ref: ${clientReferenceId}`, `TBO: ${info.reason}`];
+  if (outcome === "CONFIRMED" && info.hotel) {
+    await saveBookedHotel(row, info.hotel, opsCtx);
+    await alertOps(row, "Hotel booking outcome settled — CONFIRMED by TBO", [
+      `TBO has this booking (BookingId ${info.hotel.bookingId}). It is saved and the checkout completed; nothing to refund.`, ...opsCtx,
+    ]);
+    return "TICKETED";
+  }
+  await refundAll(row, "SUPPLIER_FAILED", `TBO confirms no booking: ${info.reason}`.slice(0, 300), opsCtx);
+  return "REFUNDED";
+}
+
 /* ───────────────────────── fulfil ───────────────────────── */
 
 type LegOutcome =
@@ -469,8 +537,17 @@ async function fulfilClaimedRow(
       }
       const k = classifyHttp(r.status, r.body);
       if (k === "UNCERTAIN") {
-        await SBTPayment.updateOne({ _id: row._id }, { $set: { status: "NEEDS_OPS", failureCode: "SUPPLIER_UNCERTAIN", failureReason: reasonOf(r.body, r.status) } });
-        await alertOps(row, "Hotel booking outcome unknown after payment", ["Check TBO before refunding.", ...opsCtx, `Client ref: ${f.request?.ClientReferenceId || ""}`]);
+        // Never refunded on a guess: the booking's TBO check (services/sbtHotelUncertain.ts)
+        // settles it by this client reference — confirmed, or refunded on TBO's own word.
+        const clientRef = String(r.body?.clientReferenceId || f.request?.ClientReferenceId || "");
+        await SBTPayment.updateOne({ _id: row._id }, { $set: {
+          status: "NEEDS_OPS", failureCode: "SUPPLIER_UNCERTAIN", failureReason: reasonOf(r.body, r.status),
+          ...(clientRef ? { clientReferenceId: clientRef } : {}),
+        } });
+        await alertOps(row, "Hotel booking outcome unknown after payment", [
+          "Do NOT refund yet. The app is checking TBO and will confirm the booking or refund it on TBO's answer; if TBO cannot say, it stays with you.",
+          ...opsCtx, `Client ref: ${clientRef}`,
+        ]);
         return checkoutView(row._id);
       }
       if (!(r.status < 400 && r.body?.ok === true)) {
@@ -487,7 +564,7 @@ async function fulfilClaimedRow(
         return checkoutView(row._id);
       }
 
-      const hotelData = {
+      await saveBookedHotel(row, {
         bookingId: String(r.body?.bookingId || r.body?.BookingId || ""),
         confirmationNo: r.body?.ConfirmationNo || "",
         bookingRefNo: r.body?.BookingRefNo || "",
@@ -496,24 +573,7 @@ async function fulfilClaimedRow(
         priceChangedDuringBook: r.body?.priceChangedDuringBook ?? false,
         priceChangeAmount: r.body?.priceChangeAmount ?? 0,
         clientReferenceId: r.body?.clientReferenceId || f.request?.ClientReferenceId || "",
-      };
-      await SBTPayment.updateOne({ _id: row._id }, { $set: { tboBookingId: hotelData.bookingId, clientReferenceId: hotelData.clientReferenceId } });
-      const saved = await invokeHandler("hotelSave", await fakeRequest(row, {
-        ...(f.save || {}),
-        paymentMode: row.mode === "OFFICIAL" ? "official" : "personal",
-        razorpayOrderId: row.razorpayOrderId,
-        ...hotelData,
-      }));
-      const docId = String(saved.body?.booking?._id || "");
-      if (saved.status >= 400 || !docId) {
-        await SBTPayment.updateOne({ _id: row._id }, { $set: { status: "NEEDS_OPS", failureCode: "SAVE_FAILED", failureReason: reasonOf(saved.body, saved.status), result: hotelData } });
-        await alertOps(row, "Hotel BOOKED but not saved", ["The supplier confirmed the booking; our record failed to save. Do NOT refund.", `TBO BookingId ${hotelData.bookingId}, confirmation ${hotelData.confirmationNo}`, ...opsCtx]);
-        return checkoutView(row._id);
-      }
-      await SBTPayment.updateOne({ _id: row._id }, { $set: {
-        status: "TICKETED", completedAt: new Date(), bookingDocIds: [docId], result: { ...hotelData, bookingDocId: docId },
-      } });
-      await markCheckoutRequestBooked("HOTEL", [docId], row.workspaceId);
+      }, opsCtx);
       return checkoutView(row._id);
     }
 

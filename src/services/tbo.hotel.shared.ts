@@ -40,6 +40,7 @@ export interface HotelCodeEntry {
   CityName: string;
   CountryName: string;
   CountryCode: string;
+  CityCode?: string;
 }
 
 export interface HotelIndexEntry extends HotelCodeEntry {
@@ -52,6 +53,12 @@ export const cityCache = new Map<string, { data: CityEntry[]; ts: number }>();
 export const CITY_CACHE_TTL = 24 * 60 * 60 * 1000;
 
 export const HOTEL_SESSION_TTL_MS = 40 * 60 * 1000; // TBO Op Rule 7
+
+/** TBO's city / country names can carry stray spaces ("Bengaluru ",
+ *  "Goa  , India"): trimmed, runs collapsed, none before a comma. */
+export function tidyCityName(name: unknown): string {
+  return String(name ?? "").replace(/\s+/g, " ").replace(/\s+,/g, ",").trim();
+}
 
 let countryListCache: { Code: string; Name: string }[] = [];
 let countryListCacheTime = 0;

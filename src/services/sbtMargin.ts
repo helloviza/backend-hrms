@@ -21,6 +21,7 @@ import path from "path";
 import mongoose from "mongoose";
 import SBTMarginOverride from "../models/SBTMarginOverride.js";
 import { TBOHotelMaster, TBOCity } from "../jobs/static-data-refresh.js";
+import { TBOHotelDetail } from "../models/TBOHotelDetail.js";
 import { getMarginConfig, MARGIN_CACHE_TTL_MS, MARGIN_MAX_PCT, MARGIN_MIN_PCT } from "../utils/margin.js";
 import { sbtLogger } from "../utils/logger.js";
 
@@ -198,28 +199,69 @@ export function pctForFlight(flight: AnyObj | null | undefined, margins: number 
 /* ───────────────────────── hotels: domestic or international ───────────────────────── */
 
 /**
- * Country of each hotel: the TBO hotel master by hotel code, else the TBO
- * city master for `cityCode` (the city the server searched), else "".
+ * Where each hotel is: city code and country from the TBO hotel master, else
+ * the stored TBO HotelDetails row (Stage 2 — it has hotels the master lacks,
+ * e.g. 8 Goa hotels in QC 2026-12-19), with the country taken from the city
+ * master when the row has only a city. Hotels found nowhere are left out.
  */
-export async function hotelCountries(hotelCodes: unknown[], cityCode?: unknown): Promise<Map<string, string>> {
+export async function hotelHomes(hotelCodes: unknown[]): Promise<Map<string, { cityCode: string; countryCode: string }>> {
   const codes = [...new Set(hotelCodes.map((c) => String(c ?? "")).filter(Boolean))];
-  const out = new Map<string, string>();
+  const out = new Map<string, { cityCode: string; countryCode: string }>();
+  if (!codes.length) return out;
+  const put = (r: AnyObj) => {
+    const code = String(r?.hotelCode || "");
+    const prev = out.get(code);
+    const cityCode = prev?.cityCode || String(r?.cityCode || "").trim();
+    const countryCode = prev?.countryCode || String(r?.countryCode || "").trim().toUpperCase();
+    if (code && (cityCode || countryCode)) out.set(code, { cityCode, countryCode });
+  };
   try {
-    if (codes.length) {
-      const rows = (await (TBOHotelMaster as any)
-        .find({ hotelCode: { $in: codes } })
-        .select("hotelCode countryCode")
-        .lean()) as AnyObj[];
-      for (const r of rows || []) if (r?.countryCode) out.set(String(r.hotelCode), String(r.countryCode).toUpperCase());
-    }
+    const rows = (await (TBOHotelMaster as any)
+      .find({ hotelCode: { $in: codes } }).select("hotelCode cityCode countryCode").lean()) as AnyObj[];
+    for (const r of rows || []) put(r);
   } catch (err: any) {
     sbtLogger.warn("[sbt-margin] hotel master not readable", { err: err?.message });
   }
-  let cityCountry = "";
+  const missing = codes.filter((c) => !out.get(c)?.countryCode || !out.get(c)?.cityCode);
+  // Never wait on a database that is not connected (mongoose buffers ~10 s).
+  if (missing.length && mongoose.connection.readyState === 1) {
+    try {
+      const rows = (await (TBOHotelDetail as any)
+        .find({ hotelCode: { $in: missing } }).select("hotelCode cityCode countryCode").lean()) as AnyObj[];
+      for (const r of rows || []) put(r);
+    } catch (err: any) {
+      sbtLogger.warn("[sbt-margin] hotel details not readable", { err: err?.message });
+    }
+  }
+  const cityOnly = [...new Set([...out.values()].filter((v) => !v.countryCode && v.cityCode).map((v) => v.cityCode))];
+  if (cityOnly.length) {
+    try {
+      const cities = (await (TBOCity as any)
+        .find({ code: { $in: cityOnly } }).select("code countryCode").lean()) as AnyObj[];
+      const cc = new Map(cities.map((c) => [String(c.code), String(c.countryCode || "").toUpperCase()]));
+      for (const [k, v] of out) if (!v.countryCode && cc.get(v.cityCode)) out.set(k, { ...v, countryCode: cc.get(v.cityCode)! });
+    } catch (err: any) {
+      sbtLogger.warn("[sbt-margin] city master not readable", { err: err?.message });
+    }
+  }
+  return out;
+}
+
+/**
+ * Country of each hotel: where it is (hotelHomes — hotel master, else stored
+ * HotelDetails), else the TBO city master for `cityCode` (the city the server
+ * searched), else `fallbackCountry` (an area search's country), else "".
+ */
+export async function hotelCountries(hotelCodes: unknown[], cityCode?: unknown, fallbackCountry?: unknown): Promise<Map<string, string>> {
+  const codes = [...new Set(hotelCodes.map((c) => String(c ?? "")).filter(Boolean))];
+  const out = new Map<string, string>();
+  const homes = await hotelHomes(codes);
+  for (const [code, h] of homes) if (h.countryCode) out.set(code, h.countryCode);
+  let cityCountry = String(fallbackCountry ?? "").trim().toUpperCase();
   if (cityCode != null && String(cityCode) && codes.some((c) => !out.has(c))) {
     try {
       const city = (await (TBOCity as any).findOne({ code: String(cityCode) }).select("countryCode").lean()) as AnyObj | null;
-      cityCountry = String(city?.countryCode || "").toUpperCase();
+      cityCountry = String(city?.countryCode || "").toUpperCase() || cityCountry;
     } catch (err: any) {
       sbtLogger.warn("[sbt-margin] city master not readable", { err: err?.message });
     }

@@ -19,6 +19,8 @@ import logger from "../utils/logger.js";
 import { sendMail } from "../utils/mailer.js";
 
 const MAX_ATTEMPTS = 5;
+/** Uncertain Book outcomes: TBO is asked every few minutes this many times. */
+const UNCERTAIN_MAX_FAST_CHECKS = 24;
 
 /**
  * Derive internal booking state from a TBO GetBookingDetail response.
@@ -164,6 +166,31 @@ export async function runDeferredStatusCheck(bookingDocId: string): Promise<void
 
   const numericBookingId = claimed.bookingId ? Number(claimed.bookingId) : 0;
   const currentAttempts = claimed.statusCheckAttempts ?? 0;
+
+  // Book's outcome unknown (timeout / no reply): settled only from TBO's own
+  // record (services/sbtHotelUncertain.ts) — confirmed, failed (refunded) or,
+  // while TBO cannot say, left for Ops and checked again. Never written off.
+  if (claimed.status === "PENDING" && (claimed as any).bookOutcome === "UNCERTAIN") {
+    const { settleUncertainHotelBooking, UNCERTAIN_RECHECK_MS } = await import("../services/sbtHotelUncertain.js");
+    let outcome = "UNKNOWN";
+    try {
+      const r = await settleUncertainHotelBooking(bookingDocId, { via: "deferred-check", alertIfUnknown: currentAttempts >= 2 });
+      outcome = r.outcome;
+    } catch (err: any) {
+      logger.error("[DeferredStatusCheck] uncertain settle failed", { bookingDocId, err: err?.message });
+    }
+    if (outcome === "UNKNOWN") {
+      // Re-check every few minutes for ~2 h; then the hourly sweep
+      // (orphan-pending-cleanup) keeps asking TBO. It stays PENDING.
+      const more = currentAttempts < UNCERTAIN_MAX_FAST_CHECKS;
+      await SBTHotelBooking.updateOne({ _id: bookingDocId, status: "PENDING" }, {
+        $set: more
+          ? { statusCheckDone: false, pendingStatusCheckAt: new Date(Date.now() + UNCERTAIN_RECHECK_MS) }
+          : { statusCheckDone: true, pendingStatusCheckAt: null },
+      });
+    }
+    return;
+  }
 
   // No TBO BookingId — nothing to reconcile against. Mark done so cron
   // doesn't keep picking it up. Orphan-pending cron will handle stale PENDING.

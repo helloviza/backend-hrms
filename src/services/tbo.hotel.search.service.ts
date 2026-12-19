@@ -25,6 +25,7 @@ import {
   normalizeRoom,
   chunk,
   CITY_CACHE_TTL,
+  tidyCityName,
 } from "./tbo.hotel.shared.js";
 import { applyMarginWithFloor } from "../utils/margin.js";
 import { resolveMargin, hotelCountries, isInternationalCountry } from "./sbtMargin.js";
@@ -431,9 +432,12 @@ export async function searchHotels(
       hotel.Address = meta.Address;
       hotel.Latitude = meta.Latitude;
       hotel.Longitude = meta.Longitude;
-      hotel.CityName = meta.CityName;
+      hotel.CityName = tidyCityName(meta.CityName);
       hotel.CountryName = meta.CountryName;
+      // The hotel's own city (area searches span cities; a booking saves it).
+      if ((meta as any).CityCode) hotel.CityCode = String((meta as any).CityCode);
     }
+    if (!hotel.CityCode && searchedCityCode) hotel.CityCode = searchedCityCode;
   }
 
   // 8. Sort by cheapest room TotalFare
@@ -465,13 +469,17 @@ export async function searchHotels(
   // domestic or international per hotel from the hotel / city master — never
   // the request's CountryCode. Each hotel carries its percent as
   // `_marginPercent` (a cost key: customerHotelResults reads it, never sends it).
+  // An area search has no searched city: the stored area row's country is the
+  // last fallback, so a domestic hotel never gets the international margin.
   const countries = await hotelCountries(allResults.map((h: any) => h?.HotelCode), searchedCityCode);
+  const countryOf = (code: string) =>
+    countries.get(code) || String((input.HotelMeta ?? []).find((m) => m?.HotelCode === code)?.CountryCode || "").toUpperCase();
   const [domestic, international] = await Promise.all([
     resolveMargin(input.workspaceId, "hotel", false),
     resolveMargin(input.workspaceId, "hotel", true),
   ]);
   const hotelsWithMargin: any[] = allResults.map((hotel: any) => {
-    const intl = isInternationalCountry(countries.get(String(hotel?.HotelCode ?? "")));
+    const intl = isInternationalCountry(countryOf(String(hotel?.HotelCode ?? "")));
     const pct = (intl ? international : domestic).pct;
     return {
       ...hotel,

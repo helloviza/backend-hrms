@@ -1,7 +1,8 @@
-// BUCKET-C-3: Hourly cron that marks orphaned PENDING hotel bookings.
-// A PENDING booking with no bookingId that is older than 1 hour has no
-// way to succeed — the TBO session is long gone. If a bookingId exists,
-// we attempt GetBookingDetail to reconcile before marking ORPHAN_CLEANED.
+// BUCKET-C-3: Hourly cron for stale PENDING hotel bookings (older than 1 h).
+// Each is reconciled from TBO's own record — by BookingId, or by the Book's
+// TraceId when no BookingId came back (services/sbtHotelUncertain.ts). It is
+// closed FAILED only when TBO says it failed / does not exist; when TBO
+// cannot say, it stays PENDING and Ops are alerted. Nothing is written off blind.
 import cron from "node-cron";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import { getTBOToken } from "../services/tbo.auth.service.js";
@@ -10,6 +11,7 @@ import { getBookingDetail } from "../services/tbo.hotel.service.js";
 import { parseTBODate } from "../lib/tbo-date.js";
 import logger from "../utils/logger.js";
 import { runDeferredStatusCheckSweep } from "./deferred-status-check.js";
+import { settleUncertainHotelBooking } from "../services/sbtHotelUncertain.js";
 import { TBO_URLS } from "../config/tboUrls.js";
 
 // Prevents overlapping sweeps if a tick runs slower than the cron interval.
@@ -181,22 +183,32 @@ export async function runOrphanPendingCleanup(): Promise<void> {
         logger.warn("[OrphanCleanup] TBO unreachable for booking — skipping", { id });
         continue;
       }
-      // TBO returned failed/cancelled/unknown — mark cleaned
+      // TBO returned failed/cancelled/another status — settled below from TBO's record.
     }
 
-    // No bookingId, or TBO returned no usable status → ORPHAN_CLEANED
-    await SBTHotelBooking.findByIdAndUpdate(id, {
-      $set: {
-        status: "ORPHAN_CLEANED",
-        failureReason: "Orphaned PENDING — no TBO confirmation after 1h",
-      },
-    });
-    cleaned++;
-    logger.info("[OrphanCleanup] Marked ORPHAN_CLEANED", {
-      id,
-      clientReferenceId: booking.clientReferenceId,
-      createdAt: booking.createdAt,
-    });
+    // No bookingId, or TBO returned no usable status. Never written off blind:
+    // TBO is asked (by BookingId, else the Book's TraceId). Only TBO's own
+    // "failed / no booking" closes it (FAILED, and a paid checkout is refunded);
+    // a booking TBO has is confirmed; anything else stays PENDING for Ops.
+    if ((Number((booking as any).uncertainChecks) || 0) >= 72) {
+      skipped++; // asked TBO for days with no answer — Ops have it (alerted once)
+      continue;
+    }
+    try {
+      const r = await settleUncertainHotelBooking(id, { via: "orphan-cleanup", alertIfUnknown: true });
+      if (r.outcome === "CONFIRMED" || r.outcome === "FAILED") {
+        reconciled++;
+        if (r.outcome === "FAILED") cleaned++;
+      } else {
+        skipped++;
+      }
+      logger.info("[OrphanCleanup] Stale PENDING checked with TBO", {
+        id, clientReferenceId: booking.clientReferenceId, outcome: r.outcome, reason: r.reason, checkout: r.checkout,
+      });
+    } catch (err: any) {
+      skipped++;
+      logger.error("[OrphanCleanup] TBO check failed — left PENDING", { id, err: err?.message });
+    }
   }
 
   logger.info(

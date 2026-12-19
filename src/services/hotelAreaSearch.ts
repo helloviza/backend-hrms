@@ -753,5 +753,7 @@ export function nearHotelMeta(h: NearHotel) {
     HotelCode: h.hotelCode, HotelName: h.hotelName, HotelRating: h.rating, Address: h.address,
     Latitude: String(h.lat), Longitude: String(h.lng), CityName: h.cityName, CountryName: h.countryName,
     CountryCode: h.countryCode,
+    // The hotel's own city: a booking from an area search saves it.
+    CityCode: h.cityCode,
   };
 }

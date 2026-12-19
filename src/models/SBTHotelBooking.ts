@@ -123,6 +123,19 @@ export interface ISBTHotelBooking extends Document {
   rebookFromBookingId?: string;
   tboReferenceNo?: string | null;
   traceId?: string;
+  /** The TraceId this booking's TBO Book ran under (from its BookingCode) —
+   *  how an unknown Book outcome is looked up at TBO (services/sbtHotelUncertain.ts). */
+  bookTraceId?: string;
+  /** UNCERTAIN: a Book attempt got no usable answer (timeout, crash after the
+   *  call). Never refunded or written off until TBO's own record settles it:
+   *  CONFIRMED_BY_TBO / FAILED_BY_TBO. */
+  bookOutcome?: "UNCERTAIN" | "CONFIRMED_BY_TBO" | "FAILED_BY_TBO" | null;
+  uncertainReason?: string;
+  uncertainSince?: Date | null;
+  uncertainChecks?: number;
+  uncertainLastCheckAt?: Date | null;
+  uncertainLastResult?: string;
+  uncertainAlertedAt?: Date | null;
   roomDescription?: string | null;
   bookingDetailFetched?: boolean;
   bookingDetailFetchedAt?: Date | null;
@@ -285,6 +298,14 @@ const SBTHotelBookingSchema = new Schema(
     rebookFromBookingId: { type: String, default: null },
     tboReferenceNo: { type: String, default: null, index: true },
     traceId: { type: String, default: null, index: true },
+    bookTraceId: { type: String },
+    bookOutcome: { type: String, enum: ["UNCERTAIN", "CONFIRMED_BY_TBO", "FAILED_BY_TBO", null] },
+    uncertainReason: { type: String },
+    uncertainSince: { type: Date },
+    uncertainChecks: { type: Number },
+    uncertainLastCheckAt: { type: Date },
+    uncertainLastResult: { type: String },
+    uncertainAlertedAt: { type: Date },
     roomDescription: { type: String, default: null },
     bookingDetailFetched: { type: Boolean, default: false },
     bookingDetailFetchedAt: { type: Date, default: null },

@@ -26,6 +26,7 @@ import {
   resolveMargin,
   marginRecord,
   hotelCountries,
+  hotelHomes,
   hotelCodeOfBookingCode,
   isInternationalCountry,
 } from "../services/sbtMargin.js";
@@ -39,7 +40,10 @@ import {
   validatePaxRooms,
   hotelNameIndex,
   PRIORITY_COUNTRY_CODES,
+  HOTEL_SESSION_TTL_MS,
+  tidyCityName,
 } from "../services/tbo.hotel.shared.js";
+import { normalizeSearch } from "../jobs/static-data-refresh.js";
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
 import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
 import {
@@ -101,6 +105,7 @@ import {
   getCheckoutHandler,
 } from "../services/sbtFulfil.js";
 import { TBO_URLS } from "../config/tboUrls.js";
+import { markHotelBookUncertain, tboTraceIdOf } from "../services/sbtHotelUncertain.js";
 import { hotelBookingRefundable, hotelCancelNow, tboRoomRefundable } from "../services/sbtHotelRefund.js";
 import { stripSbtGstIfUnregistered } from "../utils/customerGst.js";
 import { supplierGstOf } from "../services/companyGst.js";
@@ -719,28 +724,54 @@ function getPrimaryLeadContact(rooms: any[]): { phone: string; email: string } {
 // search itself is shared with the approval request form
 // (services/hotelCatalogSearch.ts); this maps it to the SBT response shape.
 
+/** How closely a catalogue name matches the typed text: 0 exact, 1 starts
+ *  with it, 2 contains it (or every typed word), 3 only some words match. */
+export function catalogMatchTier(name: unknown, q: string): number {
+  const nq = normalizeSearch(q);
+  const sn = normalizeSearch(String(name ?? ""));
+  if (!sn || !nq) return 3;
+  if (sn === nq) return 0;
+  if (sn.startsWith(nq)) return 1;
+  if (sn.includes(nq)) return 2;
+  const words = nq.split(" ").filter(Boolean);
+  const have = new Set(sn.split(" "));
+  return words.length > 1 && words.every((w) => have.has(w)) ? 2 : 3;
+}
+
 async function searchLocalCatalog(q: string, priorityCode: string): Promise<any[]> {
   const { cities, hotels } = await searchHotelCatalog(q, { priorityCode, cityCap: 10, hotelCap: 8 });
 
+  // Match: how closely the name matches what was typed (catalogMatchTier).
   const cityResults = cities.map((c) => ({
     type: "city" as const,
     CityId: c.code,
-    CityName: c.name,
+    CityName: tidyCityName(c.name),
     CountryCode: c.countryCode,
-    CountryName: c.countryName,
+    CountryName: tidyCityName(c.countryName),
+    Match: catalogMatchTier(c.name, q),
   }));
 
   const hotelResults = hotels.map((h) => ({
     type: "hotel" as const,
     HotelCode: h.hotelCode,
     HotelName: h.hotelName,
-    CityName: h.cityName,
+    CityName: tidyCityName(h.cityName),
     CityCode: h.cityCode,
     CountryCode: h.countryCode || "IN",
-    CountryName: h.countryName,
+    CountryName: tidyCityName(h.countryName),
+    Match: catalogMatchTier(h.hotelName, q),
   }));
 
-  return [...cityResults, ...hotelResults];
+  // "Taj MG Road": a hotel whose name matches the typed text closely goes
+  // above city rows that share only a word with it ("…Road" towns). Cities
+  // that match the text stay first; the rest keep their order.
+  const related = (r: { Match: number }) => r.Match <= 2;
+  return [
+    ...cityResults.filter(related),
+    ...hotelResults.filter(related),
+    ...cityResults.filter((r) => !related(r)),
+    ...hotelResults.filter((r) => !related(r)),
+  ];
 }
 
 /** Case-insensitive "name contains q". TBO's city, country and hotel-code
@@ -819,7 +850,7 @@ async function liveCityFallback(q: string, priorityCode: string): Promise<any[]>
       }
     }
 
-    cityResults = matches.slice(0, 10).map(c => ({ type: "city" as const, ...c }));
+    cityResults = matches.slice(0, 10).map(c => ({ type: "city" as const, ...c, CityName: tidyCityName(c.CityName) }));
   } catch (cityErr) {
     console.error(
       "[HOTEL-SEARCH] City search failed, returning hotel-only results:",
@@ -836,7 +867,7 @@ async function liveCityFallback(q: string, priorityCode: string): Promise<any[]>
           type: "hotel" as const,
           HotelCode: h.HotelCode,
           HotelName: h.HotelName,
-          CityName: h.CityName,
+          CityName: tidyCityName(h.CityName),
           CityCode: h.CityCode,
           CountryCode: h.CountryCode || "IN",
         }))
@@ -851,7 +882,7 @@ function areaRow(a: AreaSuggestion) {
     type: "area" as const,
     AreaName: a.name,
     CityCode: a.cityCode,
-    CityName: a.cityName,
+    CityName: tidyCityName(a.cityName),
     CountryCode: a.countryCode,
     Latitude: a.lat,
     Longitude: a.lng,
@@ -861,11 +892,12 @@ function areaRow(a: AreaSuggestion) {
   };
 }
 
-/** Area rows right after the leading city rows, before the hotel rows; the
- *  city and hotel rows themselves are unchanged. */
-export function withAreasAfterCities<T extends { type?: string }>(base: T[], areas: T[]): T[] {
+/** Area rows right after the leading city rows that match what was typed
+ *  (Match 0–2, or no Match: typo / live rows), before every hotel row; the city
+ *  and hotel rows themselves are unchanged. */
+export function withAreasAfterCities<T extends { type?: string; Match?: number }>(base: T[], areas: T[]): T[] {
   let n = 0;
-  while (n < base.length && base[n]?.type === "city") n++;
+  while (n < base.length && base[n]?.type === "city" && (base[n]?.Match ?? 0) <= 2) n++;
   return [...base.slice(0, n), ...areas, ...base.slice(n)];
 }
 
@@ -877,9 +909,9 @@ async function stage1CityResults(q: string, priorityCode: string): Promise<any[]
   const cityRow = (c: FuzzyCity) => ({
     type: "city" as const,
     CityId: c.code,
-    CityName: c.name,
+    CityName: tidyCityName(c.name),
     CountryCode: c.countryCode,
-    CountryName: c.countryName,
+    CountryName: tidyCityName(c.countryName),
   });
 
   // 1. Local Mongo catalogue (tbocities + tbohotelmasters).
@@ -1057,7 +1089,8 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       }
     }
     // Before replying, so a /prebook straight after (any instance) finds it.
-    await recordHotelSearch(new Date(result.searchTs || Date.now()), searched);
+    const searchedAt = new Date(result.searchTs || Date.now());
+    await recordHotelSearch(searchedAt, searched);
 
     // Rooms from an allow-list: selling total + per-night selling rate, no net,
     // DayRates, RSP or commission (services/sbtQuote.ts customerRoom). Each
@@ -1066,7 +1099,11 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       TraceId: "",
       Hotels: customerHotelResults(result.hotels, result.marginPct),
       SearchId: result.searchId,
-      CityName: result.cityName,
+      CityName: tidyCityName(result.cityName),
+      // The one 40-min session clock (TBO Op Rule 7), started when these
+      // BookingCodes were recorded; the server's now lets the browser fix skew.
+      sessionExpiresAt: new Date(searchedAt.getTime() + HOTEL_SESSION_TTL_MS).toISOString(),
+      serverNow: new Date().toISOString(),
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Hotel search failed";
@@ -1233,6 +1270,11 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
       isRefundable,
       displayTotalFare,
       quoteId: prebookQuoteId,
+      // The one session clock: checkout refuses this quote at searchedAt + 40 min
+      // (hotelQuoteExpired). Sent as an absolute time with the server's "now" so
+      // the browser corrects its own clock skew; no other room timer exists.
+      ...(prebookSearchedAt ? { sessionExpiresAt: new Date(prebookSearchedAt.getTime() + HOTEL_SESSION_TTL_MS).toISOString() } : {}),
+      serverNow: new Date().toISOString(),
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "PreBook failed";
@@ -1354,6 +1396,22 @@ router.get("/checkout/:id", ...hotelCheckoutGuards, getCheckoutHandler("HOTEL"))
 
 router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, paymentGate("hotel-book"), async (req: any, res: any) => {
   let clientRef = "";
+  // Set the moment a TBO Book request may have left: from then on an unknown
+  // result is UNCERTAIN (never FAILED → refund) until TBO's record settles it.
+  let bookAttempted = false;
+  /** Book's outcome is unknown: flag the booking for its TBO check and tell
+   *  the caller (sbtFulfil classifies 202 BOOKING_UNCERTAIN → NEEDS_OPS). */
+  const uncertainReply = async (reason: string, extra: { bookingId?: number } = {}) => {
+    await markHotelBookUncertain(clientRef, reason, extra);
+    return res.status(202).json({
+      ok: false,
+      status: "BOOKING_UNCERTAIN",
+      clientReferenceId: clientRef,
+      ...(extra.bookingId ? { BookingId: extra.bookingId } : {}),
+      error: "Booking status is uncertain — our team is checking it with the hotel supplier.",
+      message: `Booking status unknown. Please contact Plumtrips support with reference: ${clientRef}`,
+    });
+  };
   try {
     if (await maybeRouteToDemoSimulator(req, res, "hotel-book")) return;
     // TEST booking (services/houseSbt.ts): a test checkout's payment row, or a
@@ -1718,6 +1776,8 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
         await SBTHotelBooking.create({
           clientReferenceId: clientRef,
           status: "PENDING",
+          // How TBO can be asked about this Book if its reply never arrives.
+          ...(tboTraceIdOf(BookingCode) ? { bookTraceId: tboTraceIdOf(BookingCode) } : {}),
           ...(supplierGst ? { supplierGst } : {}),
           ...(isTestBook ? { isTest: true, testSimulated: true } : {}),
           ...(_sellingQuote ? { serverSellingTotal: Math.round(Number(_sellingQuote.serverDisplayFare) || 0) } : {}),
@@ -2134,6 +2194,7 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
       const bookTimer = setTimeout(() => bookController.abort(), 120_000);
       try {
         assertSupplierWriteAllowed("hotelBook"); // services/houseSbt.ts
+        bookAttempted = true;
         const tboRes = await fetch(
           TBO_URLS.BOOK,
           {
@@ -2322,16 +2383,35 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
             }
             const retryResult = retryData?.BookResult || retryData;
             if (retryResult?.IsPriceChanged === true) {
+              // TBO's own answer: the price moved again, nothing was booked.
+              SBTHotelBooking.findOneAndUpdate(
+                { clientReferenceId: clientRef, status: "PENDING" },
+                { $set: { status: "FAILED", failureReason: "FARE_CHANGED: price changed again on the re-sent Book", ..._failedAudit } },
+              ).catch(() => {});
               return res.status(409).json({
+                code: "FARE_CHANGED",
                 error: "The room price changed during booking. Please start a fresh search with the updated price.",
               });
             }
             data = retryData;
             result = retryResult;
           } catch (retryErr: any) {
-            sbtLogger.warn("Book IsPriceChanged retry failed — proceeding with original result", {
-              error: retryErr?.message, userId: req.user?.id,
+            // F1: the re-sent Book (new NetAmount) may have booked the room even
+            // though its reply never came. Never fall back to the first reply
+            // (IsPriceChanged, no BookingId → "failed" → refund): the outcome is
+            // unknown until TBO's record says otherwise.
+            sbtLogger.error("Book IsPriceChanged retry got no reply — outcome UNCERTAIN", {
+              error: retryErr?.message, isTimeout: retryErr?.name === "AbortError", userId: req.user?.id, clientRef,
             });
+            logTBOCall({
+              method: "HotelBook-PriceRetry",
+              traceId: `hotel-book-retry-${clientRef}`,
+              clientReferenceId: clientRef,
+              request: retryPayload,
+              response: { error: retryErr?.message, isTimeout: retryErr?.name === "AbortError" },
+              durationMs: Date.now() - t0,
+            });
+            return uncertainReply(`price-change re-Book got no reply (${retryErr?.name === "AbortError" ? "timeout" : retryErr?.message || "error"})`);
           }
         }
       }
@@ -2418,6 +2498,11 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
         }
 
         if (verifiedStatus === "failed" || verifiedStatus === "cancelled") {
+          // TBO's own record: not booked.
+          SBTHotelBooking.findOneAndUpdate(
+            { clientReferenceId: clientRef, status: "PENDING" },
+            { $set: { status: "FAILED", bookingId: String(partialBookingId), failureReason: `TBO status after Book timeout: ${verifiedStatus}`, ..._failedAudit } },
+          ).catch(() => {});
           return res.status(502).json({
             ok: false,
             error: `The reservation could not be confirmed. Please try again or contact Plumtrips support.`,
@@ -2427,41 +2512,31 @@ router.post("/book", requireSBT, requireHotelAccess, ...sbtBookerGuards, payment
         }
 
         // Status is pending or unknown
-        return res.status(202).json({
-          ok: false,
-          status: "BOOKING_UNCERTAIN",
-          error: "Booking status is uncertain — please contact support",
-          HotelBookingStatus: verifiedStatus || "unknown",
-          BookingId: partialBookingId,
-        });
+        return uncertainReply(`Book timed out; TBO status "${verifiedStatus || "unknown"}"`, { bookingId: partialBookingId });
       } catch (verifyErr: any) {
         sbtLogger.error("GetBookingDetail also failed after Book timeout", {
           BookingId: partialBookingId, userId: req.user?.id,
           error: verifyErr?.message,
         });
-        return res.status(202).json({
-          ok: false,
-          status: "BOOKING_UNCERTAIN",
-          error: "Booking status could not be verified — please contact support",
-          BookingId: partialBookingId,
-        });
+        return uncertainReply("Book timed out; GetBookingDetail failed", { bookingId: partialBookingId });
       }
     }
 
-    // No BookingId in response — TBO may not have received the request at all.
-    // Surface the ClientReferenceId so ops can look up the booking in the TBO portal.
-    sbtLogger.warn("Hotel book timed out with no BookingId — manual verification needed", {
+    // No BookingId in response — TBO may or may not have booked it. Kept
+    // UNCERTAIN: the TBO check looks it up by the Book's TraceId; Ops get the
+    // ClientReferenceId to look it up in the TBO portal.
+    sbtLogger.warn("Hotel book timed out with no BookingId — outcome UNCERTAIN", {
       clientRef, userId: req.user?.id, bookingMode,
     });
-    return res.status(202).json({
-      ok: false,
-      status: "BOOKING_UNCERTAIN",
-      clientReferenceId: clientRef,
-      message: `Booking status unknown. Please contact Plumtrips support with reference: ${clientRef}`,
-    });
+    return uncertainReply("Book got no reply and no BookingId");
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Hotel booking failed";
-    sbtLogger.error("Hotel booking failed", { userId: req.user?.id, error: msg });
+    sbtLogger.error("Hotel booking failed", { userId: req.user?.id, error: msg, bookAttempted });
+    // After the TBO Book request may have left, an error is not a failure:
+    // the room may be booked. UNCERTAIN, never FAILED (which would refund).
+    if (bookAttempted && clientRef && !res.headersSent) {
+      return uncertainReply(`error after the Book call: ${msg}`);
+    }
     if (clientRef) {
       SBTHotelBooking.findOneAndUpdate(
         { clientReferenceId: clientRef },
@@ -2919,8 +2994,8 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       invoiceNumber: b.invoiceNumber || b.InvoiceNumber || "",
       hotelCode: b.hotelCode || "",
       hotelName: b.hotelName || "",
-      cityName: b.cityName || "",
-      cityCode: b.cityCode || b.CityCode || "",
+      cityName: tidyCityName(b.cityName),
+      cityCode: String(b.cityCode || b.CityCode || "").trim(),
       countryCode: b.countryCode || b.CountryCode || b.GuestNationality || "IN",
       checkIn: b.checkIn,
       checkOut: b.checkOut,
@@ -2938,14 +3013,12 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       // Only kept when /book left no server value (withServerPolicies); unknown stays null.
       isRefundable: typeof b.isRefundable === "boolean" ? b.isRefundable : null,
       cancelPolicies: b.cancelPolicies || [],
-      status: b.isHeld ? "HELD" : (b.status || "CONFIRMED"),
-      failureReason: b.failureReason || "",
+      // status / isHeld / isVouchered / failureReason: never from this body —
+      // see serverState below.
       paymentStatus: payFacts ? "paid" : "pending",
       paymentId: payFacts?.razorpayPaymentId || "",
       razorpayOrderId: payFacts?.razorpayOrderId || "",
       razorpayAmount: payFacts?.razorpayAmount || 0,
-      isVouchered: b.isHeld ? false : (b.isVouchered ?? true),
-      isHeld: b.isHeld ?? false,
       lastVoucherDate: parseTBODate(b.lastVoucherDate) ?? undefined,
       lastCancellationDate: parseTBODate(b.lastCancellationDate),
       paymentMode: payFacts?.paymentMode ?? (b.isHeld ? "personal" : b.paymentMode === "official" ? "official" : "personal"),
@@ -2963,6 +3036,33 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       bookedAt: new Date(),
     };
 
+    // An area / hotel-name search has no searched city: the booking takes its
+    // hotel's own city (hotel master, else stored HotelDetails) — never empty.
+    if (!_bookingData.cityCode && _bookingData.hotelCode) {
+      try {
+        const home = (await hotelHomes([_bookingData.hotelCode])).get(String(_bookingData.hotelCode));
+        if (home?.cityCode) _bookingData.cityCode = home.cityCode;
+        if (home?.countryCode && !b.countryCode && !b.CountryCode) _bookingData.countryCode = home.countryCode;
+      } catch (err: any) {
+        sbtLogger.warn("[hotel-save] hotel city lookup failed", { hotelCode: _bookingData.hotelCode, err: err?.message });
+      }
+    }
+
+    // The booking's state (status, hold, voucher, failure) is the server's: /book
+    // wrote it on its record from TBO's reply (deriveStateFromBookResponse), and
+    // this body never changes it. A booking with no server record yet starts
+    // PENDING and its TBO check (≥120 s, jobs/deferred-status-check.ts) sets the
+    // real state; with no TBO BookingId at all there is nothing booked.
+    const realBookingId = !!b.bookingId && String(b.bookingId) !== "0";
+    const serverInitialState: Record<string, unknown> = req.user?.isDemoUser === true
+      ? { status: b.isHeld ? "HELD" : "CONFIRMED", isHeld: !!b.isHeld, isVouchered: !b.isHeld }
+      : realBookingId
+        ? {
+            status: "PENDING", isHeld: false, isVouchered: false, voucherStatus: "PENDING",
+            pendingStatusCheckAt: new Date(Date.now() + DEFERRED_STATUS_CHECK_DELAY_MS), statusCheckDone: false,
+          }
+        : { status: "FAILED", isHeld: false, isVouchered: false, failureReason: "No TBO booking id" };
+
     // GAP-01: If clientReferenceId is provided, try to fill in the pre-persist skeleton created
     // by /book, so we end up with ONE record (not two) for the same booking.
     // Using existing.set().save() triggers the TravelBooking post-save sync hook.
@@ -2977,6 +3077,9 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       if (Array.isArray(existing?.cancelPolicies) && existing.cancelPolicies.length) delete data.cancelPolicies;
       // /book read the refund status from TBO; the browser's copy never replaces it.
       if (existing?.refundableFromTbo === true) delete data.isRefundable;
+      // TBO's deadlines already on the record are never blanked by a body without them.
+      if (existing?.lastCancellationDate && data.lastCancellationDate == null) delete data.lastCancellationDate;
+      if (existing?.lastVoucherDate && data.lastVoucherDate == null) delete data.lastVoucherDate;
       return data;
     };
     if (b_cref) {
@@ -2996,20 +3099,25 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       // Upsert by bookingId so we don't create a duplicate. Fall back to create()
       // for TBO-failed bookings (bookingId "0" or empty) since those are
       // legitimately separate documents.
-      const hasRealBookingId = !!_bookingData.bookingId && String(_bookingData.bookingId) !== "0";
+      const hasRealBookingId = realBookingId;
       try {
         if (hasRealBookingId) {
           const existingById = await SBTHotelBooking.findOne({ bookingId: String(_bookingData.bookingId), ...ownScope })
-            .select("cancelPolicies refundableFromTbo").lean();
+            .select("cancelPolicies refundableFromTbo lastCancellationDate lastVoucherDate").lean();
           doc = await SBTHotelBooking.findOneAndUpdate(
             { bookingId: String(_bookingData.bookingId), ...ownScope },
-            { $set: { ...(b_cref ? { clientReferenceId: b_cref } : {}), ...withServerPolicies(existingById) } },
+            {
+              $set: { ...(b_cref ? { clientReferenceId: b_cref } : {}), ...withServerPolicies(existingById) },
+              // Only a new record gets a state — an existing one keeps the server's.
+              $setOnInsert: serverInitialState,
+            },
             { upsert: true, new: true, setDefaultsOnInsert: true },
           );
         } else {
           doc = await SBTHotelBooking.create({
             ...(b_cref ? { clientReferenceId: b_cref } : {}),
             ..._bookingData,
+            ...serverInitialState,
             raw: stripHotelCost(b.raw ?? null),
           });
         }
@@ -3069,6 +3177,10 @@ router.post("/bookings/check-status", requireAuth, async (req: any, res: any) =>
       bookingDetailFetched: !!(booking as any).bookingDetailFetched,
       statusCheckAttempts: (booking as any).statusCheckAttempts ?? 0,
       status: booking.status,
+      // F20: the saved voucher state, for the Confirmed page's voucher chip.
+      voucherStatus: (booking as any).voucherStatus ?? null,
+      isVouchered: (booking as any).isVouchered ?? null,
+      bookOutcome: (booking as any).bookOutcome ?? null,
     };
 
     // If DB already has a confirmed/held booking, return immediately
@@ -3620,13 +3732,28 @@ async function pollCancelStatusBackground(
 
   if (cancelStatus === 3) {
     // CANCELLED, with one refund record: refunded once, only on TBO's confirmed
-    // figure — at once when TBO's reply states it (real replies don't), else
-    // when ops record what TBO refunded us (services/sbtHotelTboSync.ts).
+    // figure — at once when TBO's reply states it (it carries RefundedAmount /
+    // CancellationCharge when TBO has processed it), else when ops record what
+    // TBO refunded us (services/sbtHotelTboSync.ts).
     try {
       const r = await recordPlumboxHotelCancel(mongoId, statusResult);
       sbtLogger.info("[CANCEL-BG] Booking marked CANCELLED", { mongoId, changeRequestId, recorded: r.recorded, refund: r.refund?.status ?? "AWAITING_SUPPLIER" });
     } catch (e: any) {
       sbtLogger.error("[CANCEL-BG] cancellation not recorded — the 30-min follow-up retries", { mongoId, error: e?.message });
+    }
+    // F23: the stored TBO snapshot still showed the booking Confirmed. Refresh
+    // it (best effort, display only — never touches status or money).
+    if (Number(tboBookingId) > 0) {
+      try {
+        const detail = await getBookingDetail([{ mode: "bookingId", bookingId: Number(tboBookingId) }], { timeoutMs: 20_000 });
+        if (detail) {
+          await SBTHotelBooking.updateOne({ _id: mongoId }, {
+            $set: { bookingDetailRaw: detail, bookingDetailFetched: true, bookingDetailFetchedAt: new Date() },
+          });
+        }
+      } catch (e: any) {
+        sbtLogger.warn("[CANCEL-BG] TBO snapshot refresh after cancel failed (display only)", { mongoId, error: e?.message });
+      }
     }
   } else if (cancelStatus === 4) {
     // Rejected — restore CONFIRMED so ops can decide

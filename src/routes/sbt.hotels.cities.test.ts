@@ -56,7 +56,12 @@ app.use("/api/sbt/hotels", hotelsRouter);
 
 let mongod: MongoMemoryServer;
 const col = (n: string) => mongoose.connection.db!.collection(n);
-const cities = (q: string) => request(app).get(`/api/sbt/hotels/cities?q=${encodeURIComponent(q)}`);
+/** Rows without the match tier (sbt.hotels.ts catalogMatchTier — checked in sbt.hotelQcFixes.test.ts). */
+const withoutMatch = (r: any) => {
+  if (Array.isArray(r.body)) r.body = r.body.map(({ Match: _m, ...row }: any) => row);
+  return r;
+};
+const cities = (q: string) => request(app).get(`/api/sbt/hotels/cities?q=${encodeURIComponent(q)}`).then(withoutMatch);
 
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();
