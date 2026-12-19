@@ -62,7 +62,7 @@ import { HOTEL_TYPES, SUPPLIER_NAME_REQUIRED, GIVEN_BY_REQUIRED, CHECKOUT_REQUIR
 import { countedBookingMatch, countedStatusClause, countsInMetrics } from "../utils/bookingMetrics.js";
 import { cancelLinksAfterBookingCancelled } from "../services/paymentRequests.js";
 import { itemKeyOf } from "../services/requestItems.js";
-import { clientLockFor } from "../services/manualBookingClientLock.js";
+import { clientLockFor, pricingLockFor, sbtStaffBooked } from "../services/manualBookingClientLock.js";
 
 /** Who cancelled a booking's payment links (services/paymentRequests.ts). */
 const paymentLinkActor = (req: any) => ({ id: String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? ""), email: req.user?.email });
@@ -339,6 +339,38 @@ function pickFields<T extends readonly string[]>(src: any, fields: T): Record<st
   for (const f of fields) {
     if (Object.prototype.hasOwnProperty.call(src, f)) out[f] = src[f];
   }
+  return out;
+}
+
+/** Which price inputs an edit changes (old alias names resolved, the model's
+ *  GST defaults applied). The edit form always re-sends the stored figures,
+ *  so an unchanged value is not a change. */
+function priceInputChanges(beforeP: any, afterP: any, afterLineItems?: any[]): Array<"actualPrice" | "quotedPrice" | "gstMode" | "gstPercent"> {
+  const b = beforeP || {};
+  const a = afterP || {};
+  const money = (x: unknown, y: unknown) => Math.abs((Number(x) || 0) - (Number(y) || 0)) > 0.005;
+  // Two-rate line items (Group Booking): the model prices from the rows, so
+  // compare the roll-up it will store (same rounding as the pre-save hook,
+  // models/ManualBooking.ts isNewModelLineItems branch), not the sent figure.
+  let aActual = a.actualPrice ?? a.supplierCost;
+  let aQuoted = a.quotedPrice ?? a.sellingPrice;
+  const rows = Array.isArray(afterLineItems) ? afterLineItems : [];
+  if (rows.length > 0 && rows.every((li: any) => li?.quotedRate != null)) {
+    let ra = 0;
+    let rq = 0;
+    for (const li of rows) {
+      const q = Number(li.quantity) || 0;
+      ra += parseFloat((q * (Number(li.actualRate) || 0)).toFixed(2));
+      rq += parseFloat((q * (Number(li.quotedRate) || 0)).toFixed(2));
+    }
+    aActual = parseFloat(ra.toFixed(2));
+    aQuoted = parseFloat(rq.toFixed(2));
+  }
+  const out: Array<"actualPrice" | "quotedPrice" | "gstMode" | "gstPercent"> = [];
+  if (money(aActual, b.actualPrice ?? b.supplierCost)) out.push("actualPrice");
+  if (money(aQuoted, b.quotedPrice ?? b.sellingPrice)) out.push("quotedPrice");
+  if ((a.gstMode ?? "ON_MARKUP") !== (b.gstMode ?? "ON_MARKUP")) out.push("gstMode");
+  if (Number(a.gstPercent ?? 18) !== Number(b.gstPercent ?? 18)) out.push("gstPercent");
   return out;
 }
 
@@ -2351,9 +2383,11 @@ router.get("/:id", requirePermission("manualBookings", "READ"), async (req: any,
     const ws: any = booking.workspaceId && typeof booking.workspaceId === "object" ? booking.workspaceId : null;
     const clientName = String(ws?.legalName || ws?.companyName || ws?.name || "");
     const clientLock = await clientLockFor(booking, canSeeBookingInternals(req));
+    // Price inputs: their own lock (invoice / payment link / SBT price), not the client's.
+    const pricingLock = await pricingLockFor(booking);
     res.json({
       ok: true,
-      booking: { ...booking, invoicePendingDays: invoicePendingDays(booking), clientName, clientLock },
+      booking: { ...booking, invoicePendingDays: invoicePendingDays(booking), clientName, clientLock, pricingLock },
       ...(partnerCase ? { partnerLead: true } : {}),
     });
   } catch (err: any) {
@@ -2465,6 +2499,39 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
     // bookings to backfill fields they never had).
     const before = booking.toObject();
     Object.assign(booking, body);
+
+    // Pricing lock (2026-12-20, services/manualBookingClientLock.ts
+    // pricingLockFor): a changed price input is refused while it is locked —
+    // a live invoice or an open/paid payment link locks all of them; the SBT
+    // price lock all of them, except the quoted price on a booking staff made
+    // in SBT. Approval-request and tenant bookings are not locked by this.
+    const priceChanged = priceInputChanges(before.pricing, (booking as any).pricing, (booking as any).lineItems);
+    if (priceChanged.length) {
+      const pl = await pricingLockFor(before);
+      const refused = priceChanged.filter((f) =>
+        f === "actualPrice" ? pl.actualPrice : f === "quotedPrice" ? pl.quotedPrice : pl.gst,
+      );
+      if (refused.length) {
+        return res.status(400).json({ error: pl.message, code: PRICE_LOCKED_CODE, reason: pl.reason, fields: refused });
+      }
+      // Staff-booked SBT: the quoted price moved off the SBT figure. Recorded
+      // with the lock (pricingLocked.quotedPrice keeps the original charge).
+      if (priceChanged.includes("quotedPrice") && (booking as any).pricingLocked && sbtStaffBooked(before)) {
+        const fromQ = Number(before.pricing?.quotedPrice ?? before.pricing?.sellingPrice ?? 0);
+        const toQ = Number((booking as any).pricing?.quotedPrice ?? (booking as any).pricing?.sellingPrice ?? 0);
+        booking.set("pricingLocked.history", [
+          ...((booking as any).pricingLocked.history ?? []),
+          {
+            at: new Date(),
+            by: personName(req.user) || String(req.user?.email || bookingAccessBaseContext(req).callerId || "unknown"),
+            action: "QUOTED_EDIT",
+            reason: "Client quoted price changed on a booking Plumtrips staff made in SBT",
+            before: { quotedPrice: fromQ },
+            after: { quotedPrice: toQ },
+          },
+        ]);
+      }
+    }
 
     // Price lock (spec §3.3): the edit may not move a locked figure. The model
     // refuses it too (pre-save); this is the readable answer.

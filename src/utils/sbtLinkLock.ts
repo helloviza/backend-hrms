@@ -26,7 +26,11 @@ export function lockedPricingChanges(doc: any): string[] {
   const out: string[] = [];
   const money = (a: unknown, b: unknown) => Math.abs((Number(a) || 0) - (Number(b) || 0)) > 0.005;
   if (money(p.actualPrice, lock.actualPrice)) out.push("actualPrice");
-  if (money(p.quotedPrice, lock.quotedPrice)) out.push("quotedPrice");
+  // Booked in SBT by Plumtrips staff (2026-12-20): the quoted price is Ops'
+  // to set; only the actual (the SBT charge), GST, currency and type stay
+  // locked. lock.quotedPrice keeps the original SBT figure; PUT /:id records
+  // each change in pricingLocked.history (services/manualBookingClientLock.ts).
+  if (doc?.sbtLink?.bookerKind !== "HOUSE_STAFF" && money(p.quotedPrice, lock.quotedPrice)) out.push("quotedPrice");
   if ((p.gstMode ?? "ON_MARKUP") !== lock.gstMode) out.push("gstMode");
   if (Number(p.gstPercent ?? 18) !== Number(lock.gstPercent)) out.push("gstPercent");
   if (String(p.currency ?? "INR") !== String(lock.currency)) out.push("currency");
