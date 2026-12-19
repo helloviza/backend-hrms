@@ -27,7 +27,7 @@ import {
   CITY_CACHE_TTL,
   tidyCityName,
 } from "./tbo.hotel.shared.js";
-import { applyMarginWithFloor } from "../utils/margin.js";
+import { applyMarginWithFloor, hotelMarginBase } from "../utils/margin.js";
 import { resolveMargin, hotelCountries, isInternationalCountry } from "./sbtMargin.js";
 import { sbtLogger } from "../utils/logger.js";
 import { TBO_URLS } from "../config/tboUrls.js";
@@ -67,6 +67,28 @@ export interface HotelSearchOutput {
   apiErrorBatches: number;
   totalBatches: number;
   marginPct: number;
+  /** With opts.firstResultsMs: the batches still being priced (null = this is everything). */
+  pending?: HotelSearchPending | null;
+}
+
+export interface HotelSearchOptions {
+  /** Return at this many ms with the batches priced so far (never an empty page
+   *  while batches are out); the rest come through `pending`. Omit = wait for all. */
+  firstResultsMs?: number;
+}
+
+/** The rest of a search that returned early. */
+export interface HotelSearchPending {
+  /** Batches still out (a retry included). */
+  outstanding(): number;
+  /** Hotels priced and not yet taken. */
+  available(): number;
+  /** Resolves when another batch is in, everything is in, or `ms` passes. */
+  waitForMore(ms: number): Promise<void>;
+  /** Hotels priced since the last take — metadata and margin applied like the first page. */
+  takeMore(): Promise<any[]>;
+  /** Every batch is in. */
+  settled: Promise<void>;
 }
 
 export type HotelSearchError =
@@ -87,27 +109,198 @@ const ALLOWED_MEAL_TYPES = new Set([
 
 // Phase 4 perf fix: price only the top-N best hotels (by star rating) read from
 // the local catalog, instead of the full live city code list (3.5k–13k codes →
-// ~49–134 serial batches). 400 codes → ~4 batches → ~1 wave. Tunable.
+// ~49–134 serial batches). Tunable.
 // NOTE: hotels ranked below SEARCH_TOP_N do NOT appear until pagination lands.
 const SEARCH_TOP_N = 400;
 
-// Phase 4 perf lever 1: how many TBO /Search pricing calls run in parallel.
-// Each pricing call is TBO-server-bound (p50 ~1.5s, p90 ~11s), NOT network-bound,
-// so overlapping more of them shrinks wall-clock. 400 codes / 100 per batch = 4
-// batches, so anything >=4 prices Dubai in a single wave. Kept env-tunable so we
-// can dial it up/down WITHOUT a redeploy if TBO rate-limits (watch logs for 429 /
-// throttle). Start moderate (16); do not max out blindly.
-const SEARCH_MAX_CONCURRENT = (() => {
-  const n = Number(process.env.SBT_SEARCH_MAX_CONCURRENT);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 16;
-})();
+function envInt(name: string, fallback: number, min: number): number {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
+}
+
+// ── Fast first results (perf/hotel-search-fast) ─────────────────────────────
+// A search used to wait for its slowest TBO call: 4 calls of 100 hotels, TBO
+// allowed 23 s each, so one slow supplier held the whole page (10–14 s seen).
+// Now: calls of 50 hotels, TBO allowed 8 s, one retry for a call that times
+// out, and the route returns what is priced at ~4 s with the rest following.
+// All env-tunable without a redeploy (read per search).
+
+/** Hotels per TBO /Search call (was 100): a smaller call answers sooner, and a slow supplier holds back 50 hotels, not 100. */
+export const searchBatchSize = () => envInt("SBT_SEARCH_BATCH_SIZE", 50, 1);
+/** TBO /Search calls one search runs at once: 8 = a 400-hotel city search in one wave (8 × 50). */
+const searchMaxConcurrent = () => envInt("SBT_SEARCH_MAX_CONCURRENT", 8, 1);
+/** TBO /Search calls in flight across every search on this instance; more wait their turn, never dropped. */
+const searchGlobalMax = () => envInt("SBT_SEARCH_GLOBAL_MAX", 24, 1);
+/** Seconds TBO may spend on one /Search call (its ResponseTime; was 23). */
+export const searchTboResponseSeconds = () => envInt("SBT_SEARCH_TBO_RESPONSE_S", 8, 1);
+/** Our hard stop on one call: TBO's allowance plus network time. */
+const searchCallTimeoutMs = () => envInt("SBT_SEARCH_CALL_TIMEOUT_MS", searchTboResponseSeconds() * 1000 + 1500, 100);
 
 // Guardrail: retry a pricing batch that TBO throttles (HTTP 429/503) instead of
-// silently dropping those ~100 hotels. Small exponential backoff with jitter.
+// silently dropping those hotels. Small exponential backoff with jitter.
 const SEARCH_BATCH_MAX_RETRIES = (() => {
   const n = Number(process.env.SBT_SEARCH_BATCH_MAX_RETRIES);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 2;
 })();
+
+/** At most `max()` tasks at once; the rest queue in order (a slot is handed straight to the next). */
+function makeLimiter(max: () => number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  return async function run<T>(task: () => Promise<T>): Promise<T> {
+    if (active >= max()) await new Promise<void>((resolve) => queue.push(resolve));
+    else active++;
+    try {
+      return await task();
+    } finally {
+      const next = queue.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+const globalSearchLimiter = makeLimiter(searchGlobalMax);
+
+// ── Short price cache ────────────────────────────────────────────────────────
+// TBO's own reply per call (same 50 hotels + dates + rooms + nationality +
+// filters), BEFORE metadata and margin: every search prices it again for its
+// own workspace. Reused for 3 min; the session clock of a search that reuses
+// a reply starts when TBO gave that reply (BookingCodes are TBO's from then),
+// so a cache hit never stretches the 40-min session. PreBook re-checks the
+// live price before payment, as always.
+export const SEARCH_CACHE_TTL_MS = 3 * 60_000;
+const SEARCH_CACHE_MAX = 200;
+type CachedBatch = { at: number; hotels: any[] };
+const batchCache = new Map<string, CachedBatch>();
+
+function cachedBatch(key: string, now: number): CachedBatch | null {
+  const hit = batchCache.get(key);
+  if (!hit) return null;
+  if (now - hit.at >= SEARCH_CACHE_TTL_MS) {
+    batchCache.delete(key);
+    return null;
+  }
+  return { at: hit.at, hotels: structuredClone(hit.hotels) };
+}
+function storeBatch(key: string, at: number, hotels: any[]): void {
+  for (const [k, v] of batchCache) {
+    if (batchCache.size < SEARCH_CACHE_MAX && Date.now() - v.at < SEARCH_CACHE_TTL_MS) break;
+    batchCache.delete(k); // oldest first (Map keeps insertion order)
+  }
+  batchCache.set(key, { at, hotels: structuredClone(hotels) });
+}
+/** Tests / admin: forget every cached reply. */
+export function clearHotelSearchCache(): void {
+  batchCache.clear();
+}
+
+type TboCallResult = { data: any } | { failed: "timeout" | "network" };
+
+/** One TBO /Search call, stopped at searchCallTimeoutMs; throttles retried as before. */
+async function callTboSearch(payload: Record<string, unknown>, label: string, traceId: string): Promise<TboCallResult> {
+  let attempt = 0;
+  for (;;) {
+    const t0 = Date.now();
+    const timeoutMs = searchCallTimeoutMs();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const r = await fetch(TBO_URLS.SEARCH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: hotelAuthHeader() },
+        body: JSON.stringify(payload),
+        signal: ac.signal,
+      });
+      // Guardrail: TBO throttle → retry with backoff. Honor Retry-After if sent.
+      if ((r.status === 429 || r.status === 503) && attempt < SEARCH_BATCH_MAX_RETRIES) {
+        const retryAfterMs = Number(r.headers.get("retry-after")) * 1000;
+        const backoff = Number.isFinite(retryAfterMs) && retryAfterMs > 0
+          ? retryAfterMs
+          : 400 * 2 ** attempt + Math.floor(Math.random() * 200);
+        console.warn(
+          `[hotel-search] TBO throttle (HTTP ${r.status}) on ${label}, attempt ${attempt + 1}/${SEARCH_BATCH_MAX_RETRIES} — retrying in ${backoff}ms`,
+        );
+        attempt++;
+        clearTimeout(timer);
+        await new Promise((res) => setTimeout(res, backoff));
+        continue;
+      }
+      const data = await r.json();
+      logTBOCall({
+        method: label,
+        traceId,
+        request: payload,
+        response: r.ok ? data : { httpStatus: r.status, body: data },
+        durationMs: Date.now() - t0,
+      });
+      return { data };
+    } catch {
+      const timedOut = ac.signal.aborted;
+      logTBOCall({
+        method: label,
+        traceId,
+        request: payload,
+        response: { error: timedOut ? `timeout after ${timeoutMs}ms` : "fetch failed" },
+        durationMs: Date.now() - t0,
+      });
+      return { failed: timedOut ? "timeout" : "network" };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** TBO's hotels in a /Search reply (either shape), rooms normalised; null = no result list. */
+function hotelsOfReply(d: any): any[] | null {
+  const list = d?.HotelResult ?? d?.HotelSearchResult?.HotelResults;
+  if (!Array.isArray(list)) return null;
+  return list.map((hotel: any) => {
+    if (Array.isArray(hotel?.Rooms)) hotel.Rooms = hotel.Rooms.map((rm: any) => normalizeRoom(rm));
+    return hotel;
+  });
+}
+
+type BatchOutcome = {
+  hotels: any[];
+  /** false = TBO error or no answer (counts towards "service unavailable"). */
+  ok: boolean;
+  /** Timed out / failed twice: these hotels are left out of this search. */
+  dropped: boolean;
+};
+
+/** Price one batch: TBO's reply, or — on a timeout / network failure — one retry. */
+async function priceBatch(
+  idx: number,
+  payload: Record<string, unknown>,
+  cacheKey: string,
+  traceId: string,
+): Promise<BatchOutcome> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const startedAt = Date.now();
+    const res = await globalSearchLimiter(() =>
+      callTboSearch(payload, `HotelSearch_batch${idx}${attempt ? "_retry" : ""}`, traceId),
+    );
+    if ("failed" in res) {
+      if (attempt === 0) {
+        console.warn(`[hotel-search] ${traceId} batch ${idx} ${res.failed} — retrying once`);
+        continue;
+      }
+      sbtLogger.warn("[hotel-search] batch dropped after one retry — its hotels are not shown", {
+        traceId, batch: idx, reason: res.failed, hotels: String(payload.HotelCodes || "").split(",").length,
+      });
+      return { hotels: [], ok: false, dropped: true };
+    }
+    const hotels = hotelsOfReply(res.data);
+    if (hotels) {
+      if (hotels.length) storeBatch(cacheKey, startedAt, hotels);
+      return { hotels, ok: true, dropped: false };
+    }
+    const d = res.data;
+    const failed = d == null || (d.ResponseStatus !== undefined && d.ResponseStatus !== 1);
+    return { hotels: [], ok: !failed, dropped: false };
+  }
+  return { hotels: [], ok: false, dropped: true };
+}
 
 // TBO stores star rating as an enum string ("FiveStar".."OneStar", "All" =
 // unrated) in the static catalog, but some rows/sources carry a bare integer.
@@ -129,15 +322,18 @@ function ratingToInt(r: unknown): number {
  *  1. Resolve hotel codes (direct list, or city → fetchHotelCodeList)
  *  2. Drift-correct CityCode against TBO's live CityList if CityName given
  *  3. Validate PaxRooms + Filters
- *  4. Fan out parallel batched TBO Search calls (chunks of 100, max 5 concurrent)
+ *  4. Fan out batched TBO Search calls (50 hotels each, 3-min cache, one retry
+ *     for a call that times out) — see "Fast first results" above
  *  5. Dedupe by HotelCode, merge metadata, sort by cheapest TotalFare
- *  6. Apply workspace margin (RSP-floor aware) and return
+ *  6. Apply workspace margin (RSP-floor aware) and return — everything, or with
+ *     opts.firstResultsMs what is in by then plus `pending` for the rest
  *
  * No side-effects on shared caches — the caller decides whether to register
  * BookingCode timestamps for session-age validation.
  */
 export async function searchHotels(
   input: HotelSearchInput,
+  opts: HotelSearchOptions = {},
 ): Promise<HotelSearchOutput | HotelSearchError> {
   const {
     CityCode,
@@ -273,7 +469,8 @@ export async function searchHotels(
   }
 
   // 2. Chunk codes
-  const chunks = chunk(allCodes, 100);
+  const batchSize = searchBatchSize();
+  const chunks = chunk(allCodes, batchSize);
 
   // 3. PaxRooms
   const PaxRooms = (Rooms || [{ Adults: 1, Children: 0, ChildrenAges: null }]).map(
@@ -305,150 +502,102 @@ export async function searchHotels(
     filtersPayload.StarRating = Number(reqFilters.StarRating);
   }
 
-  // 5. Fan-out TBO Search calls (SEARCH_MAX_CONCURRENT in parallel per wave)
-  const MAX_CONCURRENT = SEARCH_MAX_CONCURRENT;
-  let allResults: any[] = [];
+  // 5. Price every batch (cache first, then TBO). At most searchMaxConcurrent()
+  //    calls of this search at once and searchGlobalMax() across all searches.
+  const searchTraceId = `hotel-search-${randomUUID().slice(0, 8)}`;
+  const searchStartedAt = Date.now();
+  const tboParams = { CheckIn, CheckOut, GuestNationality, PaxRooms, Filters: filtersPayload };
+  const perSearch = makeLimiter(searchMaxConcurrent);
+  // The session clock starts at the oldest TBO reply this search shows: a
+  // cached reply is TBO's from when it was given (its BookingCodes too).
+  let searchedAt = searchStartedAt;
+
+  const seen = new Set<string>();
+  const arrived: any[] = []; // priced, not yet handed out
+  let outstanding = chunks.length;
   let apiErrorBatches = 0;
   let totalBatches = 0;
-  let throttledRetries = 0;
-  const searchTraceId = `hotel-search-${randomUUID().slice(0, 8)}`;
-
-  for (let i = 0; i < chunks.length; i += MAX_CONCURRENT) {
-    const batch = chunks.slice(i, i + MAX_CONCURRENT);
-    const promises = batch.map(async (hotelCodeChunk, batchIdx) => {
-      const tboPayload = {
-        CheckIn,
-        CheckOut,
-        HotelCodes: hotelCodeChunk.join(","),
-        GuestNationality,
-        PaxRooms,
-        ResponseTime: 23,
-        IsDetailedResponse: true,
-        Filters: filtersPayload,
-      };
-      const t0 = Date.now();
-      let attempt = 0;
-      for (;;) {
-        try {
-          const r = await fetch(TBO_URLS.SEARCH, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: hotelAuthHeader(),
-            },
-            body: JSON.stringify(tboPayload),
-          });
-          // Guardrail: TBO throttle → retry with backoff rather than dropping
-          // these ~100 hotels into apiErrorBatches. Honor Retry-After if sent.
-          if ((r.status === 429 || r.status === 503) && attempt < SEARCH_BATCH_MAX_RETRIES) {
-            const retryAfterMs = Number(r.headers.get("retry-after")) * 1000;
-            const backoff = Number.isFinite(retryAfterMs) && retryAfterMs > 0
-              ? retryAfterMs
-              : 400 * 2 ** attempt + Math.floor(Math.random() * 200);
-            console.warn(
-              `[hotel-search] TBO throttle (HTTP ${r.status}) on batch ${i + batchIdx}, attempt ${attempt + 1}/${SEARCH_BATCH_MAX_RETRIES} — retrying in ${backoff}ms`,
-            );
-            throttledRetries++;
-            attempt++;
-            await new Promise((res) => setTimeout(res, backoff));
-            continue;
-          }
-          const data = await r.json();
-          logTBOCall({
-            method: `HotelSearch_batch${i + batchIdx}`,
-            traceId: searchTraceId,
-            request: tboPayload,
-            response: r.ok ? data : { httpStatus: r.status, body: data },
-            durationMs: Date.now() - t0,
-          });
-          return data;
-        } catch {
-          logTBOCall({
-            method: `HotelSearch_batch${i + batchIdx}`,
-            traceId: searchTraceId,
-            request: tboPayload,
-            response: { error: "fetch failed" },
-            durationMs: Date.now() - t0,
-          });
-          return null;
-        }
-      }
-    });
-    const results = await Promise.all(promises);
-    for (const r of results) {
-      totalBatches++;
-      const d = r as any;
-      const enrichRooms = (hotel: any) => {
-        if (Array.isArray(hotel?.Rooms)) {
-          hotel.Rooms = hotel.Rooms.map((rm: any) => normalizeRoom(rm));
-        }
-        return hotel;
-      };
-      if (d?.HotelResult) {
-        for (const h of d.HotelResult) allResults.push(enrichRooms(h));
-      } else if (d?.HotelSearchResult?.HotelResults) {
-        for (const h of d.HotelSearchResult.HotelResults) allResults.push(enrichRooms(h));
-      } else if (d == null || (d.ResponseStatus !== undefined && d.ResponseStatus !== 1)) {
-        apiErrorBatches++;
-      }
-    }
-  }
-
-  console.info(
-    `[hotel-search] Fan-out done: ${totalBatches} batch(es), concurrency=${MAX_CONCURRENT}, ` +
-      `waves=${Math.ceil(chunks.length / MAX_CONCURRENT)}, throttledRetries=${throttledRetries}, ` +
-      `apiErrorBatches=${apiErrorBatches}`,
-  );
-
-  // 6. Dedupe by HotelCode (spec line 21)
-  {
-    const seen = new Set<string>();
-    const deduped: any[] = [];
-    let duplicateCount = 0;
-    for (const hotel of allResults) {
-      const code = String(hotel?.HotelCode ?? "");
-      if (!code) continue;
-      if (seen.has(code)) {
-        duplicateCount++;
-        continue;
-      }
+  let cachedBatches = 0;
+  let droppedBatches = 0;
+  const waiters: Array<() => void> = [];
+  const notify = () => {
+    for (const w of waiters.splice(0)) w();
+  };
+  const accept = (outcome: BatchOutcome) => {
+    totalBatches++;
+    outstanding--;
+    if (!outcome.ok) apiErrorBatches++;
+    if (outcome.dropped) droppedBatches++;
+    for (const h of outcome.hotels) {
+      const code = String(h?.HotelCode ?? "");
+      if (!code || seen.has(code)) continue; // dedupe across batches
       seen.add(code);
-      deduped.push(hotel);
+      arrived.push(h);
     }
-    if (duplicateCount > 0) {
-      console.warn(
-        `[hotel-search] Deduped ${duplicateCount} duplicate HotelCode(s) across ${chunks.length} parallel batches`,
-      );
-    }
-    allResults = deduped;
-  }
+    notify();
+  };
 
-  // 7. Merge metadata
-  for (const hotel of allResults) {
-    const meta = hotelMeta.get(hotel.HotelCode);
-    if (meta) {
-      hotel.HotelName = meta.HotelName;
-      hotel.HotelRating = meta.HotelRating;
-      hotel.Address = meta.Address;
-      hotel.Latitude = meta.Latitude;
-      hotel.Longitude = meta.Longitude;
-      hotel.CityName = tidyCityName(meta.CityName);
-      hotel.CountryName = meta.CountryName;
-      // The hotel's own city (area searches span cities; a booking saves it).
-      if ((meta as any).CityCode) hotel.CityCode = String((meta as any).CityCode);
+  const tasks: Promise<void>[] = [];
+  chunks.forEach((hotelCodeChunk, idx) => {
+    const payload = {
+      CheckIn,
+      CheckOut,
+      HotelCodes: hotelCodeChunk.join(","),
+      GuestNationality,
+      PaxRooms,
+      ResponseTime: searchTboResponseSeconds(),
+      IsDetailedResponse: true,
+      Filters: filtersPayload,
+    };
+    const key = JSON.stringify([payload.HotelCodes, tboParams]);
+    const hit = cachedBatch(key, searchStartedAt);
+    if (hit) {
+      cachedBatches++;
+      searchedAt = Math.min(searchedAt, hit.at);
+      accept({ hotels: hit.hotels, ok: true, dropped: false });
+      return;
     }
-    if (!hotel.CityCode && searchedCityCode) hotel.CityCode = searchedCityCode;
-  }
-
-  // 8. Sort by cheapest room TotalFare
-  allResults.sort((a, b) => {
-    const fa = a.Rooms?.[0]?.TotalFare ?? a.TotalFare ?? a.MinimumRate ?? Infinity;
-    const fb = b.Rooms?.[0]?.TotalFare ?? b.TotalFare ?? b.MinimumRate ?? Infinity;
-    return fa - fb;
+    tasks.push(
+      perSearch(() => priceBatch(idx, payload, key, searchTraceId))
+        .catch((): BatchOutcome => ({ hotels: [], ok: false, dropped: true }))
+        .then(accept),
+    );
   });
 
-  // 9. Empty / all-error case
-  if (allResults.length === 0) {
+  const allDone = Promise.all(tasks).then(() => {
+    console.info(
+      `[hotel-search] Fan-out done: ${totalBatches} batch(es) of ${batchSize}, concurrency=${searchMaxConcurrent()}, ` +
+        `cached=${cachedBatches}, dropped=${droppedBatches}, apiErrorBatches=${apiErrorBatches}, ` +
+        `hotels=${seen.size}, ms=${Date.now() - searchStartedAt}, traceId=${searchTraceId}`,
+    );
+  });
+
+  /** Resolves when another batch is in, everything is in, or `ms` passes. */
+  const waitForMore = (ms: number) =>
+    outstanding === 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, Math.max(0, ms));
+          waiters.push(() => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+
+  // 6. The first page: every batch (no budget), or what is in at the budget —
+  //    never an empty page while batches are still out.
+  const budget = opts.firstResultsMs;
+  if (typeof budget !== "number") {
+    await allDone;
+  } else {
+    const deadline = searchStartedAt + budget;
+    while (outstanding > 0 && Date.now() < deadline) await waitForMore(deadline - Date.now());
+    while (outstanding > 0 && arrived.length === 0) await waitForMore(60_000);
+  }
+
+  const firstRaw = arrived.splice(0);
+  if (firstRaw.length === 0) {
+    // Every batch is in and none priced a hotel.
     if (apiErrorBatches > 0 && totalBatches > 0 && apiErrorBatches >= totalBatches) {
       return {
         ok: false,
@@ -465,50 +614,98 @@ export async function searchHotels(
     };
   }
 
-  // 10. Margin (RSP-floor aware): the workspace's percent (services/sbtMargin.ts),
-  // domestic or international per hotel from the hotel / city master — never
-  // the request's CountryCode. Each hotel carries its percent as
-  // `_marginPercent` (a cost key: customerHotelResults reads it, never sends it).
-  // An area search has no searched city: the stored area row's country is the
-  // last fallback, so a domestic hotel never gets the international margin.
-  const countries = await hotelCountries(allResults.map((h: any) => h?.HotelCode), searchedCityCode);
-  const countryOf = (code: string) =>
-    countries.get(code) || String((input.HotelMeta ?? []).find((m) => m?.HotelCode === code)?.CountryCode || "").toUpperCase();
-  const [domestic, international] = await Promise.all([
+  // 7. Metadata + margin, the same for the first page and every late batch.
+  const margins = Promise.all([
     resolveMargin(input.workspaceId, "hotel", false),
     resolveMargin(input.workspaceId, "hotel", true),
   ]);
-  const hotelsWithMargin: any[] = allResults.map((hotel: any) => {
-    const intl = isInternationalCountry(countryOf(String(hotel?.HotelCode ?? "")));
-    const pct = (intl ? international : domestic).pct;
-    return {
-      ...hotel,
-      _marginPercent: pct,
-      _isInternational: intl,
-      Rooms: hotel.Rooms?.map((room: any) => {
-        const net = room.TotalFare ?? 0;
-        const rsp = typeof room.recommendedSellingRate === "number"
-          ? room.recommendedSellingRate
-          : null;
-        return {
-          ...room,
-          _displayTotalFare: applyMarginWithFloor(net, pct, rsp),
-        };
-      }),
-    };
-  });
+  const finalize = async (raw: any[]): Promise<any[]> => {
+    for (const hotel of raw) {
+      const meta = hotelMeta.get(hotel.HotelCode);
+      if (meta) {
+        hotel.HotelName = meta.HotelName;
+        hotel.HotelRating = meta.HotelRating;
+        hotel.Address = meta.Address;
+        hotel.Latitude = meta.Latitude;
+        hotel.Longitude = meta.Longitude;
+        hotel.CityName = tidyCityName(meta.CityName);
+        hotel.CountryName = meta.CountryName;
+        // The hotel's own city (area searches span cities; a booking saves it).
+        if ((meta as any).CityCode) hotel.CityCode = String((meta as any).CityCode);
+      }
+      if (!hotel.CityCode && searchedCityCode) hotel.CityCode = searchedCityCode;
+    }
+
+    // Cheapest room first.
+    raw.sort((a, b) => {
+      const fa = a.Rooms?.[0]?.TotalFare ?? a.TotalFare ?? a.MinimumRate ?? Infinity;
+      const fb = b.Rooms?.[0]?.TotalFare ?? b.TotalFare ?? b.MinimumRate ?? Infinity;
+      return fa - fb;
+    });
+
+    // Margin (RSP-floor aware): the workspace's percent (services/sbtMargin.ts),
+    // domestic or international per hotel from the hotel / city master — never
+    // the request's CountryCode. Each hotel carries its percent as
+    // `_marginPercent` (a cost key: customerHotelResults reads it, never sends it).
+    // An area search has no searched city: the stored area row's country is the
+    // last fallback, so a domestic hotel never gets the international margin.
+    const countries = await hotelCountries(raw.map((h: any) => h?.HotelCode), searchedCityCode);
+    const countryOf = (code: string) =>
+      countries.get(code) || String((input.HotelMeta ?? []).find((m) => m?.HotelCode === code)?.CountryCode || "").toUpperCase();
+    const [domestic, international] = await margins;
+    return raw.map((hotel: any) => {
+      const intl = isInternationalCountry(countryOf(String(hotel?.HotelCode ?? "")));
+      const pct = (intl ? international : domestic).pct;
+      return {
+        ...hotel,
+        _marginPercent: pct,
+        _isInternational: intl,
+        Rooms: hotel.Rooms?.map((room: any) => {
+          const rsp = typeof room.recommendedSellingRate === "number"
+            ? room.recommendedSellingRate
+            : null;
+          return {
+            ...room,
+            _displayTotalFare: applyMarginWithFloor(hotelMarginBase(room), pct, rsp),
+          };
+        }),
+      };
+    });
+  };
+
+  const hotels = await finalize(firstRaw);
   // Domestic percent for anything not classified per hotel.
-  const marginPct = domestic.pct;
+  const marginPct = (await margins)[0].pct;
+
+  const pending: HotelSearchPending | null = outstanding > 0
+    ? {
+        outstanding: () => outstanding,
+        available: () => arrived.length,
+        waitForMore,
+        takeMore: () => {
+          const raw = arrived.splice(0);
+          return raw.length ? finalize(raw) : Promise.resolve([]);
+        },
+        settled: allDone,
+      }
+    : null;
+  if (pending) {
+    console.info(
+      `[hotel-search] First results: ${hotels.length} hotel(s) from ${totalBatches}/${chunks.length} batch(es) ` +
+        `at ${Date.now() - searchStartedAt}ms, more coming, traceId=${searchTraceId}`,
+    );
+  }
 
   return {
     ok: true,
-    hotels: hotelsWithMargin,
+    hotels,
     searchId: randomUUID(),
-    searchTs: Date.now(),
+    searchTs: searchedAt,
     cityName: CityName || "",
     countryCode: CountryCode,
     apiErrorBatches,
     totalBatches,
     marginPct,
+    pending,
   };
 }

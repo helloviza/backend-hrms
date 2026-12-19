@@ -116,11 +116,13 @@ export function parseHotelPolicies(raw) {
     for (const c of conditions) {
         if (typeof c !== "string")
             continue;
-        const ciMatch = c.match(/CheckIn\s+Time[-–]Begin\s*:\s*(.+)/i);
-        if (ciMatch && !checkInTime)
+        // "CheckIn Time-Begin: 3:00 PM", or both in one line: "CheckInTime: 12:00
+        // CheckOutTime: 12:00" — a value ends where the next "Check…" starts.
+        const ciMatch = c.match(/CheckIn\s*Time(?:[-–]Begin)?\s*:\s*(.+?)(?=\s+Check|$)/i);
+        if (ciMatch && !checkInTime && ciMatch[1].trim())
             checkInTime = ciMatch[1].trim();
-        const coMatch = c.match(/CheckOut\s+Time\s*:\s*(.+)/i);
-        if (coMatch && !checkOutTime)
+        const coMatch = c.match(/CheckOut\s*Time\s*:\s*(.+?)(?=\s+Check|$)/i);
+        if (coMatch && !checkOutTime && coMatch[1].trim())
             checkOutTime = coMatch[1].trim();
     }
     return { checkInTime, checkOutTime, minimumAge: null };

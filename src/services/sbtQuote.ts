@@ -14,7 +14,7 @@
 //             stripHotelCost                          any other hotel payload (book, voucher…)
 //   bookings  customerFlightBooking / customerHotelBooking   booking documents sent to customers
 import SBTPayment from "../models/SBTPayment.js";
-import { applyMargin, applyMarginWithFloor } from "../utils/margin.js";
+import { applyMargin, applyMarginWithFloor, hotelMarginBase } from "../utils/margin.js";
 import { pctForFlight, type RouteMargins } from "./sbtMargin.js";
 import { callerScope, loadScopedQuote, FARE_EXPIRED, type Refusal } from "./sbtPaymentGate.js";
 import { sbtLogger } from "../utils/logger.js";
@@ -374,7 +374,9 @@ export function customerRoom(room: AnyObj, marginPct: number, selling?: number):
   const net = num(room?.TotalFare ?? room?.NetAmount);
   const rsp = typeof room?.RecommendedSellingRate === "number" ? room.RecommendedSellingRate
     : typeof room?.recommendedSellingRate === "number" ? room.recommendedSellingRate : null;
-  const total = typeof selling === "number" ? selling : applyMarginWithFloor(net, marginPct, rsp);
+  // F22: margin on max(TotalFare, NetAmount - TDS), the same base as search and PreBook.
+  const base = typeof room?.TotalFare === "number" ? hotelMarginBase(room) : net;
+  const total = typeof selling === "number" ? selling : applyMarginWithFloor(base, marginPct, rsp);
   const dayRates = Array.isArray(room?.DayRates) ? room.DayRates : [];
   const roomCount = Math.max(1, dayRates.length || (Array.isArray(room?.Name) ? room.Name.length : 1));
   const nights = Math.max(1, Array.isArray(dayRates[0]) ? dayRates[0].length : 1);

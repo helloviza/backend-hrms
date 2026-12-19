@@ -21,7 +21,7 @@ import { logTBOCall } from "../utils/tboFileLogger.js";
 import { scopedFindById } from "../middleware/scopedFindById.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
 import { requireFeature } from "../middleware/requireFeature.js";
-import { applyMarginWithFloor, violatesRspFloor } from "../utils/margin.js";
+import { applyMarginWithFloor, hotelMarginBase, violatesRspFloor } from "../utils/margin.js";
 import {
   resolveMargin,
   marginRecord,
@@ -44,7 +44,7 @@ import {
   tidyCityName,
 } from "../services/tbo.hotel.shared.js";
 import { normalizeSearch } from "../jobs/static-data-refresh.js";
-import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
+import { searchHotels, isHotelSearchError, type HotelSearchPending } from "../services/tbo.hotel.search.service.js";
 import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
 import {
   areasRebuildStatus,
@@ -1010,6 +1010,59 @@ router.get("/cities", async (req: any, res: any) => {
 });
 
 // ─── 2. POST /search ─────────────────────────────────────────────────────────
+//
+// Fast first results: the reply carries what TBO priced by ~4 s (or everything,
+// if sooner) with `moreComing`; the browser then calls POST /search/more with
+// the SearchId until moreComing is false. Late hotels are priced, recorded for
+// the session clock and shaped exactly like the first page, so every hotel
+// goes through the same PreBook / Book path with the same 40-min session.
+
+/** ms to the first reply (env SBT_HOTEL_FIRST_RESULTS_MS, default 4000). */
+export function hotelFirstResultsMs(): number {
+  const n = Number(process.env.SBT_HOTEL_FIRST_RESULTS_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 4000;
+}
+/** How long one /search/more waits for a batch when nothing new is in yet. */
+const MORE_WAIT_MS = 2500;
+/** A search's late batches are kept this long after it started (the browser stops at 25 s). */
+const PENDING_SEARCH_TTL_MS = 90_000;
+
+type PendingSearch = {
+  userId: string;
+  pending: HotelSearchPending;
+  /** Area distance / order, as the first page. */
+  shape: (hotels: any[]) => any[];
+  searchedAt: Date;
+  marginPct: number;
+  createdAt: number;
+};
+/** Searches still pricing late batches, by SearchId (this instance; one runs in prod). */
+const pendingSearches = new Map<string, PendingSearch>();
+function sweepPendingSearches(now = Date.now()): void {
+  for (const [id, p] of pendingSearches) {
+    if (now - p.createdAt > PENDING_SEARCH_TTL_MS) pendingSearches.delete(id);
+  }
+}
+/** Tests: forget every pending search. */
+export function clearPendingHotelSearches(): void {
+  pendingSearches.clear();
+}
+
+/** Record a page of hotels for the 40-min session clock (PreBook / Book check it). */
+async function recordSearchedHotels(hotels: any[], searchedAt: Date): Promise<void> {
+  const searched: Array<{ bookingCode?: unknown; hotelCode?: unknown; international?: boolean | null }> = [];
+  for (const h of hotels) {
+    const international = typeof h?._isInternational === "boolean" ? h._isInternational : null;
+    if (h?.HotelCode) searched.push({ hotelCode: String(h.HotelCode), international });
+    if (Array.isArray(h?.Rooms)) {
+      for (const r of h.Rooms) {
+        if (r?.BookingCode) searched.push({ bookingCode: r.BookingCode, international });
+      }
+    }
+  }
+  if (searched.length) await recordHotelSearch(searchedAt, searched);
+}
+
 
 router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any) => {
   try {
@@ -1053,7 +1106,7 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       ...(near ? { HotelMeta: near.map(nearHotelMeta) } : {}),
       Filters: req.body?.Filters,
       workspaceId: req.workspaceObjectId,
-    });
+    }, { firstResultsMs: hotelFirstResultsMs() });
 
     if (isHotelSearchError(result)) {
       if (result.status === 400) {
@@ -1066,31 +1119,37 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
     }
 
     // Area search: distance on each hotel ("x km away"), nearest first.
-    if (near) {
-      const km = new Map(near.map((h) => [h.hotelCode, h.distanceKm]));
-      result.hotels = (result.hotels as any[])
-        .filter((h) => km.has(String(h?.HotelCode)))
-        .map((h) => ({ ...h, distanceKm: km.get(String(h.HotelCode)) }))
-        .sort((a, b) => a.distanceKm - b.distanceKm);
-    }
+    const km = near ? new Map(near.map((h) => [h.hotelCode, h.distanceKm])) : null;
+    const shape = (hotels: any[]): any[] =>
+      km
+        ? hotels
+            .filter((h) => km.has(String(h?.HotelCode)))
+            .map((h) => ({ ...h, distanceKm: km.get(String(h.HotelCode)) }))
+            .sort((a, b) => a.distanceKm - b.distanceKm)
+        : hotels;
+    result.hotels = shape(result.hotels as any[]);
 
     // Register BookingCodes for 40-minute session-age validation used by
     // /prebook and /book. Concierge's read-only search path does not need
     // this — it never proceeds to prebook on its own endpoint.
     searchCache.set(result.searchId, { data: result.hotels, ts: result.searchTs });
-    const searched: Array<{ bookingCode?: unknown; hotelCode?: unknown; international?: boolean | null }> = [];
-    for (const h of result.hotels as any[]) {
-      const international = typeof h?._isInternational === "boolean" ? h._isInternational : null;
-      if (h?.HotelCode) searched.push({ hotelCode: String(h.HotelCode), international });
-      if (Array.isArray(h?.Rooms)) {
-        for (const r of h.Rooms) {
-          if (r?.BookingCode) searched.push({ bookingCode: r.BookingCode, international });
-        }
-      }
-    }
     // Before replying, so a /prebook straight after (any instance) finds it.
+    // One clock for the whole search: late hotels are recorded with this time.
     const searchedAt = new Date(result.searchTs || Date.now());
-    await recordHotelSearch(searchedAt, searched);
+    await recordSearchedHotels(result.hotels as any[], searchedAt);
+
+    const moreComing = !!result.pending && result.pending.outstanding() > 0;
+    if (result.pending && moreComing) {
+      sweepPendingSearches();
+      pendingSearches.set(result.searchId, {
+        userId: String(req.user?.id ?? req.user?._id ?? ""),
+        pending: result.pending,
+        shape,
+        searchedAt,
+        marginPct: result.marginPct,
+        createdAt: Date.now(),
+      });
+    }
 
     // Rooms from an allow-list: selling total + per-night selling rate, no net,
     // DayRates, RSP or commission (services/sbtQuote.ts customerRoom). Each
@@ -1104,11 +1163,43 @@ router.post("/search", requireSBT, requireHotelAccess, async (req: any, res: any
       // BookingCodes were recorded; the server's now lets the browser fix skew.
       sessionExpiresAt: new Date(searchedAt.getTime() + HOTEL_SESSION_TTL_MS).toISOString(),
       serverNow: new Date().toISOString(),
+      // More hotels are being priced: ask POST /search/more with this SearchId.
+      moreComing,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Hotel search failed";
     sbtLogger.error("Hotel search failed", { userId: req.user?.id, error: msg });
     res.status(500).json({ error: msg });
+  }
+});
+
+// ─── 2b. POST /search/more ───────────────────────────────────────────────────
+// The hotels a search priced after its first reply, priced and recorded the
+// same way. Waits up to MORE_WAIT_MS when nothing new is in yet. An unknown or
+// expired SearchId (or another user's) answers "nothing more" — never an error:
+// late hotels are a bonus, the first page stands on its own.
+router.post("/search/more", requireSBT, requireHotelAccess, async (req: any, res: any) => {
+  const searchId = String(req.body?.SearchId || "");
+  const done = () => res.json({ Hotels: [], SearchId: searchId, moreComing: false });
+  try {
+    sweepPendingSearches();
+    const p = pendingSearches.get(searchId);
+    if (!p || p.userId !== String(req.user?.id ?? req.user?._id ?? "")) return done();
+    if (p.pending.available() === 0 && p.pending.outstanding() > 0) {
+      await p.pending.waitForMore(MORE_WAIT_MS);
+    }
+    const hotels = p.shape(await p.pending.takeMore());
+    await recordSearchedHotels(hotels, p.searchedAt);
+    const moreComing = p.pending.outstanding() > 0 || p.pending.available() > 0;
+    if (!moreComing) pendingSearches.delete(searchId);
+    res.json({
+      Hotels: customerHotelResults(hotels, p.marginPct),
+      SearchId: searchId,
+      moreComing,
+    });
+  } catch (err: unknown) {
+    sbtLogger.warn("[HOTEL-SEARCH] late hotels not returned", { searchId, error: err instanceof Error ? err.message : String(err) });
+    done();
   }
 });
 
@@ -1205,7 +1296,13 @@ router.post("/prebook", requireAuth, requireSBT, async (req: any, res: any) => {
     // Whole rupee, rounded UP, never below the supplier's RSP (TBO cert spec
     // lines 1415/1746/1760) rounded up — so the charge is >= the floor even
     // when the percent is negative. The customer total is the exact charge.
-    const displayTotalFare = applyMarginWithFloor(prebookTotalFare, prebookMarginPct, recommendedSellingRate);
+    // F22: the margin applies to the larger of TotalFare and NetAmount - TDS
+    // (what TBO debits less the TDS we recover): the charge never starts below cost.
+    const displayTotalFare = applyMarginWithFloor(
+      hotelMarginBase(room0 ?? { TotalFare: prebookTotalFare }),
+      prebookMarginPct,
+      recommendedSellingRate,
+    );
 
     // Price change: the browser sends the SELLING total it showed (search
     // _displayTotalFare); compare it with the same selling computation now.

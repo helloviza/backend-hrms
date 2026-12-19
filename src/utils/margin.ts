@@ -125,6 +125,29 @@ export function applyMargin(netPrice: number, marginPercent: number): number {
 }
 
 /**
+ * The amount a hotel margin applies to: TBO's TotalFare, or — when TBO's
+ * NetAmount (what TBO debits us) less the TDS we recover is higher — that.
+ * A published fare's NetAmount is TotalFare + TDS on the commission, so this
+ * equals TotalFare there; it only lifts a room whose net is above it (F22).
+ * TDS = 2% of PriceBreakUp[0].AgentCommission, as PreBook computes it.
+ */
+export function hotelMarginBase(room: {
+  TotalFare?: unknown;
+  NetAmount?: unknown;
+  PriceBreakUp?: unknown;
+} | null | undefined): number {
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const total = num(room?.TotalFare);
+  const net = num(room?.NetAmount);
+  const breakup = Array.isArray(room?.PriceBreakUp) ? (room!.PriceBreakUp as any[])[0] : null;
+  const commission = num(breakup?.AgentCommission) ?? 0;
+  const tds = commission > 0 ? Math.round(commission * 0.02 * 100) / 100 : 0;
+  const realCost = net === null ? null : Math.round((net - tds) * 100) / 100;
+  if (total === null) return realCost ?? 0;
+  return realCost === null ? total : Math.max(total, realCost);
+}
+
+/**
  * applyMargin, never below a floor (hotels: the supplier's recommended selling
  * price, itself rounded up to the whole rupee). No floor when null / <= 0.
  */
