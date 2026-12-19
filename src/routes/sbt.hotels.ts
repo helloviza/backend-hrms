@@ -43,8 +43,10 @@ import {
 import { searchHotels, isHotelSearchError } from "../services/tbo.hotel.search.service.js";
 import { fetchHotelImages, fetchHotelDetails } from "../services/tbo.hotel.details.service.js";
 import {
+  areasRebuildStatus,
   hotelDetailsSyncStatus,
   rememberHotelDetails,
+  startAreasRebuildInBackground,
   startHotelDetailsSyncInBackground,
 } from "../services/hotelDetailsSync.js";
 import { searchHotelCatalog } from "../services/hotelCatalogSearch.js";
@@ -859,6 +861,14 @@ function areaRow(a: AreaSuggestion) {
   };
 }
 
+/** Area rows right after the leading city rows, before the hotel rows; the
+ *  city and hotel rows themselves are unchanged. */
+export function withAreasAfterCities<T extends { type?: string }>(base: T[], areas: T[]): T[] {
+  let n = 0;
+  while (n < base.length && base[n]?.type === "city") n++;
+  return [...base.slice(0, n), ...areas, ...base.slice(n)];
+}
+
 /** The Stage 1 typeahead (catalogue → typo match → capped live TBO). */
 async function stage1CityResults(q: string, priorityCode: string): Promise<any[]> {
   const missKey = missKeyOf(q, priorityCode);
@@ -959,7 +969,7 @@ router.get("/cities", async (req: any, res: any) => {
       hasLocalResult: base.length > 0,
       demo: isDemoUser(req.user),
     });
-    res.json(areas.length ? [...base, ...areas.map(areaRow)] : base);
+    res.json(areas.length ? withAreasAfterCities(base, areas.map(areaRow)) : base);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "City search failed";
     sbtLogger.error("Hotel city search failed", { error: msg });
@@ -3399,6 +3409,30 @@ router.post("/admin/hotel-details-sync", requirePlatformAdmin, async (_req: any,
   } catch (err: unknown) {
     sbtLogger.error("Hotel details sync trigger failed", { error: err instanceof Error ? err.message : String(err) });
     res.status(500).json({ error: "Could not start the hotel details sync" });
+  }
+});
+
+// Hotel areas (Stage 3): rebuild every city whose areas are due (built under
+// older rules, or older than its hotels) from the hotels already stored. No
+// TBO call; never at the same time as a details run (same lock). POST answers
+// 202 at once (409 while a run is going); GET is read-only.
+router.post("/admin/hotel-areas-rebuild", requirePlatformAdmin, async (_req: any, res: any) => {
+  try {
+    const r = await startAreasRebuildInBackground();
+    if (r.started) return res.status(202).json({ ok: true, started: true, due: r.due });
+    res.status(409).json({ ok: false, started: false, due: r.due, error: "A hotel details or areas run is already going" });
+  } catch (err: unknown) {
+    sbtLogger.error("Hotel areas rebuild trigger failed", { error: err instanceof Error ? err.message : String(err) });
+    res.status(500).json({ error: "Could not start the hotel areas rebuild" });
+  }
+});
+
+router.get("/admin/hotel-areas-rebuild", requirePlatformAdmin, async (_req: any, res: any) => {
+  try {
+    res.json({ ok: true, ...(await areasRebuildStatus()) });
+  } catch (err: unknown) {
+    sbtLogger.error("Hotel areas rebuild status failed", { error: err instanceof Error ? err.message : String(err) });
+    res.status(500).json({ error: "Could not read the hotel areas rebuild status" });
   }
 });
 

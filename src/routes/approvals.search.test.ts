@@ -856,7 +856,23 @@ describe("hotel picker: areas (Stage 3, switch SBT_HOTEL_AREA_SEARCH_ENABLED)", 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("switch on: area options come after cities and hotels, with position and radius, no prices", async () => {
+  it("switch on: area options come after cities, before hotels; city and hotel rows unchanged", async () => {
+    await col("tbocities").insertOne({ code: "900002", name: "Koramangala Town", searchName: "koramangala town", countryCode: "IN" });
+    await col("tbohotelmasters").insertOne({ hotelCode: "KI1", hotelName: "Koramangala Inn", searchName: "koramangala inn", cityCode: BLR, countryCode: "IN", rating: "ThreeStar" });
+    try {
+      const off = (await typeahead("koramangala")).body.results;
+      expect(off.map((x: any) => x.type)).toEqual(["city", "hotel"]);
+      process.env.SBT_HOTEL_AREA_SEARCH_ENABLED = "true";
+      const on = (await typeahead("koramangala")).body.results;
+      expect(on.map((x: any) => x.type)).toEqual(["city", "area", "hotel"]);
+      expect(on.filter((x: any) => x.type !== "area")).toEqual(off);
+    } finally {
+      await col("tbocities").deleteOne({ code: "900002" });
+      await col("tbohotelmasters").deleteOne({ hotelCode: "KI1" });
+    }
+  });
+
+  it("switch on: an area option has position and radius, no prices", async () => {
     process.env.SBT_HOTEL_AREA_SEARCH_ENABLED = "true";
     const r = await typeahead("koramangala");
     expect(r.body.results).toEqual([

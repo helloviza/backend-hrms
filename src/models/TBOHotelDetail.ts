@@ -71,6 +71,7 @@ const cityProgressSchema = new Schema(
     doneAt: { type: Date, default: null },
     retryAfter: { type: Date, default: null },
     areasBuiltAt: { type: Date, default: null }, // tbohotelareas rebuilt for this city (Stage 3)
+    areasVersion: { type: Number, default: 0 }, // AREA_RULES_VERSION those areas were built with
   },
   { collection: "tbohoteldetailscities", timestamps: false },
 );

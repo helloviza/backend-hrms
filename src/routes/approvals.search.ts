@@ -193,12 +193,15 @@ export async function hotelCityTypeahead(req: Request, res: Response, next: Next
     if (hotelAreaSearchEnabled()) {
       const user = (req as any).user;
       const areas = await areaSuggestions(q, { priorityCode, hasLocalResult: results.length > 0, demo: !user || isDemoUser(user) });
-      for (const a of areas) {
-        results.push({
+      // Right after the cities, before the hotels (the form shows the same order).
+      results.splice(
+        cities.length,
+        0,
+        ...areas.map((a): HotelPlaceOption => ({
           type: "area", name: a.name, city: a.cityName, country: "", countryCode: a.countryCode, cityCode: a.cityCode,
           lat: a.lat, lng: a.lng, radiusKm: a.radiusKm, hotelCount: a.hotelCount,
-        });
-      }
+        })),
+      );
     }
     res.json({ ok: true, results });
   } catch (err) {

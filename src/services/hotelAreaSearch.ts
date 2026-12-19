@@ -20,8 +20,17 @@
 // returns an area, LocationSearch / area inputs are ignored, Google is never
 // called — everything behaves as Stage 1.
 import logger from "../utils/logger.js";
-import { normalizeSearch } from "../jobs/static-data-refresh.js";
-import { TBOHotelArea, TBOHotelDetail } from "../models/TBOHotelDetail.js";
+import { TBOCity, normalizeSearch } from "../jobs/static-data-refresh.js";
+import { TBOHotelArea, TBOHotelDetail, TBOHotelDetailsCity } from "../models/TBOHotelDetail.js";
+
+/**
+ * The rules areas are derived with. Bump it when areaPhrases / deriveAreas /
+ * the city label change: a city whose areas were built under an older version
+ * is due again (hotelDetailsSync catchUpAreas / rebuildStaleAreas).
+ * 2 = short names ("HSR Layout", "MG Road"), TBO city label + aliases,
+ *     no numbers, "<area> <city>" merged into "<area>".
+ */
+export const AREA_RULES_VERSION = 2;
 
 export function hotelAreaSearchEnabled(): boolean {
   return String(process.env.SBT_HOTEL_AREA_SEARCH_ENABLED || "").trim().toLowerCase() === "true";
@@ -89,30 +98,87 @@ const KIND_WORDS = new Set([
   "jharkhand", "karnataka", "kerala", "madhya", "maharashtra", "manipur", "meghalaya", "mizoram", "nagaland",
   "odisha", "orissa", "punjab", "rajasthan", "sikkim", "tamil", "nadu", "telangana", "tripura", "uttar",
   "uttarakhand", "bengal", "delhi", "ncr", "kashmir", "jammu", "ladakh", "puducherry", "chandigarh",
+  // a district of the city, not a place in it ("Mumbai Suburban")
+  "suburban", "suburbs", "urban", "rural",
 ]);
 // Words that join a longer name: an area never ends on one ("Sheikh Mohammed Bin").
 const CONNECTORS = new Set(["bin", "al", "el", "de", "la", "da", "di", "du", "le", "ki", "ka", "ke", "ul", "e", "y"]);
-const isNumeric = (w: string) => /^\d+[a-z]{0,2}$/.test(w); // 12, 5th, 2a
+/** Any digit: house numbers, "5th", pincodes ("560025") — never part of an area name. */
+const hasDigit = (w: string) => /\d/.test(w);
 /** An area's hotels sit within this (80th percentile, km) — "Layout" spread over a city does not. */
 const MAX_AREA_SPREAD_KM = 6.5;
 const MAX_AREAS_PER_CITY = 300;
 
-type HotelForAreas = { hotelCode: string; address?: string; cityName?: string; countryName?: string; location?: { coordinates?: number[] } };
+type HotelForAreas = { hotelCode: string; address?: string; cityName?: string; countryName?: string; countryCode?: string; location?: { coordinates?: number[] } };
 
-/** The candidate area phrases of one address (1–3 word n-grams). */
-export function areaPhrases(address: string, exclude: Set<string>): string[] {
+/** "J P Nagar" / "M.G. Road" → "jp nagar" / "mg road": a run of single letters is one word. */
+function joinInitials(words: string[]): string[] {
+  const out: string[] = [];
+  let run = "";
+  for (const w of words) {
+    if (w.length === 1 && /[a-z]/.test(w)) { run += w; continue; }
+    if (run) out.push(run);
+    run = "";
+    out.push(w);
+  }
+  if (run) out.push(run);
+  return out;
+}
+
+/** Where the city's own names (aliases, as word lists) occur in a phrase. */
+function aliasSpans(g: string[], aliases: string[][]): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  for (const a of aliases) {
+    for (let i = 0; i + a.length <= g.length; i++) {
+      if (a.every((w, k) => g[i + k] === w)) spans.push([i, i + a.length]);
+    }
+  }
+  return spans;
+}
+
+/**
+ * The candidate area phrases of one address (1–3 word n-grams).
+ *  - `exclude`: words never in an area (the country's name).
+ *  - `aliases`: the city's own names ("bengaluru", "bangalore", "new delhi").
+ *    A phrase that is only the city, or the city plus nothing meaningful
+ *    ("Bangalore City", "Bangalore 560025") is not an area; the city inside a
+ *    phrase ("x bangalore y") is not either. "Mumbai Central" (city first,
+ *    then a real name) is; "Koramangala Bangalore" (city last) is kept here
+ *    and merged into "Koramangala" by deriveAreas.
+ * Short names count when joined to a kind of place: "HSR Layout", "JP Nagar",
+ * "MG Road" (2+ letters); a single word needs 4.
+ */
+export function areaPhrases(address: string, exclude: Set<string>, aliases: string[][] = []): string[] {
   const out = new Set<string>();
   for (const segment of String(address || "").split(/[,;()\-–|/]+/)) {
     // TBO glues words together ("FloorBangalore", "5th BlockJayanagar"): split camel humps.
-    const words = normalizeSearch(segment.replace(/([a-z])([A-Z])/g, "$1 $2")).split(" ").filter(Boolean);
+    const words = joinInitials(normalizeSearch(segment.replace(/([a-z])([A-Z])/g, "$1 $2")).split(" ").filter(Boolean));
     for (let n = 1; n <= 3; n++) {
       for (let i = 0; i + n <= words.length; i++) {
         const g = words.slice(i, i + n);
-        if (GENERIC.has(g[0]) || isNumeric(g[0])) continue;
+        if (GENERIC.has(g[0]) || g.some(hasDigit)) continue;
         if (g.some((w) => exclude.has(w))) continue;
-        const meaningful = g.filter((w) => !GENERIC.has(w) && !isNumeric(w) && !KIND_WORDS.has(w));
-        if (!meaningful.length || meaningful.join("").length < 4) continue;
         if (CONNECTORS.has(g[g.length - 1]) || (n > 1 && CONNECTORS.has(g[0]) && g[0] !== "al" && g[0] !== "el")) continue;
+
+        // Part of a longer city name ("navi" of "Navi Mumbai") is not an area either.
+        if (aliases.some((a) => a.length > 1 && g.every((w) => a.includes(w)))) continue;
+        const spans = aliasSpans(g, aliases);
+        let nameWords = g; // the words that have to carry the name
+        if (spans.length) {
+          if (spans.length > 1) continue;
+          const [s, e] = spans[0];
+          if (s === 0 && e === g.length) continue; // the city itself
+          if (s > 0 && e < g.length) continue; // the city in the middle
+          if (s === 0) nameWords = g.slice(e); // "Mumbai Central": the rest must name a place
+          else nameWords = g.slice(0, s); // "Koramangala Bangalore": judged as "Koramangala"
+        }
+
+        const meaningful = nameWords.filter((w) => !GENERIC.has(w) && !KIND_WORDS.has(w));
+        if (!meaningful.length) continue;
+        const letters = meaningful.join("").length;
+        const joinedToKind = nameWords.length > 1 && nameWords.some((w) => GENERIC.has(w) || KIND_WORDS.has(w));
+        const shortOk = joinedToKind && letters >= 2 && meaningful.every((w) => w.length >= 2 && !CONNECTORS.has(w));
+        if (letters < 4 && !shortOk) continue;
         out.add(g.join(" "));
       }
     }
@@ -120,12 +186,41 @@ export function areaPhrases(address: string, exclude: Set<string>): string[] {
   return [...out];
 }
 
+/** "Bengaluru/Bangalore,   Karnataka" → ["Bengaluru", "Bangalore"]; "New Delhi / Delhi, DELHI" → ["New Delhi", "Delhi"]. */
+export function cityNameParts(name: string): string[] {
+  return String(name || "")
+    .split(",")[0]
+    .split("/")
+    .map((s) => s.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+/** The city as users see it: the first TBO name ("Bengaluru/Bangalore, Karnataka" → "Bengaluru"). */
+export function cityDisplayName(name: string): string {
+  return cityNameParts(name)[0] ?? "";
+}
+
+/** The city's names as word lists, for areaPhrases (≥ 3 letters, no duplicates). */
+function cityAliases(names: string[]): string[][] {
+  const seen = new Set<string>();
+  const out: string[][] = [];
+  for (const n of names.flatMap(cityNameParts)) {
+    const key = normalizeSearch(n);
+    if (key.replace(/ /g, "").length < 3 || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key.split(" "));
+  }
+  return out;
+}
+
 const median = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
   const m = Math.floor(s.length / 2);
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
-const titleCase = (s: string) => s.replace(/\b[a-z]/g, (c) => c.toUpperCase());
+/** "hsr layout" → "HSR Layout": a short word with no vowel is initials. */
+const titleCase = (s: string) =>
+  s.split(" ").map((w) => (w.length <= 3 && !/[aeiouy]/.test(w) ? w.toUpperCase() : w.replace(/^[a-z]/, (c) => c.toUpperCase()))).join(" ");
 
 export type DerivedArea = { searchName: string; name: string; hotelCount: number; lat: number; lng: number; radiusKm: number };
 
@@ -135,18 +230,33 @@ export type DerivedArea = { searchName: string; name: string; hotelCount: number
  * hotels; radius = 80th-percentile distance (+0.5 km), 1–8 km. A shorter
  * phrase is dropped when a longer one covers ≥ 75% of its hotels ("kunj" →
  * "vasant kunj"), and a phrase whose hotels spread over more than 6.5 km
- * (80th percentile) is a word, not a place.
+ * (80th percentile) is a word, not a place. "<area> <city>" ("Koramangala
+ * Bangalore") is merged into "<area>" when that is the bigger name; when it
+ * is not ("Navi Mumbai" vs "Navi") the longer name stays.
+ * `cityName` may be TBO's ("Bengaluru/Bangalore, Karnataka"); `otherNames`
+ * are more names the city's addresses use.
  */
-export function deriveAreas(hotels: HotelForAreas[], cityName: string, countryName: string): DerivedArea[] {
-  const exclude = new Set(normalizeSearch(`${cityName} ${countryName}`).split(" ").filter((w) => w.length > 2));
+export function deriveAreas(hotels: HotelForAreas[], cityName: string, countryName: string, otherNames: string[] = []): DerivedArea[] {
+  const exclude = new Set(normalizeSearch(countryName).split(" ").filter((w) => w.length > 2));
+  const aliases = cityAliases([cityName, ...otherNames]);
   const byPhrase = new Map<string, Set<number>>();
   hotels.forEach((h, i) => {
-    for (const p of areaPhrases(h.address || "", exclude)) {
+    for (const p of areaPhrases(h.address || "", exclude, aliases)) {
       let set = byPhrase.get(p);
       if (!set) byPhrase.set(p, (set = new Set()));
       set.add(i);
     }
   });
+  for (const [p, s] of [...byPhrase]) {
+    const g = p.split(" ");
+    const span = aliasSpans(g, aliases).find(([st, e]) => st > 0 && e === g.length);
+    if (!span) continue;
+    const rest = byPhrase.get(g.slice(0, span[0]).join(" "));
+    if (rest && s.size < 0.75 * rest.size) {
+      for (const i of s) rest.add(i);
+      byPhrase.delete(p);
+    }
+  }
   const minHotels = Math.max(3, Math.ceil(hotels.length * 0.002));
   // In a city of any size, a phrase on most of its hotels is the city / state
   // ("karnataka", "goa"), not an area.
@@ -178,6 +288,38 @@ export function deriveAreas(hotels: HotelForAreas[], cityName: string, countryNa
   return areas.sort((a, b) => b.hotelCount - a.hotelCount).slice(0, MAX_AREAS_PER_CITY);
 }
 
+/** The most used value (case-insensitive), in its most used spelling; "" if none. */
+function mostCommon(values: Array<string | undefined | null>): string {
+  const groups = new Map<string, Map<string, number>>();
+  for (const v of values) {
+    const s = String(v ?? "").trim();
+    if (!s) continue;
+    const k = s.toLowerCase();
+    const g = groups.get(k) ?? new Map<string, number>();
+    g.set(s, (g.get(s) ?? 0) + 1);
+    groups.set(k, g);
+  }
+  let best = "";
+  let bestN = 0;
+  for (const g of groups.values()) {
+    const n = [...g.values()].reduce((a, b) => a + b, 0);
+    if (n > bestN) {
+      bestN = n;
+      best = [...g.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    }
+  }
+  return best;
+}
+
+/** TBO's city-list name for a city code (details queue first, then tbocities); "" if unknown. */
+async function cityListName(cityCode: string): Promise<string> {
+  if (!cityCode) return "";
+  const q: any = await (TBOHotelDetailsCity as any).findOne({ cityCode }, { cityName: 1, _id: 0 }).lean();
+  if (q?.cityName) return String(q.cityName);
+  const c: any = await (TBOCity as any).findOne({ code: cityCode }, { name: 1, _id: 0 }).lean();
+  return String(c?.name || "");
+}
+
 /** Replace a city's rows in tbohotelareas from its stored hotels. Returns the count. */
 export async function rebuildAreasForCity(cityCode: string, now = new Date()): Promise<number> {
   const hotels: HotelForAreas[] = await (TBOHotelDetail as any)
@@ -188,10 +330,15 @@ export async function rebuildAreasForCity(cityCode: string, now = new Date()): P
     await area.deleteMany({ cityCode });
     return 0;
   }
-  const first: any = hotels.find((h: any) => h.cityName) ?? hotels[0];
-  const cityName = String(first.cityName || "");
-  const countryCode = String(first.countryCode || "").toUpperCase();
-  const areas = deriveAreas(hotels, cityName, String(first.countryName || ""));
+  // The city as TBO's city list names it (the details queue keeps that name;
+  // tbocities is the source), never one hotel's own city field: TBO files
+  // Mumbai hotels under "Alibag" or "Navi Mumbai", Hyderabad ones under
+  // "Shamirpet". Without a list name: the name most of its hotels use.
+  const tboName = await cityListName(cityCode);
+  const usual = mostCommon(hotels.map((h) => h.cityName));
+  const cityName = cityDisplayName(tboName) || cityDisplayName(usual);
+  const countryCode = mostCommon(hotels.map((h) => String(h.countryCode || "").toUpperCase()));
+  const areas = deriveAreas(hotels, tboName || usual, mostCommon(hotels.map((h) => h.countryName)), [usual]);
   if (areas.length) {
     await area.bulkWrite(
       areas.map((a) => ({
@@ -228,23 +375,59 @@ export type AreaSuggestion = {
   source: "local" | "google";
 };
 
-/** Local areas whose name contains the typed words (word prefixes). */
+/** A typo is tried only from this many letters ("koramangla", "hsr layot"). */
+export const AREA_FUZZY_MIN_CHARS = 5;
+
+/** Edit distance with a swap of neighbours counting as one edit (optimal string alignment). */
+function editDistance(a: string, b: string): number {
+  const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+
+/** A typed word against an area word: a prefix, or (fuzzy, 5+ letters) one edit from the word or from its start. */
+function wordMatches(typed: string, word: string, fuzzy: boolean): boolean {
+  if (word.startsWith(typed)) return true;
+  if (!fuzzy || typed.length < AREA_FUZZY_MIN_CHARS) return false;
+  for (const len of [typed.length - 1, typed.length, typed.length + 1, word.length]) {
+    if (len > 0 && len <= word.length && editDistance(typed, word.slice(0, len)) <= 1) return true;
+  }
+  return false;
+}
+
+/**
+ * Local areas whose name contains the typed words (word prefixes). When that
+ * finds nothing and the text has 5+ letters, one typo per long word is
+ * forgiven ("koramangla" → Koramangala); the first three letters must be right.
+ */
 export async function localAreas(q: string, priorityCode = "IN", limit = 5): Promise<AreaSuggestion[]> {
   const nq = normalizeSearch(q);
   if (nq.length < AREA_MIN_CHARS) return [];
   const qWords = nq.split(" ");
   const first = qWords[0];
-  const rows: any[] = await (TBOHotelArea as any)
-    .find({ words: { $gte: first, $lt: `${first}￿` } })
-    .limit(300)
-    .lean();
-  const hit = rows.filter((r) => {
-    const words: string[] = r.words ?? [];
-    // every typed word is a prefix of some word of the area, in order
-    let j = 0;
-    for (const w of words) if (j < qWords.length && w.startsWith(qWords[j])) j++;
-    return j === qWords.length;
-  });
+  const matching = (rows: any[], fuzzy: boolean) =>
+    rows.filter((r) => {
+      const words: string[] = r.words ?? [];
+      // every typed word matches some word of the area, in order
+      let j = 0;
+      for (const w of words) if (j < qWords.length && wordMatches(qWords[j], w, fuzzy)) j++;
+      return j === qWords.length;
+    });
+  const rowsFrom = (prefix: string): Promise<any[]> =>
+    (TBOHotelArea as any).find({ words: { $gte: prefix, $lt: `${prefix}￿` } }).limit(300).lean();
+
+  let hit = matching(await rowsFrom(first), false);
+  if (!hit.length && nq.replace(/ /g, "").length >= AREA_FUZZY_MIN_CHARS) {
+    const stem = first.length >= AREA_FUZZY_MIN_CHARS ? first.slice(0, 3) : first;
+    hit = matching(await rowsFrom(stem), true);
+  }
   hit.sort(
     (a, b) =>
       Number(b.searchName.startsWith(nq)) - Number(a.searchName.startsWith(nq)) ||
@@ -271,6 +454,26 @@ export function clearPlacesCache(): void {
   placesCache.clear();
   placesStats.calls = 0;
   placesStats.cacheHits = 0;
+}
+
+/**
+ * A Google place labelled with the city of the stored hotels around it (TBO's
+ * city-list name, as local areas are), so "Kodathi" reads "Bengaluru", not
+ * Google's "Kodathi JHC". No stored hotel near it: Google's district /
+ * locality stays. Never throws.
+ */
+async function labelWithNearbyCity(row: AreaSuggestion): Promise<AreaSuggestion> {
+  try {
+    const near = await hotelsNearPoint({ name: row.name, lat: row.lat, lng: row.lng, radiusKm: row.radiusKm }, 50);
+    const cityCode = mostCommon(near.map((h) => h.cityCode));
+    if (!cityCode) return row;
+    const cityName =
+      cityDisplayName(await cityListName(cityCode)) ||
+      cityDisplayName(mostCommon(near.filter((h) => h.cityCode === cityCode).map((h) => h.cityName)));
+    return cityName ? { ...row, cityCode, cityName } : row;
+  } catch {
+    return row;
+  }
 }
 
 export async function googlePlaces(q: string, priorityCode = "IN"): Promise<AreaSuggestion[]> {
@@ -309,7 +512,8 @@ export async function googlePlaces(q: string, priorityCode = "IN"): Promise<Area
           return {
             name: String(p?.displayName?.text || "").slice(0, 120),
             cityCode: "",
-            cityName: String(comp("locality")?.longText || comp("administrative_area_level_2")?.longText || ""),
+            // Replaced below by the city of our nearest stored hotels when there are any.
+            cityName: String(comp("administrative_area_level_2")?.longText || comp("locality")?.longText || ""),
             countryCode: String(comp("country")?.shortText || "").toUpperCase(),
             lat: p.location.latitude,
             lng: p.location.longitude,
@@ -323,6 +527,7 @@ export async function googlePlaces(q: string, priorityCode = "IN"): Promise<Area
   } catch (err: any) {
     logger.warn("[HotelAreaSearch] Google Places failed", { error: err?.name === "TimeoutError" ? "timeout" : "request failed" });
   }
+  if (ok) rows = await Promise.all(rows.map(labelWithNearbyCity));
   if (ok) {
     if (placesCache.size >= PLACES_CACHE_MAX) placesCache.delete(placesCache.keys().next().value as string);
     placesCache.set(nq, { rows, ts: Date.now() });

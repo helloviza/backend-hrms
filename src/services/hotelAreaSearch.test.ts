@@ -54,7 +54,10 @@ afterAll(async () => {
 
 let fetchSpy: ReturnType<typeof vi.fn>;
 beforeEach(async () => {
-  await Promise.all([col("tbohoteldetails").deleteMany({}), col("tbohotelareas").deleteMany({})]);
+  await Promise.all([
+    col("tbohoteldetails").deleteMany({}), col("tbohotelareas").deleteMany({}),
+    col("tbohoteldetailscities").deleteMany({}), col("tbocities").deleteMany({}),
+  ]);
   area.clearPlacesCache();
   setSwitch("true");
   process.env.GOOGLE_PLACES_API_KEY = "test-key";
@@ -251,5 +254,183 @@ describe("hotels near a point", () => {
     const h = (c: string) => ({ countryCode: c }) as any;
     expect(area.mainCountry([h("AE"), h("AE"), h("IN")])).toBe("AE");
     expect(area.mainCountry([], "IN")).toBe("IN");
+  });
+});
+
+// ── Area quality (QC 2026-12-19: F1 short names, F2 city label, F3 junk rows,
+//    F5 typos, F7 Google label) ───────────────────────────────────────────────
+
+const at = (code: string, city: string, address: string, lat: number, lng: number, cityCode = "111124") =>
+  hotel(code, address, lat, lng, { cityCode, cityName: city });
+
+describe("short area names (F1)", () => {
+  it("HSR Layout, BTM Layout, JP Nagar, MG Road are names; initials with dots or spaces too", () => {
+    const p = (a: string) => area.areaPhrases(a, new Set(["india"]), [["bengaluru"], ["bangalore"]]);
+    expect(p("27th Main, HSR Layout, Bengaluru")).toContain("hsr layout");
+    expect(p("BTM Layout 2nd Stage")).toContain("btm layout");
+    expect(p("15th Cross, JP Nagar")).toContain("jp nagar");
+    expect(p("41/3, M.G. Road, Bangalore")).toContain("mg road");
+    expect(p("J P Nagar 6th Phase")).toContain("jp nagar");
+  });
+
+  it("never junk: a single letter, an article, a kind word alone, a short single word", () => {
+    const p = (a: string) => area.areaPhrases(a, new Set(["india"]));
+    expect(p("A Road")).toEqual([]);
+    expect(p("The Nagar")).toEqual([]);
+    expect(p("Layout")).toEqual([]);
+    expect(p("HSR")).toEqual([]); // a short word needs a kind of place after it
+    expect(p("Block A, Sector B Road")).toEqual([]);
+  });
+
+  it("shown as HSR Layout / MG Road", () => {
+    const hs = [0, 1, 2].map((i) => at(`H${i}`, "Bengaluru", "HSR Layout, Sector 2", 12.912 + i * 0.001, 77.638));
+    const mg = [0, 1, 2].map((i) => at(`M${i}`, "Bengaluru", "M.G. Road", 12.975 + i * 0.001, 77.606));
+    const names = area.deriveAreas([...hs, ...mg] as any, "Bengaluru/Bangalore, Karnataka", "India").map((a) => a.name);
+    expect(names).toEqual(expect.arrayContaining(["HSR Layout", "MG Road"]));
+  });
+});
+
+describe("no numbers, no city aliases (F3)", () => {
+  const aliases = [["bengaluru"], ["bangalore"]];
+  it("pincodes and house numbers never make an area", () => {
+    expect(area.areaPhrases("Bangalore 560025", new Set(), aliases)).toEqual([]);
+    const p = area.areaPhrases("HSR Layout 560102, 560025", new Set(), aliases);
+    expect(p).toContain("hsr layout");
+    expect(p.some((x) => /\d/.test(x))).toBe(false);
+  });
+
+  it("the city's own names: \"Bangalore City\" / \"Mumbai Suburban\" are not areas; \"Mumbai Central\" is", () => {
+    expect(area.areaPhrases("Bangalore City", new Set(), aliases)).toEqual([]);
+    const m = area.areaPhrases("Mumbai Suburban, Mumbai Central, Andheri East Mumbai", new Set(), [["mumbai"], ["bombay"]]);
+    expect(m).not.toContain("mumbai suburban");
+    expect(m).not.toContain("suburban");
+    expect(m).toContain("mumbai central");
+    expect(m).toContain("andheri east");
+  });
+
+  it("\"Koramangala Bangalore\" merges into Koramangala: one row, the hotels of both", () => {
+    const hs = [
+      ...[0, 1, 2, 3].map((i) => at(`K${i}`, "Bengaluru", "5th Block, Koramangala", 12.934 + i * 0.001, 77.623)),
+      ...[4, 5, 6].map((i) => at(`K${i}`, "Bangalore", "Koramangala Bangalore, Karnataka", 12.934 + i * 0.001, 77.624)),
+    ];
+    const a = area.deriveAreas(hs as any, "Bengaluru/Bangalore, Karnataka", "India");
+    expect(a.map((x) => x.searchName)).toEqual(["koramangala"]);
+    expect(a[0].hotelCount).toBe(7);
+  });
+
+  it("a name that is mostly \"<x> <city>\" stays whole (Navi Mumbai), and its first word is not an area", () => {
+    const hs = [0, 1, 2].map((i) => at(`N${i}`, "Navi Mumbai", "Vashi, Navi Mumbai", 19.07 + i * 0.001, 73.0, "144306"));
+    const a = area.deriveAreas(hs as any, "Mumbai/Bombay, Maharashtra", "India").map((x) => x.searchName);
+    expect(a).toContain("navi mumbai");
+    expect(a).not.toContain("navi");
+  });
+});
+
+describe("city label from TBO's city list (F2)", () => {
+  const four = (code: string, first: string, usual: string, address: string, lat: number, lng: number) => [
+    at(`${code}-0`, first, address, lat, lng, code),
+    ...[1, 2, 3].map((i) => at(`${code}-${i}`, usual, address, lat + i * 0.001, lng, code)),
+  ];
+
+  it("Andheri East → Mumbai, Banjara Hills → Hyderabad, Baga → Goa, Koramangala → Bengaluru (never the first hotel's city)", async () => {
+    await col("tbohoteldetails").insertMany([
+      ...four("144306", "Alibag", "Mumbai", "Andheri East", 19.115, 72.87),
+      ...four("145710", "Shamirpet", "Hyderabad", "Banjara Hills", 17.41, 78.44),
+      ...four("119805", "Marmagao", "Calangute", "Baga", 15.555, 73.75),
+      ...four("111124", "Anekal", "Bangalore", "Koramangala", 12.934, 77.623),
+    ]);
+    await col("tbohoteldetailscities").insertMany([
+      { cityCode: "144306", cityName: "Mumbai/Bombay,   Maharashtra" },
+      { cityCode: "145710", cityName: "Hyderabad,   Telangana" },
+      { cityCode: "111124", cityName: "Bengaluru/Bangalore,   Karnataka" },
+    ]);
+    await col("tbocities").insertOne({ code: "119805", name: "Goa,   Goa", searchName: "goa goa", countryCode: "IN" }); // not queued: the city list
+    for (const c of ["144306", "145710", "119805", "111124"]) await area.rebuildAreasForCity(c);
+    const city = async (searchName: string) => (await col("tbohotelareas").findOne({ searchName }))?.cityName;
+    expect(await city("andheri east")).toBe("Mumbai");
+    expect(await city("banjara hills")).toBe("Hyderabad");
+    expect(await city("baga")).toBe("Goa");
+    expect(await city("koramangala")).toBe("Bengaluru");
+  });
+
+  it("no city-list name: the name most of its hotels use", async () => {
+    await col("tbohoteldetails").insertMany(four("777", "Alibag", "Pune", "Koregaon Park", 18.536, 73.893));
+    await area.rebuildAreasForCity("777");
+    expect((await col("tbohotelareas").findOne({ searchName: "koregaon park" }))?.cityName).toBe("Pune");
+  });
+
+  it("cityDisplayName / cityNameParts", () => {
+    expect(area.cityDisplayName("Bengaluru/Bangalore,   Karnataka")).toBe("Bengaluru");
+    expect(area.cityDisplayName("New Delhi / Delhi,   DELHI")).toBe("New Delhi");
+    expect(area.cityNameParts("Mumbai/Bombay,   Maharashtra")).toEqual(["Mumbai", "Bombay"]);
+    expect(area.cityDisplayName("")).toBe("");
+  });
+});
+
+describe("one-typo area match (F5)", () => {
+  beforeEach(async () => {
+    await col("tbohoteldetails").insertMany([
+      ...BLR,
+      ...[0, 1, 2].map((i) => hotel(`H${i}`, "27th Main, HSR Layout", 12.912 + i * 0.001, 77.638)),
+    ]);
+    await area.rebuildAreasForCity("111124");
+  });
+
+  it("5+ letters, nothing by prefix: one edit is forgiven", async () => {
+    expect((await area.localAreas("koramangla"))[0]?.name).toBe("Koramangala");
+    expect((await area.localAreas("kormaangala"))[0]?.name).toBe("Koramangala"); // swapped letters
+    expect((await area.localAreas("hsr layot"))[0]?.name).toBe("HSR Layout");
+    expect((await area.localAreas("indranagar"))[0]?.name).toBe("Indiranagar");
+  });
+
+  it("never fuzzy under 5 letters, never two edits, never a wrong start", async () => {
+    expect(await area.localAreas("kram")).toEqual([]);
+    expect(await area.localAreas("hsr lay")).toHaveLength(1); // a prefix, not a typo
+    expect(await area.localAreas("koramngla")).toEqual([]); // two edits
+    expect(await area.localAreas("loramangala")).toEqual([]); // first letters wrong
+  });
+
+  it("an exact prefix wins over a typo match; a typo match answers without Google", async () => {
+    expect((await area.localAreas("koram")).map((a) => a.name)).toEqual(["Koramangala"]);
+    const r = await area.areaSuggestions("koramangla", { hasLocalResult: false, demo: false });
+    expect(r.map((a) => a.name)).toEqual(["Koramangala"]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("switch off: no typo match either", async () => {
+    setSwitch(undefined);
+    expect(await area.areaSuggestions("koramangla", { hasLocalResult: false, demo: false })).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("Google area label (F7)", () => {
+  const googleAt = (lat: number, lng: number) =>
+    fetchSpy.mockResolvedValueOnce({
+      ok: true, status: 200,
+      json: async () => ({
+        places: [{
+          displayName: { text: "Kodathi" }, location: { latitude: lat, longitude: lng },
+          addressComponents: [
+            { longText: "Kodathi JHC", types: ["locality"] },
+            { longText: "Bangalore Urban", types: ["administrative_area_level_2"] },
+            { shortText: "IN", types: ["country"] },
+          ],
+        }],
+      }),
+    });
+
+  it("near stored hotels: their city, as TBO names it", async () => {
+    await col("tbohoteldetails").insertMany(BLR);
+    await col("tbohoteldetailscities").insertOne({ cityCode: "111124", cityName: "Bengaluru/Bangalore,   Karnataka" });
+    googleAt(12.94, 77.63);
+    const r = await area.googlePlaces("kodathi");
+    expect(r[0]).toMatchObject({ name: "Kodathi", cityName: "Bengaluru", cityCode: "111124", source: "google" });
+  });
+
+  it("nothing stored near it: Google's district, never its locality code", async () => {
+    googleAt(12.888, 77.716);
+    const r = await area.googlePlaces("kodathi");
+    expect(r[0]).toMatchObject({ name: "Kodathi", cityName: "Bangalore Urban", cityCode: "" });
   });
 });

@@ -1,5 +1,6 @@
 // routes/sbt.hotels.area.test.ts — hotel search Stage 3 on the SBT routes:
-//   GET  /cities  area options ADDED after the city / hotel rows (switch on);
+//   GET  /cities  area options ADDED after the city rows, before the hotel rows
+//                 (switch on); the city / hotel rows themselves unchanged;
 //                 switch off = the Stage 1 answer, byte for byte
 //   POST /search  LocationSearch → stored hotels near the point are priced by
 //                 code, nearest first, with distanceKm (switch on); off = ignored
@@ -106,9 +107,11 @@ beforeAll(async () => {
   await col("tbocities").insertMany([
     { code: "111124", name: "Bengaluru/Bangalore, Karnataka", searchName: "bengaluru bangalore karnataka", countryCode: "IN" },
     { code: "144306", name: "Mumbai", searchName: "mumbai", countryCode: "IN" },
+    { code: "900001", name: "Indiranagar Town", searchName: "indiranagar town", countryCode: "IN" },
   ]);
   await col("tbohotelmasters").insertMany([
     { hotelCode: "M1", hotelName: "Koramangala Suites", searchName: "koramangala suites", cityCode: "111124", countryCode: "IN", rating: "ThreeStar" },
+    { hotelCode: "M2", hotelName: "Indiranagar Inn", searchName: "indiranagar inn", cityCode: "111124", countryCode: "IN", rating: "ThreeStar" },
   ]);
   await col("tbohoteldetails").insertMany([
     det("K1", "5th Block, Koramangala", 12.934, 77.623),
@@ -155,19 +158,30 @@ describe("GET /cities", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("switch on: the same rows first, the area added after", async () => {
+  it("switch on: the same rows, the area placed before the hotel rows (no city here), labelled with TBO's city name", async () => {
     setSwitch(false);
     const off = (await cities("koramangala")).body;
     setSwitch(true);
     const on = (await cities("koramangala")).body;
-    expect(on.slice(0, off.length)).toEqual(off);
-    expect(on.slice(off.length)).toEqual([
+    expect(on).toEqual([
       expect.objectContaining({
-        type: "area", AreaName: "Koramangala", CityCode: "111124", CityName: "Bangalore", CountryCode: "IN",
+        type: "area", AreaName: "Koramangala", CityCode: "111124", CityName: "Bengaluru", CountryCode: "IN",
         HotelCount: 3, Source: "local", RadiusKm: expect.any(Number), Latitude: expect.any(Number), Longitude: expect.any(Number),
       }),
+      ...off,
     ]);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("switch on: cities first, then areas, then hotels; city and hotel rows as they were", async () => {
+    setSwitch(false);
+    const off = (await cities("indiranagar")).body;
+    expect(off.map((r: any) => r.type)).toEqual(["city", "hotel"]);
+    setSwitch(true);
+    const on = (await cities("indiranagar")).body;
+    expect(on.map((r: any) => r.type)).toEqual(["city", "area", "hotel"]);
+    expect(on.filter((r: any) => r.type !== "area")).toEqual(off);
+    expect(on[1]).toMatchObject({ AreaName: "Indiranagar", CityName: "Bengaluru" });
   });
 
   it("a city answer stays as it was; nothing is added when no area matches and a city did", async () => {

@@ -33,7 +33,7 @@ import { imageUrlsOf } from "./tbo.hotel.details.service.js";
 import { TBOCity, TBOHotelMaster, normalizeSearch } from "../jobs/static-data-refresh.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
 import { HOTEL_INDEX_CITIES } from "../shared/cities.js";
-import { rebuildAreasForCity } from "./hotelAreaSearch.js";
+import { AREA_RULES_VERSION, rebuildAreasForCity } from "./hotelAreaSearch.js";
 import {
   TBOHotelDetail,
   TBOHotelDetailsCity,
@@ -369,22 +369,105 @@ export type HotelDetailsRunResult =
 type CityOutcome = "done" | "failed" | "stopped";
 
 /** Stage 3: a city's areas from its stored hotels. Never fails the city. */
-async function buildAreas(cityCode: string, recordError: (m: string) => void): Promise<void> {
+async function buildAreas(cityCode: string, recordError: (m: string) => void): Promise<boolean> {
   try {
     await rebuildAreasForCity(cityCode);
-    await (TBOHotelDetailsCity as any).updateOne({ cityCode }, { $set: { areasBuiltAt: new Date() } });
+    await (TBOHotelDetailsCity as any).updateOne(
+      { cityCode },
+      { $set: { areasBuiltAt: new Date(), areasVersion: AREA_RULES_VERSION } },
+    );
+    return true;
   } catch (err: any) {
     recordError(`areas ${cityCode}: ${err?.message}`);
+    return false;
   }
 }
 
-/** Done cities whose areas are missing or older than their hotels (≤ 50 a run). */
+/** Done cities whose areas are missing, older than their hotels, or built under older rules. */
+const AREAS_DUE = {
+  status: "done",
+  $or: [
+    { areasVersion: { $ne: AREA_RULES_VERSION } },
+    { $expr: { $or: [{ $eq: [{ $ifNull: ["$areasBuiltAt", null] }, null] }, { $lt: ["$areasBuiltAt", "$doneAt"] }] } },
+  ],
+};
+
+/** End of a details run: up to 50 due cities. */
 async function catchUpAreas(recordError: (m: string) => void): Promise<number> {
-  const due: any[] = await (TBOHotelDetailsCity as any)
-    .find({ status: "done", $expr: { $or: [{ $eq: [{ $ifNull: ["$areasBuiltAt", null] }, null] }, { $lt: ["$areasBuiltAt", "$doneAt"] }] } }, { cityCode: 1 })
-    .limit(50).lean();
+  const due: any[] = await (TBOHotelDetailsCity as any).find(AREAS_DUE, { cityCode: 1 }).limit(50).lean();
   for (const c of due) await buildAreas(c.cityCode, recordError);
   return due.length;
+}
+
+/** Cities whose areas are due (see AREAS_DUE). Read-only. */
+export async function areasDueCount(): Promise<number> {
+  return (TBOHotelDetailsCity as any).countDocuments(AREAS_DUE);
+}
+
+export type AreasRebuildResult =
+  | { skipped: "busy" }
+  | { cities: number; rebuilt: number; errorCount: number; errors: string[]; ms: number };
+
+/**
+ * Rebuild every due city's areas from the hotels already stored, e.g. after
+ * AREA_RULES_VERSION changed. No TBO call. Holds the details-job lock so it
+ * never overlaps a details run (both write tbohotelareas); works whether the
+ * details switch is on or off (it only reads stored hotels).
+ */
+export async function rebuildStaleAreas(maxCities = 2000): Promise<AreasRebuildResult> {
+  const runId = `areas-${randomUUID()}`;
+  if (!(await claimLock(runId, 60 * 60_000))) return { skipped: "busy" };
+  const t0 = Date.now();
+  const errors: string[] = [];
+  let errorCount = 0;
+  let rebuilt = 0;
+  try {
+    const due: any[] = await (TBOHotelDetailsCity as any).find(AREAS_DUE, { cityCode: 1 }).limit(maxCities).lean();
+    for (const c of due) {
+      const ok = await buildAreas(c.cityCode, (m) => {
+        errorCount++;
+        if (errors.length < ERROR_SAMPLES) errors.push(m);
+        logger.warn(`[HotelAreas] ${m}`);
+      });
+      if (ok) rebuilt++;
+    }
+    const result = { cities: due.length, rebuilt, errorCount, errors, ms: Date.now() - t0 };
+    logger.info(`[HotelAreas] rebuild done — ${rebuilt}/${due.length} cities, ${errorCount} errors, ${result.ms} ms`);
+    return result;
+  } finally {
+    await releaseLock(runId);
+  }
+}
+
+let areasRebuild: { running: boolean; startedAt: Date | null; last: AreasRebuildResult | null; lastError: string } = {
+  running: false, startedAt: null, last: null, lastError: "",
+};
+
+/** Start rebuildStaleAreas in the background (admin route). */
+export async function startAreasRebuildInBackground(): Promise<{ started: boolean; reason?: "busy"; due: number }> {
+  const due = await areasDueCount();
+  if (areasRebuild.running || (await hotelDetailsSyncBusy())) return { started: false, reason: "busy", due };
+  areasRebuild = { ...areasRebuild, running: true, startedAt: new Date(), lastError: "" };
+  void rebuildStaleAreas()
+    .then((r) => { areasRebuild.last = r; })
+    .catch((err: any) => {
+      areasRebuild.lastError = "rebuild failed";
+      logger.error(`[HotelAreas] rebuild failed: ${err?.message}`);
+    })
+    .finally(() => { areasRebuild.running = false; });
+  return { started: true, due };
+}
+
+/** For the admin route: this instance's last rebuild, and how many cities are due. */
+export async function areasRebuildStatus() {
+  return {
+    rulesVersion: AREA_RULES_VERSION,
+    due: await areasDueCount(),
+    running: areasRebuild.running,
+    startedAt: areasRebuild.startedAt,
+    last: areasRebuild.last,
+    lastError: areasRebuild.lastError,
+  };
 }
 
 async function syncCity(

@@ -16,6 +16,7 @@ vi.mock("../utils/logger.js", async (orig) => {
 });
 
 const sync = await import("./hotelDetailsSync.js");
+const { AREA_RULES_VERSION } = await import("./hotelAreaSearch.js");
 const { TBOHotelDetail, TBOHotelDetailsCity, TBOHotelDetailsSyncRun, TBOHotelDetailsSyncLock } = await import("../models/TBOHotelDetail.js");
 const { TBOCity, TBOHotelMaster } = await import("../jobs/static-data-refresh.js");
 const { default: SBTHotelBooking } = await import("../models/SBTHotelBooking.js");
@@ -329,6 +330,52 @@ describe("areas (Stage 3): built when a city completes", () => {
     await sync.runHotelDetailsSync({ fetcher });
     expect((await col("tbohoteldetailscities").findOne({ cityCode: "OLD" }) as any).areasBuiltAt).toBeInstanceOf(Date);
     expect(await col("tbohotelareas").distinct("searchName", { cityCode: "OLD" })).toEqual(["koramangala"]);
+  });
+
+  const oldRulesCity = async (cityCode: string, areasVersion: number) => {
+    const doneAt = new Date(Date.now() - 3_600_000);
+    await col("tbohoteldetailscities").insertOne({
+      cityCode, cityName: "Bengaluru/Bangalore,   Karnataka", status: "done", doneAt, priority: 9,
+      areasBuiltAt: new Date(), areasVersion,
+    });
+    await col("tbohoteldetails").insertMany(["27th Main, HSR Layout", "HSR Layout Sector 2", "HSR Layout, 560102"].map((address, i) => ({
+      hotelCode: `${cityCode}-${i}`, cityCode, cityName: i ? "Bangalore" : "Anekal", countryName: "India", countryCode: "IN", address,
+      location: { type: "Point", coordinates: [77.638 + i * 0.001, 12.912] },
+    })));
+  };
+
+  it("areas built under older rules are due again; the rebuild needs no TBO call and works with the details switch off", async () => {
+    setEnv({ SBT_HOTEL_DETAILS_SYNC_ENABLED: undefined });
+    await oldRulesCity("OLDRULES", AREA_RULES_VERSION - 1);
+    await oldRulesCity("CURRENT", AREA_RULES_VERSION);
+    expect(await sync.areasDueCount()).toBe(1);
+
+    const r: any = await sync.rebuildStaleAreas();
+    expect(r).toMatchObject({ cities: 1, rebuilt: 1, errorCount: 0 });
+    expect(tbo.calls).toHaveLength(0);
+    expect(await sync.areasDueCount()).toBe(0);
+    const city: any = await col("tbohoteldetailscities").findOne({ cityCode: "OLDRULES" });
+    expect(city.areasVersion).toBe(AREA_RULES_VERSION);
+    const rows = await col("tbohotelareas").find({ cityCode: "OLDRULES" }).toArray();
+    expect(rows.map((a) => [a.name, a.cityName])).toEqual([["HSR Layout", "Bengaluru"]]);
+    expect(await col("tbohotelareas").countDocuments({ cityCode: "CURRENT" })).toBe(0); // not due: untouched
+    const lock: any = await col("tbohoteldetailssynclock").findOne({ _id: "lock" as any });
+    expect(lock.lockedUntil).toBeNull(); // released
+  });
+
+  it("never alongside a details run: the lock is held → skipped, nothing rebuilt", async () => {
+    await oldRulesCity("OLDRULES", 0);
+    await col("tbohoteldetailssynclock").insertOne({ _id: "lock" as any, runId: "details-run", lockedUntil: new Date(Date.now() + 60_000) });
+    expect(await sync.rebuildStaleAreas()).toEqual({ skipped: "busy" });
+    expect(await sync.startAreasRebuildInBackground()).toEqual({ started: false, reason: "busy", due: 1 });
+    expect(await col("tbohotelareas").countDocuments({})).toBe(0);
+    expect((await sync.areasRebuildStatus()).due).toBe(1);
+  });
+
+  it("the nightly catch-up also picks up cities built under older rules", async () => {
+    await oldRulesCity("OLDRULES", 1);
+    await sync.runHotelDetailsSync({ fetcher });
+    expect((await col("tbohoteldetailscities").findOne({ cityCode: "OLDRULES" }) as any).areasVersion).toBe(AREA_RULES_VERSION);
   });
 });
 
