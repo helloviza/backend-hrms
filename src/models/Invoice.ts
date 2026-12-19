@@ -15,6 +15,9 @@ export interface IInvoiceLineItem {
   passengerNames: string[];
   travelDate?: Date;
   type: string;
+  // GST SAC code, stamped at build time from CompanySettings.sacCodes
+  // (utils/sacCodes.ts getSacForLine). "" / absent = not configured.
+  sac?: string;
 }
 
 export interface IEditHistoryEntry {

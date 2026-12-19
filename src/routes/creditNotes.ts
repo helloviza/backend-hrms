@@ -17,6 +17,7 @@ import { triggerTaskAutomation } from "../services/taskAutomation.js";
 // Loyalty: one non-throwing, non-awaited call after each committed CN write.
 import { loyaltyTouch } from "../services/loyalty.js";
 import { istDateString, todayIST } from "../utils/dateIST.js";
+import { cleanSac } from "../utils/sacCodes.js";
 import { invoiceTenantClause } from "./invoices.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
 import {
@@ -215,7 +216,7 @@ function deriveGstFromReason(
 // invoice lines 1:1; partial credit uses the caller's per-line creditedAmount
 // and pro-rates the GST from the matched original line (amount = Rate×Qty+GST
 // contract preserved: per CN line, amount = creditedAmount, igst = pro-rated).
-function buildCreditedLineItems(
+export function buildCreditedLineItems(
   invoice: any,
   body: any,
 ): { lines: any[]; subtotal: number; totalGST: number; grandTotal: number } {
@@ -237,6 +238,7 @@ function buildCreditedLineItems(
         passengerNames: Array.isArray(li.passengerNames) ? li.passengerNames : [],
         travelDate: li.travelDate,
         type: li.type ?? "",
+        sac: cleanSac(li.sac),
         originalAmount: amount,
         creditedAmount: amount,
       });
@@ -270,6 +272,8 @@ function buildCreditedLineItems(
         passengerNames: Array.isArray(b.passengerNames) ? b.passengerNames : (match?.passengerNames ?? []),
         travelDate: b.travelDate ?? match?.travelDate,
         type: b.type ?? match?.type ?? "",
+        // The invoice line's SAC is authoritative; the browser's only when no line matched.
+        sac: cleanSac(match ? match.sac : b.sac),
         originalAmount: origAmount,
         creditedAmount: credited,
       });

@@ -43,6 +43,13 @@ vi.mock("../models/CustomerWorkspace.js", () => ({
   default: { findById: () => ({ session: () => ({ lean: () => Promise.resolve(null) }) }) },
 }));
 
+// The add path reads CompanySettings once for the lines' SAC codes; there is
+// no database here, so stub it (same stub as invoices.filters/tenantScope).
+vi.mock("../models/CompanySettings.js", () => ({
+  getCompanySettings: () => Promise.resolve({}),
+  default: { findOne: () => ({ lean: () => Promise.resolve(null) }) },
+}));
+
 import express from "express";
 import request from "supertest";
 import router from "./invoices.js";

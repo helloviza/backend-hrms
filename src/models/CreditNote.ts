@@ -15,6 +15,8 @@ export interface ICreditNoteLineItem {
   passengerNames: string[];
   travelDate?: Date;
   type: string;
+  // Copied from the credited invoice line (routes/creditNotes.ts buildCreditedLineItems).
+  sac?: string;
   originalAmount?: number;
   creditedAmount?: number;
 }

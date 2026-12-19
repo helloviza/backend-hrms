@@ -223,6 +223,7 @@ import CreditNote from "../models/CreditNote.js";
 import { generateInvoicePdf, prefetchInvoiceAssets } from "../utils/invoicePdf.js";
 import { REGISTER_GST_COLUMNS, registerGstCells } from "../utils/invoiceRegister.js";
 import { getCompanySettings } from "../models/CompanySettings.js";
+import { cleanSac } from "../utils/sacCodes.js";
 import { buildLineItemsForBooking, buildCombinedLineItems } from "../utils/invoiceLineItems.js";
 import { detectGSTType, calculateGSTAmounts, type GSTType } from "../utils/gstDetection.js";
 import { env } from "../config/env.js";
@@ -1351,10 +1352,12 @@ router.post("/:id/add-bookings", requirePermission("invoices", "WRITE"), async (
       });
     }
 
-    // Build new line items (same two-row pattern as /generate)
+    // Build new line items (same two-row pattern as /generate). One settings
+    // read for the request: the builders stamp each line's SAC from it.
+    const sacSettings = await getCompanySettings();
     const newLineItems: any[] = [];
     for (const b of newBookings as any[]) {
-      newLineItems.push(...buildLineItemsForBooking(b).map(sanitizeLineItem));
+      newLineItems.push(...buildLineItemsForBooking(b, sacSettings).map(sanitizeLineItem));
     }
 
     // Authoritative totals re-derived from the resulting lines — the same
@@ -2049,7 +2052,7 @@ class HttpError extends Error {
 // legitimate line field (scope allows editing rate/amount) but is sanitised to
 // a number; the invoice TOTALS are always re-derived server-side from the lines
 // — client-sent subtotal/totalGST/grandTotal are never read.
-function sanitizeLineItem(li: any): any {
+export function sanitizeLineItem(li: any): any {
   const qtyN = Number(li?.qty);
   const rateN = Number(li?.rate);
   const igstN = Number(li?.igst);
@@ -2070,6 +2073,9 @@ function sanitizeLineItem(li: any): any {
     passengerNames: Array.isArray(li?.passengerNames) ? li.passengerNames.map((s: any) => String(s)) : [],
     travelDate: li?.travelDate ? new Date(li.travelDate) : undefined,
     type: String(li?.type ?? ""),
+    // SAC label (utils/sacCodes.ts): kept through add-bookings and edits;
+    // anything that is not a valid code becomes "".
+    sac: cleanSac(li?.sac),
   };
 }
 
@@ -2278,8 +2284,9 @@ router.patch("/:id", requirePermission("invoices", "WRITE"), async (req: any, re
             throw new HttpError(400, `Booking(s) not eligible (must be CONFIRMED, not yet invoiced): ${ineligible.map((b: any) => b.bookingRef).join(", ")}`);
           }
 
+          const sacSettings = await getCompanySettings(); // one read, stamps each new line's SAC
           for (const b of toAdd as any[]) {
-            workingLines.push(...buildLineItemsForBooking(b).map(sanitizeLineItem));
+            workingLines.push(...buildLineItemsForBooking(b, sacSettings).map(sanitizeLineItem));
           }
           bookingIds = [...bookingIds, ...(toAdd as any[]).map((b) => String(b._id))];
 
@@ -2863,10 +2870,13 @@ async function applyLayoutChange(
         : [];
       const byId = new Map(found.map((b: any) => [String(b._id), b]));
       const bookings = bookingIds.map((id: string) => byId.get(id)).filter(Boolean);
+      // Rebuilt lines are stored when the line style changes, so they carry the
+      // current SAC codes (one settings read; linesFingerprint ignores sac).
+      const sacSettings = await getCompanySettings();
       const rebuild = (style: "SEPARATE" | "COMBINED") =>
         bookings.length !== bookingIds.length || !bookings.length
           ? null
-          : style === "COMBINED" ? buildCombinedLineItems(bookings) : bookings.flatMap((b: any) => buildLineItemsForBooking(b));
+          : style === "COMBINED" ? buildCombinedLineItems(bookings, sacSettings) : bookings.flatMap((b: any) => buildLineItemsForBooking(b, sacSettings));
       const rebuilt = { SEPARATE: rebuild("SEPARATE"), COMBINED: rebuild("COMBINED") };
       const storedFp = linesFingerprint(storedLines);
 

@@ -442,11 +442,15 @@ async function createOneInvoice(
   opts: CreateInvoiceOpts,
   useCombinedLineItems: boolean,
   resolvedInvoiceDate: Date,
+  companySettings: any,
   reuse?: { reservationId: mongoose.Types.ObjectId; number: string; archivedInvoiceId: mongoose.Types.ObjectId },
 ): Promise<any> {
+  // companySettings is the one CompanySettings load of this generation call:
+  // the builders read only its sacCodes to stamp each line's SAC (a label —
+  // amounts/GST below are unchanged).
   const lineItems: any[] = useCombinedLineItems
-    ? buildCombinedLineItems(bookingsForInvoice as any[])
-    : bookingsForInvoice.flatMap((b: any) => buildLineItemsForBooking(b));
+    ? buildCombinedLineItems(bookingsForInvoice as any[], companySettings)
+    : bookingsForInvoice.flatMap((b: any) => buildLineItemsForBooking(b, companySettings));
 
   // Per-row Amount = Rate × Qty + GST, so Σ amount across rows equals grandTotal.
   // Subtotal is back-extracted as (Σ amount − Σ GST). pricing-based grandTotal
@@ -792,7 +796,7 @@ export async function createInvoiceFromBookings(
     }
     const reuse = await resolveReservationDecision(bookings as any[], ctx, opts, resolvedInvoiceDate, companySettings);
     const useCombinedLineItems = opts.lineItemStyle === "COMBINED";
-    const invoice = await createOneInvoice(bookings as any[], ctxFor(bookings as any[]), opts, useCombinedLineItems, resolvedInvoiceDate, reuse?.number ? reuse : undefined);
+    const invoice = await createOneInvoice(bookings as any[], ctxFor(bookings as any[]), opts, useCombinedLineItems, resolvedInvoiceDate, companySettings, reuse?.number ? reuse : undefined);
     return [invoice];
   }
 
@@ -812,7 +816,7 @@ export async function createInvoiceFromBookings(
     }
     const takesReserved = !!reuse?.bookingId && String(booking._id) === reuse.bookingId;
     try {
-      const invoice = await createOneInvoice([booking], ctxFor([booking]), opts, opts.invoiceLayout === "COMBINED", resolvedInvoiceDate, takesReserved ? reuse ?? undefined : undefined);
+      const invoice = await createOneInvoice([booking], ctxFor([booking]), opts, opts.invoiceLayout === "COMBINED", resolvedInvoiceDate, companySettings, takesReserved ? reuse ?? undefined : undefined);
       created.push(invoice);
     } catch (err: any) {
       if (takesReserved) throw err;

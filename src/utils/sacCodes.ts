@@ -23,7 +23,11 @@ import { MANUAL_BOOKING_TYPES } from "../models/ManualBooking.js";
 /** A SAC code is exactly 6 or exactly 8 digits. */
 export const SAC_RE = /^(\d{6}|\d{8})$/;
 
-const KNOWN_TYPES: ReadonlySet<string> = new Set(MANUAL_BOOKING_TYPES);
+// Built on first use, not at import: routes/invoices.ts and the line builders
+// import this file only for getSacForLine / cleanSac, and must not depend on
+// the ManualBooking type list being readable at load time.
+let knownTypes: ReadonlySet<string> | null = null;
+const isKnownType = (t: string): boolean => (knownTypes ??= new Set(MANUAL_BOOKING_TYPES)).has(t);
 
 export interface SacCodes {
   byServiceType: Record<string, string>;
@@ -61,7 +65,7 @@ export function validateSacCodes(input: unknown): string | null {
   if (map !== undefined && map !== null) {
     if (!isPlainObject(map)) return "sacCodes.byServiceType must be an object";
     for (const [type, code] of Object.entries(map)) {
-      if (!KNOWN_TYPES.has(type)) {
+      if (!isKnownType(type)) {
         return `sacCodes.byServiceType has an unknown service type "${type}"`;
       }
       const err = codeError(`SAC for ${type}`, code);
@@ -117,4 +121,15 @@ export function getSacForLine(
     ? sac.serviceFeeSac
     : sac.byServiceType?.[String(serviceType ?? "")];
   return typeof raw === "string" ? raw.trim() : "";
+}
+
+/**
+ * A line item's stored sac, coerced: a valid SAC (trimmed) or "". Used where
+ * lines are re-shaped from stored or client-sent data (invoice edit /
+ * add-bookings, credit-note copies), so a SAC survives the copy but junk
+ * never lands on a tax document.
+ */
+export function cleanSac(v: unknown): string {
+  const s = typeof v === "string" ? v.trim() : "";
+  return SAC_RE.test(s) ? s : "";
 }

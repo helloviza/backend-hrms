@@ -1,6 +1,20 @@
 import logger from "./logger.js";
 import { isNewModelLineItems } from "../models/ManualBooking.js";
 import { bookingLegRoute, bookingLegCarriers } from "./bookingLegs.js";
+import { getSacForLine } from "./sacCodes.js";
+
+/** What the builders need from CompanySettings: only sacCodes (getSacForLine's third argument). */
+export type SacSettings = Parameters<typeof getSacForLine>[2];
+
+/**
+ * Stamps each row's SAC from its OWN type and rowType: SERVICE_FEE rows get
+ * the agent-fee SAC, every other row the SAC of its service type (on a
+ * combined row, `type` is the group key, so a merged "DUMMY" group has no
+ * mapping and gets ""). A label only — amounts and GST are never touched.
+ */
+function withSac(lines: any[], settings: SacSettings): any[] {
+  return lines.map((li) => ({ ...li, sac: getSacForLine(li.type, li.rowType, settings) }));
+}
 
 const TYPE_COST_LABELS: Record<string, string> = {
   FLIGHT:            "Flight Cost",
@@ -213,7 +227,18 @@ function buildSubDescription(booking: any, paxStr: string): string {
   return prefix ? `${prefix} || ${body}` : body;
 }
 
-export function buildLineItemsForBooking(booking: any): any[] {
+/**
+ * One booking's invoice rows, each stamped with its SAC (see withSac).
+ * `settings` is the CompanySettings the caller already loaded, once per
+ * request: never read here. Absent → every sac is "".
+ */
+export function buildLineItemsForBooking(booking: any, settings?: SacSettings): any[] {
+  return withSac(buildLineItemsForBookingRaw(booking), settings);
+}
+
+// The rows without SAC: all four exits (group-booking rows, ON_FULL, ON_MARKUP
+// loss, ON_MARKUP COST + Transaction Fees). buildLineItemsForBooking stamps them.
+function buildLineItemsForBookingRaw(booking: any): any[] {
   const passengerNames: string[] = (booking.passengers || []).map((p: any) => p.name);
   const paxStr = passengerNames.join(", ") || "—";
 
@@ -507,7 +532,12 @@ export function oldestCreationDate(bookings: any[]): Date | undefined {
   return min === null ? undefined : new Date(min);
 }
 
-export function buildCombinedLineItems(bookings: any[]): any[] {
+/** Combined rows (one COST + optional Transaction Fees per group), each stamped with its SAC. */
+export function buildCombinedLineItems(bookings: any[], settings?: SacSettings): any[] {
+  return withSac(buildCombinedLineItemsRaw(bookings), settings);
+}
+
+function buildCombinedLineItemsRaw(bookings: any[]): any[] {
   // ONE set-wide creation-date span + oldest-creation date, computed across
   // ALL selected bookings and stamped identically on every combined line
   // (all groups, cost AND transaction-fee rows). Not per-group.
@@ -527,7 +557,7 @@ export function buildCombinedLineItems(bookings: any[]): any[] {
       order.push(key);
     }
     g.bookings.push(b);
-    g.lines.push(...buildLineItemsForBooking(b));
+    g.lines.push(...buildLineItemsForBookingRaw(b));
   }
 
   const out: any[] = [];
