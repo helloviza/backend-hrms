@@ -89,6 +89,14 @@ export interface ICompanySettings extends Document {
   ticketPrefix: string;
   ticketSeqWidth: number;
   ticketStartNumber: number;
+  // SAC (GST) codes for invoice line items, keyed by service type × row type.
+  // Validated + written by the PUT route via utils/sacCodes.ts; resolved per
+  // line by getSacForLine there. Empty by default: no real codes in code —
+  // finance fills them in Company Settings.
+  sacCodes: {
+    byServiceType: Record<string, string>; // ManualBooking.type → SAC, for COST / pass-through rows
+    serviceFeeSac: string;                 // agent-fee SAC, for SERVICE_FEE (Transaction Fees) rows
+  };
 }
 
 const CompanySettingsSchema = new Schema<ICompanySettings>(
@@ -163,8 +171,18 @@ const CompanySettingsSchema = new Schema<ICompanySettings>(
     },
     ticketSeqWidth:      { type: Number, default: 3, enum: [3, 4, 5] },
     ticketStartNumber:   { type: Number, default: 1, min: 1, max: 99999 },
+    // See the interface field above. byServiceType is Mixed: its keys are the
+    // MANUAL_BOOKING_TYPES, checked on write in utils/sacCodes.ts (which keeps
+    // this model free of the ManualBooking import graph).
+    sacCodes: {
+      byServiceType: { type: Schema.Types.Mixed, default: () => ({}) },
+      serviceFeeSac: { type: String, default: "", trim: true },
+    },
   },
-  { timestamps: true },
+  // minimize:false keeps an empty sacCodes.byServiceType ({}) in API output, so
+  // the GET/PUT always return the full sacCodes shape. No other field here is
+  // an object, so nothing else changes.
+  { timestamps: true, toJSON: { minimize: false } },
 );
 
 // Shared validation for the gstProfiles registry — used by the pre('validate')

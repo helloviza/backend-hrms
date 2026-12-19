@@ -8,6 +8,7 @@ import { requirePermission } from "../middleware/requirePermission.js";
 import CompanySettings, { getCompanySettings, validateGstProfiles, validateD2CSellerGstin } from "../models/CompanySettings.js";
 import Counter from "../models/Counter.js";
 import { invalidateCompanySettingsCache } from "../utils/companySettings.js";
+import { validateSacCodes, sacCodesSetEntries } from "../utils/sacCodes.js";
 import { todayIST } from "../utils/dateIST.js";
 import { s3 } from "../config/aws.js";
 import { env } from "../config/env.js";
@@ -71,6 +72,23 @@ router.put("/", requirePermission("companySettings", "WRITE"), async (req: any, 
         return res.status(400).json({ error: d2cError });
       }
       body.d2cSellerGstin = String(body.d2cSellerGstin || "").toUpperCase().trim();
+    }
+
+    // SAC codes (utils/sacCodes.ts): keys must be known service types, values
+    // empty, 6 or 8 digits. Written as dotted $set keys so a partial payload
+    // leaves the other half alone. Dotted sacCodes.* keys sent directly are
+    // dropped, so nothing reaches the field without passing validation.
+    for (const k of Object.keys(body)) {
+      if (k.startsWith("sacCodes.")) delete body[k];
+    }
+    if (body.sacCodes !== undefined) {
+      const sacError = validateSacCodes(body.sacCodes);
+      if (sacError) {
+        return res.status(400).json({ error: sacError });
+      }
+      const sacEntries = sacCodesSetEntries(body.sacCodes);
+      delete body.sacCodes;
+      Object.assign(body, sacEntries);
     }
 
     const settings = await CompanySettings.findOneAndUpdate(
