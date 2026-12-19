@@ -434,3 +434,21 @@ describe("Google area label (F7)", () => {
     expect(r[0]).toMatchObject({ name: "Kodathi", cityName: "Bangalore Urban", cityCode: "" });
   });
 });
+
+describe("area lookup among many areas (prod 2026-12-19)", () => {
+  it("finds the area even when hundreds of other areas' words span the typed prefix", async () => {
+    // Inserted first, so they come first in natural order: each has a word
+    // before and a word after "andheri", but none starting with it.
+    await col("tbohotelareas").insertMany(Array.from({ length: 400 }, (_, i) => ({
+      key: `X|noise ${i}`, name: `Aaa Zzz ${i}`, searchName: `aaa zzz ${i}`, words: ["aaa", "zzz"], cityCode: "X", cityName: "X",
+      countryCode: "IN", hotelCount: 3, location: { type: "Point", coordinates: [72.8, 19.1] }, radiusKm: 2, builtAt: new Date(),
+    })));
+    await col("tbohotelareas").insertOne({
+      key: "144306|andheri east", name: "Andheri East", searchName: "andheri east", words: ["andheri", "east"], cityCode: "144306",
+      cityName: "Mumbai", countryCode: "IN", hotelCount: 285, location: { type: "Point", coordinates: [72.87, 19.115] }, radiusKm: 2.5, builtAt: new Date(),
+    });
+    expect((await area.localAreas("andheri east")).map((a) => a.name)).toEqual(["Andheri East"]);
+    expect((await area.localAreas("andheri")).map((a) => a.name)).toEqual(["Andheri East"]);
+    expect((await area.localAreas("andhery east")).map((a) => a.name)).toEqual(["Andheri East"]); // typo path too
+  });
+});

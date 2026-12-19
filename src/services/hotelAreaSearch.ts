@@ -421,7 +421,10 @@ export async function localAreas(q: string, priorityCode = "IN", limit = 5): Pro
       return j === qWords.length;
     });
   const rowsFrom = (prefix: string): Promise<any[]> =>
-    (TBOHotelArea as any).find({ words: { $gte: prefix, $lt: `${prefix}￿` } }).limit(300).lean();
+    // $elemMatch: ONE word must be inside the range. Without it Mongo lets two
+    // different words meet the two bounds, which nearly every area does, and
+    // the 300-row limit then returns arbitrary areas (prod 2026-12-19).
+    (TBOHotelArea as any).find({ words: { $elemMatch: { $gte: prefix, $lt: `${prefix}￿` } } }).limit(300).lean();
 
   let hit = matching(await rowsFrom(first), false);
   if (!hit.length && nq.replace(/ /g, "").length >= AREA_FUZZY_MIN_CHARS) {
