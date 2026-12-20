@@ -858,7 +858,7 @@ async function sendInviteEmail(params: InviteParams) {
   if (ctx.cstep) {
     const url = await issueSetPasswordLink(user._id, ONBOARDING_LINK_TTL_MS);
     const legacy = legacyInviteHtml(params.inviteeName ? normStr(params.inviteeName) : undefined, url);
-    const r: any = await sendMail({ kind: "ONBOARDING", to: params.to, subject: legacy.subject, html: legacy.html });
+    const r: any = await sendMail({ kind: "ONBOARDING", template: "customer.invite.cstep", to: params.to, subject: legacy.subject, html: legacy.html });
     if (r && r.ok === false) throw new Error(r.error || "mail failed");
     return;
   }

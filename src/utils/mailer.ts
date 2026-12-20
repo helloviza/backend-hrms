@@ -1,4 +1,16 @@
 import nodemailer, { type Transporter } from "nodemailer";
+import logger from "./logger.js";
+
+/**
+ * One log line per email, in EVERY environment (production included):
+ *   "[mailer] sent" | "[mailer] failed" | "[mailer] skipped"
+ * with the template name, recipient DOMAINS only (never an address, never
+ * content), the SMTP message id or the error code + a short message, and the
+ * duration. Failures are logged at error level, the same path as the app's
+ * other errors (winston: App Runner application log + error-%DATE%.log).
+ * Exported for the tests.
+ */
+export const mailLogger = logger.child({ module: "mailer" });
 
 /**
  * Mail categories supported by the system.
@@ -36,6 +48,8 @@ export type SendMailArgs = {
 
   // controls FROM selection
   kind?: MailKind;
+  /** Which email this is ("auth.forgot-password"), for the log line only. */
+  template?: string;
   from?: string;
 
   // ✅ NEW: attachments passthrough
@@ -226,10 +240,75 @@ function getOverrideTransport(o: SmtpOverride) {
   return t;
 }
 
+/* -------------------- Logging (no addresses, no content) -------------------- */
+export type MailOutcome = "sent" | "failed" | "skipped";
+
+const ADDRESS_RE = /[^\s<>"'(),;:@]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+
+/** The recipient domains of a send ("plumtrips.com"), deduplicated, lower-case. Never a full address. */
+export function recipientDomains(...lists: unknown[]): { domains: string[]; recipients: number } {
+  const domains = new Set<string>();
+  let recipients = 0;
+  const visit = (v: unknown) => {
+    if (v == null) return;
+    if (Array.isArray(v)) return v.forEach(visit);
+    const s = typeof v === "object" ? String((v as any).address ?? "") : String(v);
+    for (const m of s.matchAll(ADDRESS_RE)) {
+      recipients += 1;
+      domains.add(m[1].toLowerCase());
+    }
+  };
+  lists.forEach(visit);
+  return { domains: [...domains], recipients };
+}
+
+/** An error message with every address reduced to its domain ("*@example.com"), cut to 200 chars. */
+export function redactAddresses(s: string): string {
+  const out = String(s ?? "").replace(ADDRESS_RE, (_m, domain) => `*@${domain}`);
+  return out.length > 200 ? `${out.slice(0, 197)}...` : out;
+}
+
+function logOutcome(
+  outcome: MailOutcome,
+  args: SendMailArgs,
+  startedAt: number,
+  extra: Record<string, unknown>,
+) {
+  const { domains, recipients } = recipientDomains(args.to, args.cc, args.bcc);
+  const fields = {
+    result: outcome,
+    template: args.template || `untagged:${normKind(args.kind).toLowerCase()}`,
+    kind: normKind(args.kind),
+    transport: args.smtp ? "override" : "env",
+    domains,
+    recipients,
+    attachments: Array.isArray(args.attachments) ? args.attachments.length : 0,
+    ms: Date.now() - startedAt,
+    ...extra,
+  };
+  try {
+    if (outcome === "failed") mailLogger.error(`[mailer] failed`, fields);
+    else mailLogger.info(`[mailer] ${outcome}`, fields);
+  } catch {
+    /* logging never breaks a send */
+  }
+}
+
+function errorFields(err: any): Record<string, unknown> {
+  return {
+    code: err?.code ? String(err.code) : "UNKNOWN",
+    ...(err?.responseCode ? { responseCode: Number(err.responseCode) } : {}),
+    error: redactAddresses(String(err?.message || err || "Unknown mail error")),
+  };
+}
+
 /* -------------------- Public API -------------------- */
 export async function sendMail(args: SendMailArgs) {
+  const startedAt = Date.now();
+
   // 🔒 Safety: prevent blank emails
   if (!args.html && !args.text) {
+    logOutcome("failed", args, startedAt, { code: "EMPTY_CONTENT", error: "sendMail requires html or text content" });
     throw new Error("sendMail requires html or text content");
   }
 
@@ -237,36 +316,27 @@ export async function sendMail(args: SendMailArgs) {
 
   // 🛑 Kill switch
   if (envBool(process.env.DISABLE_EMAILS, false)) {
-    if (process.env.NODE_ENV !== "production") {
-      // eslint-disable-next-line no-console
-      console.log("📧 [mailer] DISABLE_EMAILS=1 — skipping send.", {
-        to: args.to,
-        subject: args.subject,
-        from,
-        kind: args.kind || "DEFAULT",
-        attachments: Array.isArray(args.attachments) ? args.attachments.length : 0,
-      });
-    }
+    logOutcome("skipped", args, startedAt, { reason: "DISABLE_EMAILS" });
     return { ok: true, skipped: true };
   }
 
   // 🚫 SMTP not configured (the env transport only — an override is its own config)
   if (!args.smtp && !hasSmtpConfigured()) {
     if (process.env.NODE_ENV !== "production") {
-      // eslint-disable-next-line no-console
-      console.log("📧 [mailer] SMTP not configured. Skipping send.", {
-        to: args.to,
-        subject: args.subject,
-        from,
-        kind: args.kind || "DEFAULT",
-        attachments: Array.isArray(args.attachments) ? args.attachments.length : 0,
-      });
+      logOutcome("skipped", args, startedAt, { reason: "SMTP_NOT_CONFIGURED" });
       return { ok: true, skipped: true };
     }
+    logOutcome("failed", args, startedAt, { code: "SMTP_NOT_CONFIGURED", error: "SMTP not configured" });
     return { ok: false, error: "SMTP not configured" };
   }
 
-  const transporter = args.smtp ? getOverrideTransport(args.smtp) : getTransport();
+  let transporter: Transporter;
+  try {
+    transporter = args.smtp ? getOverrideTransport(args.smtp) : getTransport();
+  } catch (err: any) {
+    logOutcome("failed", args, startedAt, errorFields(err));
+    throw err;
+  }
 
   try {
     const info = await transporter.sendMail({
@@ -286,31 +356,16 @@ export async function sendMail(args: SendMailArgs) {
           : undefined,
     });
 
-    if (process.env.NODE_ENV !== "production") {
-      // eslint-disable-next-line no-console
-      console.log("📧 [mailer] sent", {
-        to: args.to,
-        subject: args.subject,
-        kind: args.kind || "DEFAULT",
-        messageId: (info as any)?.messageId,
-        attachments: Array.isArray(args.attachments) ? args.attachments.length : 0,
-      });
-    }
+    logOutcome("sent", args, startedAt, {
+      messageId: (info as any)?.messageId,
+      accepted: Array.isArray((info as any)?.accepted) ? (info as any).accepted.length : undefined,
+      rejected: Array.isArray((info as any)?.rejected) ? (info as any).rejected.length : undefined,
+    });
 
     return { ok: true, messageId: (info as any)?.messageId };
   } catch (err: any) {
     const msg = String(err?.message || err || "Unknown mail error");
-
-    if (process.env.NODE_ENV !== "production") {
-      // eslint-disable-next-line no-console
-      console.warn("📧 [mailer] send failed", {
-        to: args.to,
-        subject: args.subject,
-        kind: args.kind || "DEFAULT",
-        error: msg,
-      });
-    }
-
+    logOutcome("failed", args, startedAt, errorFields(err));
     return { ok: false, error: msg };
   }
 }

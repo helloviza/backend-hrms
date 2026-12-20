@@ -598,6 +598,7 @@ export async function recordLinkFailure(model: SbtLinkModel, sbt: AnyObj, messag
 async function alertOps(subject: string, lines: string[]) {
   try {
     await sendMail({
+      template: "sbt.manual-link.ops-alert",
       to: DESK_EMAIL,
       subject: `[SBT] ${subject}`,
       kind: "NOTIFICATIONS",

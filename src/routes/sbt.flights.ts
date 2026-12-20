@@ -2332,6 +2332,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
               badgeColor: '#10b981',
             });
             await sendMail({
+              template: "sbt.flight.booked",
               to: requester.email,
               subject: `Your flight has been booked — PNR ${doc.pnr}`,
               kind: "CONFIRMATIONS",
@@ -3217,6 +3218,7 @@ router.post("/bookings/:id/manual-reissue", requireSBT, async (req: any, res: an
       const originalDate = doc.departureTime || "N/A";
 
       await sendMail({
+        template: "sbt.flight.reschedule-request",
         to: settings.opsEmail,
         cc: settings.accountManagerEmail ? [settings.accountManagerEmail] : [],
         from: settings.supportEmail,
@@ -3302,6 +3304,7 @@ async function raiseReissueTravelDeskRequest(
   try {
     const settings = await getCompanySettings();
     await sendMail({
+      template: "sbt.flight.reschedule-desk",
       to: settings.opsEmail,
       cc: settings.accountManagerEmail ? [settings.accountManagerEmail] : [],
       from: settings.supportEmail,

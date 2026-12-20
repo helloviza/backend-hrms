@@ -106,6 +106,7 @@ export async function sendHandoffPayload(
     if (booker?.email) {
       const frontendUrl = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
       await sendMail({
+        template: "pluto.handoff",
         to: booker.email,
         subject: `[${payload.priority}] Concierge AI handoff — ${payload.destination || "trip"} (SLA ${payload.targetSLA})`,
         kind: "REQUESTS",

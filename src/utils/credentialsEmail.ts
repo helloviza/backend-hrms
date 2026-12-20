@@ -57,6 +57,7 @@ export async function sendCredentialsEmail(opts: {
 }): Promise<void> {
   const html = buildCredentialsHtml(opts);
   await sendMail({
+    template: "onboarding.credentials",
     to: opts.to,
     subject: "Your Plumtrips HRMS Login Credentials",
     html,
@@ -95,6 +96,7 @@ export async function sendRejectionEmail(opts: {
   const html = buildRejectionHtml(opts.name);
   // No credentials or links in a rejection, so the team copy is a plain BCC.
   await sendMail({
+    template: "onboarding.rejection",
     to: opts.to,
     subject: "Update on Your Plumtrips Onboarding Application",
     html,

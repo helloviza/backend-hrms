@@ -79,6 +79,7 @@ This is an automated message from PlumTrips Expenses. Do not reply to this email
     `Review: ${link}`;
 
   await sendMail({
+    template: "claim.approval",
     to,
     subject: `New claim ${claimRef} from ${employeeName}, ${total} — awaiting your approval`,
     html,

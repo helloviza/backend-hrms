@@ -419,6 +419,7 @@ router.post("/workspaces", async (req: any, res) => {
     });
 
     const emailResult = await sendMail({
+      template: "workspace.welcome",
       kind: "WELCOME",
       to: normalizedEmail,
       subject: `Welcome to Plumtrips HRMS — Your ${companyName} workspace is ready`,

@@ -4416,6 +4416,7 @@ router.post("/bookings/:id/request-date-change", requireSBT, async (req: any, re
       const settings = await getCompanySettings();
       const ccList: string[] = settings.accountManagerEmail ? [settings.accountManagerEmail] : [];
       await sendMail({
+        template: "sbt.hotel.date-change-request",
         to: settings.opsEmail,
         ...(ccList.length ? { cc: ccList } : {}),
         from: settings.supportEmail,
@@ -4586,6 +4587,7 @@ router.post("/admin/date-change-requests/:id/update", requirePlatformAdmin, asyn
       if (label) {
         const settings = await getCompanySettings();
         await sendMail({
+          template: "sbt.hotel.date-change-status",
           to: dcr.guestEmail,
           from: settings.supportEmail,
           subject: `Hotel Date Change Request — Status: ${label}`,

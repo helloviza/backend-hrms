@@ -189,6 +189,7 @@ r.post("/signup", async (req, res) => {
       badgeColor: "#10b981",
     });
     sendMail({
+      template: "saas.signup.welcome",
       kind: "ONBOARDING",
       to: normalizedEmail,
       subject: "Welcome to Plumtrips HRMS — Your workspace is ready",

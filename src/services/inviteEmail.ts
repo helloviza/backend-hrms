@@ -294,6 +294,7 @@ export function buildInviteEmail(p: {
 /** Send it. Throws on a mail error (callers already treat that as "not sent"). */
 export async function sendInviteEmail(to: string, email: InviteEmail): Promise<void> {
   const r: any = await sendMail({
+    template: "invite",
     kind: "ONBOARDING",
     to,
     from: email.from,

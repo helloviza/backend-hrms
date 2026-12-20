@@ -153,6 +153,7 @@ export async function alertOps(row: AnyObj, subject: string, lines: string[]) {
   }
   try {
     await sendMail({
+      template: "sbt.fulfil.ops-alert",
       to: DESK_EMAIL,
       subject: `[SBT] ${subject}`,
       kind: "NOTIFICATIONS",

@@ -66,6 +66,7 @@ export async function sendOnboardingEmail(params: {
   }
 
   return sendMail({
+  template: "onboarding.invite",
   to: params.email,
   subject: emailPayload.subject,
   html: emailPayload.html,

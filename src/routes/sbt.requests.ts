@@ -201,6 +201,7 @@ router.post("/", async (req: any, res: any) => {
       `;
 
       await sendMail({
+        template: "sbt.request.new",
         to: booker.email,
         subject: `New SBT Request from ${fromName} — ${desc}`,
         kind: "REQUESTS",
@@ -467,6 +468,7 @@ router.post("/:id/reject", async (req: any, res: any) => {
       `;
 
       await sendMail({
+        template: "sbt.request.needs-attention",
         to: requester.email,
         subject: `Your travel request needs attention — ${desc}`,
         kind: "REQUESTS",

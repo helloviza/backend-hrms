@@ -238,6 +238,7 @@ export async function sendReportEmail(
   const html = buildEmailHtml(reportData, dateLabel, false);
 
   await sendMail({
+    template: "report.scheduled",
     from,
     to: schedule.recipients,
     subject,
@@ -250,6 +251,7 @@ export async function sendReportEmail(
   if (schedule.includeClientFacing && schedule.clientFacingRecipients?.length) {
     const clientHtml = buildEmailHtml(reportData, dateLabel, true);
     await sendMail({
+      template: "report.scheduled.client",
       from,
       to: schedule.clientFacingRecipients,
       subject,

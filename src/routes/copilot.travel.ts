@@ -4357,6 +4357,7 @@ router.post("/raise-request", requireWorkspace, async (req: any, res: any) => {
         : `New Concierge Flight Request from ${fromName} — ${route}`;
 
       await sendMail({
+        template: "concierge.trip-request",
         to: booker.email,
         subject,
         kind: "REQUESTS",

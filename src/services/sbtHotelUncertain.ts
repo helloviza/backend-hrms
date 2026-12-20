@@ -128,6 +128,7 @@ async function alertOpsOnce(doc: AnyObj, lines: string[]): Promise<void> {
   if (claimed.modifiedCount !== 1) return;
   try {
     await sendMail({
+      template: "sbt.hotel.uncertain-alert",
       to: DESK_EMAIL,
       subject: "[SBT] Hotel booking outcome still unknown — check TBO",
       kind: "NOTIFICATIONS",

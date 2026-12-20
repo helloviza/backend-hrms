@@ -198,6 +198,7 @@ async function executeDeclarationReminder(): Promise<{ workspacesChecked: number
               try {
                 const empName = emp.firstName || (emp as any).name || "Employee";
                 await sendMail({
+                  template: "payroll.declaration-closing",
                   to: (emp as any).email,
                   subject: "Action required: Investment declaration closes in 7 days",
                   html: `<p>Hi ${empName},</p><p>Please submit your investment declarations before <strong>${deadline}</strong>.</p>`,
@@ -236,6 +237,7 @@ async function executeDeclarationReminder(): Promise<{ workspacesChecked: number
                 if (!emp) continue;
                 const empName = emp.firstName || emp.name || "Employee";
                 await sendMail({
+                  template: "payroll.proof-reminder",
                   to: emp.email,
                   subject: "Action required: Submit investment proof documents",
                   html: `<p>Hi ${empName},</p><p>Please upload your proof documents before <strong>${deadline}</strong>.</p>`,

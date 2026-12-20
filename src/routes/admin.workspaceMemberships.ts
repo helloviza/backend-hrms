@@ -156,6 +156,7 @@ async function sendAddedEmail(user: any, ws: any) {
   const first = str(user.firstName) || str(user.name).split(" ")[0] || "";
   const link = `${publicAppUrl()}/login`;
   await sendMail({
+    template: "membership.added",
     to: str(user.email).toLowerCase(),
     subject: `You've been added to ${company} on Plumbox`,
     kind: "CONFIRMATIONS",

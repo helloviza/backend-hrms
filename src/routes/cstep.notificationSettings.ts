@@ -199,6 +199,7 @@ router.post("/settings/test", async (req: any, res: any) => {
       contactEmail: t.contactEmail,
     });
     const r: any = await sendMail({
+      template: "cstep.notifications.test",
       kind: "NOTIFICATIONS",
       from: t.from,
       replyTo: t.replyTo || undefined,

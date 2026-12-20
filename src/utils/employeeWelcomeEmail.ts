@@ -91,6 +91,7 @@ This is an automated message from PlumTrips HRMS. Do not reply to this email.<br
 </body></html>`;
 
   await sendMail({
+    template: "employee.welcome",
     to: email,
     subject: "Welcome to the Team \u2014 Your HRMS Access is Ready \uD83C\uDF89",
     html,
@@ -155,6 +156,7 @@ This is an automated message from Plumbox. Do not reply to this email.<br/>
 </body></html>`;
 
   await sendMail({
+    template: "employee.welcome.plumbox",
     to,
     subject: "Welcome to Plumbox \u2014 Your Account is Ready",
     html,

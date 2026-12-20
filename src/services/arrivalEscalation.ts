@@ -81,6 +81,7 @@ export async function escalateToBooker(session: any): Promise<string> {
     if (session.bookerEmail) {
       try {
         await sendMail({
+          template: "arrival.escalation",
           to: session.bookerEmail,
           subject: `ARRIVAL HELP — traveler in ${city} needs you (SLA ${sla.targetSLA})`,
           kind: "REQUESTS",

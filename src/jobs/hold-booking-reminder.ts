@@ -16,6 +16,7 @@ async function sendReminderEmail(booking: any, user: any, type: ReminderType) {
   });
 
   await sendMail({
+    template: "sbt.hotel.hold-reminder",
     to: user.email,
     subject: `${type === "24h" ? "24-hour" : "1-hour"} reminder: Hotel voucher deadline approaching`,
     kind: "CONFIRMATIONS",

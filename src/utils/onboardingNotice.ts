@@ -55,6 +55,7 @@ export async function sendOnboardingNotice(opts: {
 <tr><td style="font-weight:600;">Sent at</td><td>${esc(ist)} IST (${esc(sentAt.toISOString())})</td></tr>
 </table>`;
     await sendMail({
+      template: "onboarding.notice",
       to,
       subject: `[Onboarding] ${opts.emailType} sent to ${opts.recipient}`,
       html,

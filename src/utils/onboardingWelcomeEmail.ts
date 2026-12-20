@@ -240,6 +240,7 @@ export async function sendOnboardingWelcomeEmail(
 `;
 
   return sendMail({
+    template: "onboarding.welcome",
     to,
     subject,
     html,

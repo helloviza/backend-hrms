@@ -326,6 +326,7 @@ r.post(
               : "Action required: Submit investment proof documents";
 
             await sendMail({
+              template: "payroll.declaration-reminder",
               to: (emp as any).email,
               subject,
               html: `<p>Hi ${empName},</p><p>Please ${isDeclarationPhase ? "submit your investment declarations" : "upload your proof documents"} before <strong>${deadline}</strong>.</p><p>Visit your HRMS portal: <a href="${env.FRONTEND_ORIGIN}/payroll/investments">Investment Declarations</a></p>`,

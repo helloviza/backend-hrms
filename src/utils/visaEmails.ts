@@ -103,6 +103,7 @@ This is an automated message from Helloviza. Do not reply to this email.<br/>
     `Review: ${link}`;
 
   await sendMail({
+    template: "visa.approval",
     to,
     subject: `Visa request ${referenceNumber} from ${requesterName} — awaiting your approval`,
     html,

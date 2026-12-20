@@ -111,6 +111,7 @@ export async function runSbtRefundDigest(now: Date = new Date()): Promise<{ sent
   const rows = await pendingRefundRows(now);
   if (!rows.length) return { sent: false, rows: 0 };
   await sendMail({
+    template: "sbt.refund-digest",
     to: DESK_EMAIL,
     subject: `[SBT] ${rows.length} refund${rows.length === 1 ? "" : "s"} pending over 24 h`,
     kind: "NOTIFICATIONS",

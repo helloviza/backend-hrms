@@ -84,6 +84,7 @@ This is an automated message from PlumTrips Expenses. Do not reply to this email
     `Review: ${link}`;
 
   await sendMail({
+    template: "advance.approval",
     to,
     subject: `New advance ${advanceRef} from ${requesterName}, ${total} — awaiting your approval`,
     html,

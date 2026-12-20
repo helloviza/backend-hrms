@@ -219,6 +219,7 @@ router.post("/", async (req, res) => {
     });
 
     sendMail({
+      template: "signup.welcome",
       kind: "ONBOARDING",
       to: normalizedEmail,
       subject: "Welcome to Plumbox — Your workspace is ready",

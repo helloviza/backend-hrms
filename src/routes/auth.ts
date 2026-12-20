@@ -1801,6 +1801,7 @@ r.post("/forgot-password", async (req, res) => {
     const resetLink = await issueSetPasswordLink(user._id, RESET_LINK_TTL_MS);
 
     await sendMail({
+      template: "auth.forgot-password",
       to: normalizedEmail,
       subject: "Reset your Plumtrips password",
       kind: "CONFIRMATIONS",

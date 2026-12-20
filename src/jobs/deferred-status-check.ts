@@ -374,6 +374,7 @@ async function sendSbtRequestConfirmationEmail(booking: any): Promise<void> {
 
   const frontendUrl = process.env.FRONTEND_ORIGIN || "http://localhost:5173";
   await sendMail({
+    template: "sbt.hotel.booked",
     to: requester.email,
     subject: `Your hotel has been booked — ${booking.hotelName || "Hotel"}`,
     kind: "CONFIRMATIONS",

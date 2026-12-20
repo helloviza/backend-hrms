@@ -151,6 +151,7 @@ async function runTaskDigest() {
       const subject = `Your tasks for today — ${dueToday.length} due${overdue.length > 0 ? `, ${overdue.length} overdue` : ''}`
 
       await sendMail({
+        template: "task.digest",
         to: user.email,
         kind: 'NOTIFICATIONS',
         subject,

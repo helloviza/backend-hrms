@@ -140,6 +140,7 @@ async function trySend(row: AnyObj): Promise<Sent> {
     const attachments = await mailAttachments(row.attachments);
     const r: any = await sendMail({
       kind: row.kind,
+      template: `outbox.${String(row.event || "unknown")}`,
       from: route.from || row.from || undefined,
       to: to.length === 1 ? to[0] : to,
       cc: row.cc?.length ? row.cc : undefined,

@@ -40,6 +40,7 @@ async function sendWhatsApp(watch: any, alert: any, message: string): Promise<bo
 async function sendEmail(email: string, watch: any, message: string): Promise<boolean> {
   try {
     await sendMail({
+      template: "trip.flight-update",
       to: email,
       subject: `Flight update — ${watch.flightNo} ${watch.origin || ""}→${watch.destination || ""}`,
       kind: "REQUESTS",

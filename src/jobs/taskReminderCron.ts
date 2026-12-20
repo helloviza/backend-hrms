@@ -91,6 +91,7 @@ async function runTaskReminders() {
         const user = await User.findById(task.assignedTo, 'name email').lean() as any
         if (user?.email) {
           const result = await sendMail({
+            template: "task.reminder.due-soon",
             to: user.email,
             kind: 'NOTIFICATIONS',
             subject: `[Action Required] Task due in 30 minutes: ${task.title}`,
@@ -122,6 +123,7 @@ async function runTaskReminders() {
         const user = await User.findById(task.assignedTo, 'name email').lean() as any
         if (user?.email) {
           const result = await sendMail({
+            template: "task.reminder.due-now",
             to: user.email,
             kind: 'NOTIFICATIONS',
             subject: `[Action Required] Task is due now: ${task.title}`,
@@ -153,6 +155,7 @@ async function runTaskReminders() {
         const user = await User.findById(task.assignedTo, 'name email').lean() as any
         if (user?.email) {
           const result = await sendMail({
+            template: "task.reminder.overdue",
             to: user.email,
             kind: 'NOTIFICATIONS',
             subject: `[Overdue] Task overdue 24 hours: ${task.title}`,

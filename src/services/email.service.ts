@@ -27,11 +27,12 @@ function wrap(body: string): string {
 
 /* ── Safe sender — never crash if SMTP isn't configured ──────────── */
 
-async function safeSend(to: string, subject: string, html: string): Promise<void> {
+async function safeSend(template: string, to: string, subject: string, html: string): Promise<void> {
   try {
-    await sendMail({ to, subject, html, kind: "WELCOME" });
+    await sendMail({ to, subject, html, kind: "WELCOME", template });
   } catch (err) {
-    console.error(`[email.service] Failed to send "${subject}" to ${to}:`, err);
+    // utils/mailer.ts has already logged it ("[mailer] failed", domain only).
+    console.error(`[email.service] ${template} send threw:`, (err as any)?.message || err);
   }
 }
 
@@ -55,7 +56,7 @@ export async function sendWelcomeEmail(
     </ol>
     <p>Happy onboarding!<br>— The Plumtrips Team</p>
   `);
-  await safeSend(to, `Welcome to ${APP_NAME} — Verify your email`, html);
+  await safeSend("saas.welcome-verify", to, `Welcome to ${APP_NAME} — Verify your email`, html);
 }
 
 export async function sendEmailVerification(
@@ -69,7 +70,7 @@ export async function sendEmailVerification(
     <a class="btn" href="${data.verifyUrl}">Verify Email</a>
     <p style="color:#888;font-size:13px">This link expires in 24 hours. If you didn't request this, you can ignore this email.</p>
   `);
-  await safeSend(to, `${APP_NAME} — Verify your email`, html);
+  await safeSend("saas.verify-email", to, `${APP_NAME} — Verify your email`, html);
 }
 
 export async function sendWorkspaceCredentials(
@@ -87,7 +88,7 @@ export async function sendWorkspaceCredentials(
     <a class="btn" href="${data.loginUrl}">Log in now</a>
     <p style="color:#c00;font-size:13px">Please change your password after your first login.</p>
   `);
-  await safeSend(to, `${APP_NAME} — Your workspace credentials`, html);
+  await safeSend("saas.workspace-credentials", to, `${APP_NAME} — Your workspace credentials`, html);
 }
 
 export async function sendEmployeeInvite(
@@ -107,7 +108,7 @@ export async function sendEmployeeInvite(
     <p style="color:#888;font-size:13px">This invitation expires on ${expiry}.</p>
     <p style="color:#888;font-size:13px">If you didn't expect this, you can ignore this email.</p>
   `);
-  await safeSend(to, `${data.inviterName} invited you to ${data.companyName} on ${APP_NAME}`, html);
+  await safeSend("saas.employee-invite", to, `${data.inviterName} invited you to ${data.companyName} on ${APP_NAME}`, html);
 }
 
 export async function sendPasswordReset(
@@ -121,5 +122,5 @@ export async function sendPasswordReset(
     <a class="btn" href="${data.resetUrl}">Reset Password</a>
     <p style="color:#888;font-size:13px">This link expires in 1 hour. If you didn't request this, you can safely ignore this email.</p>
   `);
-  await safeSend(to, `${APP_NAME} — Password reset`, html);
+  await safeSend("saas.password-reset", to, `${APP_NAME} — Password reset`, html);
 }
