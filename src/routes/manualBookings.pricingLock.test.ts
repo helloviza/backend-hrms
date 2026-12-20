@@ -4,8 +4,9 @@
 //
 // Pinned (services/manualBookingClientLock.ts pricingLockFor):
 //   - manual booking, not invoiced: both prices editable, totals recomputed;
-//   - staff-booked SBT: quoted editable (recomputed, recorded in
-//     pricingLocked.history, the SBT figure kept), actual + GST refused;
+//   - staff-booked SBT: actual AND quoted editable (2026-12-20), each
+//     recomputed and recorded in pricingLocked.history (ACTUAL_EDIT /
+//     QUOTED_EDIT), the original SBT figures kept; GST refused;
 //   - client-booked SBT (and an older link with no bookerKind): all refused;
 //   - live invoice or open/paid payment link: all refused; reopened after
 //     the invoice / link is cancelled;
@@ -169,18 +170,19 @@ describe("manual booking, not invoiced", () => {
 });
 
 describe("staff-booked SBT (bookerKind HOUSE_STAFF)", () => {
-  it("lock: actual + GST locked, quoted editable", async () => {
+  it("lock: GST locked, actual AND quoted editable", async () => {
     const id = await sbtLinked("HOUSE_STAFF");
-    expect(await lockOf(id)).toMatchObject({ actualPrice: true, quotedPrice: false, gst: true, reason: "SBT_ACTUAL" });
+    expect(await lockOf(id)).toMatchObject({ actualPrice: false, quotedPrice: false, gst: true, reason: "SBT_ACTUAL" });
   });
 
-  it("a quoted change saves, recomputes, is recorded; the SBT figure is kept", async () => {
+  it("a quoted change saves, recomputes, is recorded (QUOTED_EDIT); the SBT figures are kept", async () => {
     const id = await sbtLinked("HOUSE_STAFF");
     const r = await put(id, PRICES({ quotedPrice: 1500 }));
     expect(r.status, JSON.stringify(r.body)).toBe(200);
     const doc = await row(id);
     expect(doc.pricing).toMatchObject({ actualPrice: 1000, quotedPrice: 1500, diff: 500, grandTotal: 1500 });
-    expect(doc.pricingLocked.quotedPrice).toBe(1200);
+    expect(doc.pricingLocked).toMatchObject({ actualPrice: 1000, quotedPrice: 1200 });
+    expect(doc.pricingLocked.history).toHaveLength(1);
     expect(doc.pricingLocked.history.at(-1)).toMatchObject({
       action: "QUOTED_EDIT", by: "Ops Person", before: { quotedPrice: 1200 }, after: { quotedPrice: 1500 },
     });
@@ -190,15 +192,106 @@ describe("staff-booked SBT (bookerKind HOUSE_STAFF)", () => {
     expect((await row(id)).pricingLocked.history).toHaveLength(1);
   });
 
-  it("an actual or GST change is refused with PRICE_LOCKED; nothing saved", async () => {
+  it("an actual change saves, recomputes, is recorded (ACTUAL_EDIT); the SBT figures are kept", async () => {
     const id = await sbtLinked("HOUSE_STAFF");
-    const a = await put(id, PRICES({ actualPrice: 900 }));
-    expect(a.status).toBe(400);
-    expect(a.body).toMatchObject({ code: "PRICE_LOCKED", reason: "SBT_ACTUAL", fields: ["actualPrice"] });
+    const r = await put(id, PRICES({ actualPrice: 900 }));
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const doc = await row(id);
+    // ON_MARKUP 18% (fixed): diff 300 → GST 45.76, base 254.24; client pays the quoted price.
+    expect(doc.pricing).toMatchObject({ actualPrice: 900, quotedPrice: 1200, diff: 300, gstMode: "ON_MARKUP", gstPercent: 18, grandTotal: 1200 });
+    expect(doc.pricing.gstAmount).toBeCloseTo(45.76, 2);
+    expect(doc.pricing.basePrice).toBeCloseTo(254.24, 2);
+    expect(doc.pricingLocked).toMatchObject({ actualPrice: 1000, quotedPrice: 1200 });
+    expect(doc.pricingLocked.history).toHaveLength(1);
+    expect(doc.pricingLocked.history[0]).toMatchObject({
+      action: "ACTUAL_EDIT", by: "Ops Person", before: { actualPrice: 1000 }, after: { actualPrice: 900 },
+    });
+    expect(doc.pricingLocked.history[0].at).toBeInstanceOf(Date);
+    // Re-sending the edited actual with another change: no new entry.
+    expect((await put(id, { ...PRICES({ actualPrice: 900 }), notes: "later" })).status).toBe(200);
+    expect((await row(id)).pricingLocked.history).toHaveLength(1);
+  });
+
+  it("both changed in one save → one ACTUAL_EDIT + one QUOTED_EDIT; later edits chain from the edited figures", async () => {
+    const id = await sbtLinked("HOUSE_STAFF");
+    const r = await put(id, PRICES({ actualPrice: 1100, quotedPrice: 1600 }));
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    let doc = await row(id);
+    expect(doc.pricing).toMatchObject({ actualPrice: 1100, quotedPrice: 1600, diff: 500, grandTotal: 1600 });
+    expect(doc.pricingLocked.history.map((h: any) => h.action)).toEqual(["ACTUAL_EDIT", "QUOTED_EDIT"]);
+    const second = await put(id, PRICES({ actualPrice: 1050, quotedPrice: 1600 }));
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    doc = await row(id);
+    expect(doc.pricingLocked.history).toHaveLength(3);
+    expect(doc.pricingLocked.history[2]).toMatchObject({ action: "ACTUAL_EDIT", before: { actualPrice: 1100 }, after: { actualPrice: 1050 } });
+    // The original SBT charge is never overwritten.
+    expect(doc.pricingLocked).toMatchObject({ actualPrice: 1000, quotedPrice: 1200 });
+  });
+
+  it("a GST mode / % change is still refused with PRICE_LOCKED; nothing saved", async () => {
+    const id = await sbtLinked("HOUSE_STAFF");
     const g = await put(id, PRICES({ gstPercent: 5 }));
     expect(g.status).toBe(400);
-    expect(g.body).toMatchObject({ code: "PRICE_LOCKED", fields: ["gstPercent"] });
-    expect((await row(id)).pricing).toMatchObject({ actualPrice: 1000, quotedPrice: 1200, gstPercent: 18 });
+    expect(g.body).toMatchObject({ code: "PRICE_LOCKED", reason: "SBT_ACTUAL", fields: ["gstPercent"] });
+    const m = await put(id, PRICES({ actualPrice: 900, gstMode: "ON_FULL" }));
+    expect(m.status).toBe(400);
+    expect(m.body).toMatchObject({ code: "PRICE_LOCKED", fields: ["gstMode"] });
+    const doc = await row(id);
+    expect(doc.pricing).toMatchObject({ actualPrice: 1000, quotedPrice: 1200, gstPercent: 18, gstMode: "ON_MARKUP" });
+    expect(doc.pricingLocked.history ?? []).toHaveLength(0);
+  });
+
+  it("the model backstop agrees: a direct .save() may move actual on staff SBT, never on client SBT", async () => {
+    const { default: ManualBooking } = await import("../models/ManualBooking.js");
+    const staff = await sbtLinked("HOUSE_STAFF");
+    const s = await ManualBooking.findById(staff);
+    s!.set("pricing.actualPrice", 950);
+    await expect(s!.save()).resolves.toBeTruthy();
+    const client = await sbtLinked("CLIENT", CLIENT_A);
+    const c = await ManualBooking.findById(client);
+    c!.set("pricing.actualPrice", 950);
+    await expect(c!.save()).rejects.toMatchObject({ code: "PRICE_LOCKED", fields: ["actualPrice"] });
+  });
+
+  it("invoiced: actual refused; after the invoice is cancelled, back to SBT_ACTUAL and actual saves", async () => {
+    const id = await sbtLinked("HOUSE_STAFF");
+    const invId = await invoiceIt(id);
+    expect(await lockOf(id)).toMatchObject({ actualPrice: true, quotedPrice: true, gst: true, reason: "INVOICED" });
+    const r = await put(id, PRICES({ actualPrice: 900 }));
+    expect(r.status).toBe(400);
+    expect((await row(id)).pricing.actualPrice).toBe(1000);
+    await cancelInvoice(id, invId);
+    expect(await lockOf(id)).toMatchObject({ actualPrice: false, quotedPrice: false, gst: true, reason: "SBT_ACTUAL" });
+    const ok = await put(id, PRICES({ actualPrice: 900 }));
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect((await row(id)).pricing.actualPrice).toBe(900);
+  });
+
+  it("live invoice on a booking not (yet) INVOICED: actual refused with PRICE_LOCKED INVOICED", async () => {
+    const id = await sbtLinked("HOUSE_STAFF");
+    const invId = new mongoose.Types.ObjectId();
+    await col("invoices").insertOne({ _id: invId, invoiceNo: "PT/26-27/0044", status: "DRAFT", bookingIds: [oid(id)] });
+    await col("manualbookings").updateOne({ _id: oid(id) }, { $set: { invoiceId: invId } });
+    const r = await put(id, PRICES({ actualPrice: 900 }));
+    expect(r.status).toBe(400);
+    expect(r.body).toMatchObject({ code: "PRICE_LOCKED", reason: "INVOICED", fields: ["actualPrice"] });
+  });
+
+  it("payment link (open / paid): actual refused; after the link is cancelled, actual saves", async () => {
+    for (const status of ["OPEN", "PAID"]) {
+      await col("paymentrequests").deleteMany({});
+      const id = await sbtLinked("HOUSE_STAFF");
+      await col("paymentrequests").insertOne({ subject: "BOOKING", subjectId: oid(id), bookingIds: [oid(id)], status });
+      expect(await lockOf(id)).toMatchObject({ actualPrice: true, reason: "PAYMENT_LINKS" });
+      const r = await put(id, PRICES({ actualPrice: 900 }));
+      expect(r.status).toBe(400);
+      expect(r.body).toMatchObject({ code: "PRICE_LOCKED", reason: "PAYMENT_LINKS", fields: ["actualPrice"] });
+      await col("paymentrequests").updateMany({}, { $set: { status: "CANCELLED" } });
+      expect(await lockOf(id)).toMatchObject({ actualPrice: false, reason: "SBT_ACTUAL" });
+      const ok = await put(id, PRICES({ actualPrice: 900 }));
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+      expect((await row(id)).pricingLocked.history.at(-1)).toMatchObject({ action: "ACTUAL_EDIT", after: { actualPrice: 900 } });
+    }
   });
 });
 
@@ -211,7 +304,9 @@ describe("client-booked SBT (bookerKind CLIENT) and older links", () => {
       expect(q.status).toBe(400);
       expect(q.body).toMatchObject({ code: "PRICE_LOCKED", fields: ["quotedPrice"] });
       const a = await put(id, PRICES({ actualPrice: 900 }));
-      expect(a.body).toMatchObject({ code: "PRICE_LOCKED", fields: ["actualPrice"] });
+      expect(a.status).toBe(400);
+      expect(a.body).toMatchObject({ code: "PRICE_LOCKED", reason: "SBT_PRICE", fields: ["actualPrice"] });
+      expect((await row(id)).pricing.actualPrice).toBe(1000);
       // Unchanged figures re-sent with a note: fine.
       expect((await put(id, { ...PRICES(), notes: "ok" })).status).toBe(200);
     }

@@ -119,11 +119,13 @@ export async function clientLockFor(booking: any, canChangeClient: boolean): Pro
  *                   in SBT, or an older link with no bookerKind: every input
  *                   locked, as before.
  *  - SBT_ACTUAL     SBT price lock on a booking Plumtrips staff made in SBT
- *                   (bookerKind HOUSE_STAFF): the actual price is the real SBT
- *                   charge and stays locked, GST mode / % stay as shown, the
- *                   client quoted price is editable (utils/sbtLinkLock.ts
- *                   lockedPricingChanges skips it; PUT records each change in
- *                   pricingLocked.history).
+ *                   (bookerKind HOUSE_STAFF): the actual inventory price and
+ *                   the client quoted price are both editable (2026-12-20,
+ *                   widened from quoted only); GST mode / % stay as shown.
+ *                   utils/sbtLinkLock.ts lockedPricingChanges skips both;
+ *                   pricingLocked.actualPrice / .quotedPrice keep the original
+ *                   SBT figures; PUT records each change in
+ *                   pricingLocked.history (ACTUAL_EDIT / QUOTED_EDIT).
  *
  * GET /:id returns it as `pricingLock` (the form's price inputs follow it);
  * PUT /:id refuses a change to a locked input with PRICE_LOCKED.
@@ -144,14 +146,14 @@ const PRICING_MESSAGES: Record<PricingLockReason, string> = {
   INVOICED: "The price can't be changed: an invoice has been generated for this booking. Cancel the invoice (or cancel it for reissue) first.",
   PAYMENT_LINKS: "The price can't be changed while a payment link for this booking is open or paid. Cancel the link first.",
   SBT_PRICE: "This booking's price comes from SBT (booked online by the client) and can't be changed here.",
-  SBT_ACTUAL: "The actual price is what SBT charged and can't be changed. The client quoted price can.",
+  SBT_ACTUAL: "Booked in SBT by Plumtrips staff: the actual and client quoted prices can be changed (each change is recorded, the SBT charge is kept). GST stays as shown.",
 };
 
 const allLocked = (reason: PricingLockReason, extra: { invoiceNo?: string } = {}): PricingLock => ({
   actualPrice: true, quotedPrice: true, gst: true, reason, message: PRICING_MESSAGES[reason], ...extra,
 });
 
-/** Staff booked it in SBT: only then is the quoted price outside the SBT price lock. */
+/** Staff booked it in SBT: only then are the actual and quoted prices outside the SBT price lock. */
 export function sbtStaffBooked(booking: any): boolean {
   return booking?.sbtLink?.bookerKind === "HOUSE_STAFF";
 }
@@ -166,7 +168,7 @@ export async function pricingLockFor(booking: any): Promise<PricingLock> {
   }
   if (booking?.pricingLocked) {
     if (sbtStaffBooked(booking)) {
-      return { actualPrice: true, quotedPrice: false, gst: true, reason: "SBT_ACTUAL", message: PRICING_MESSAGES.SBT_ACTUAL };
+      return { actualPrice: false, quotedPrice: false, gst: true, reason: "SBT_ACTUAL", message: PRICING_MESSAGES.SBT_ACTUAL };
     }
     return allLocked("SBT_PRICE");
   }

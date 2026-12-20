@@ -2503,8 +2503,8 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
     // Pricing lock (2026-12-20, services/manualBookingClientLock.ts
     // pricingLockFor): a changed price input is refused while it is locked —
     // a live invoice or an open/paid payment link locks all of them; the SBT
-    // price lock all of them, except the quoted price on a booking staff made
-    // in SBT. Approval-request and tenant bookings are not locked by this.
+    // price lock all of them, except the actual and quoted prices on a booking
+    // staff made in SBT. Approval-request and tenant bookings are not locked by this.
     const priceChanged = priceInputChanges(before.pricing, (booking as any).pricing, (booking as any).lineItems);
     if (priceChanged.length) {
       const pl = await pricingLockFor(before);
@@ -2514,22 +2514,34 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
       if (refused.length) {
         return res.status(400).json({ error: pl.message, code: PRICE_LOCKED_CODE, reason: pl.reason, fields: refused });
       }
-      // Staff-booked SBT: the quoted price moved off the SBT figure. Recorded
-      // with the lock (pricingLocked.quotedPrice keeps the original charge).
-      if (priceChanged.includes("quotedPrice") && (booking as any).pricingLocked && sbtStaffBooked(before)) {
-        const fromQ = Number(before.pricing?.quotedPrice ?? before.pricing?.sellingPrice ?? 0);
-        const toQ = Number((booking as any).pricing?.quotedPrice ?? (booking as any).pricing?.sellingPrice ?? 0);
-        booking.set("pricingLocked.history", [
-          ...((booking as any).pricingLocked.history ?? []),
-          {
-            at: new Date(),
-            by: personName(req.user) || String(req.user?.email || bookingAccessBaseContext(req).callerId || "unknown"),
+      // Staff-booked SBT: the actual and/or quoted price moved. Each change is
+      // recorded with the lock (pricingLocked.actualPrice / .quotedPrice keep
+      // the original SBT figures, never overwritten here).
+      if ((booking as any).pricingLocked && sbtStaffBooked(before)) {
+        const by = personName(req.user) || String(req.user?.email || bookingAccessBaseContext(req).callerId || "unknown");
+        const at = new Date();
+        const entries: any[] = [];
+        if (priceChanged.includes("actualPrice")) {
+          entries.push({
+            at, by,
+            action: "ACTUAL_EDIT",
+            reason: "Actual inventory price changed on a booking Plumtrips staff made in SBT",
+            before: { actualPrice: Number(before.pricing?.actualPrice ?? before.pricing?.supplierCost ?? 0) },
+            after: { actualPrice: Number((booking as any).pricing?.actualPrice ?? (booking as any).pricing?.supplierCost ?? 0) },
+          });
+        }
+        if (priceChanged.includes("quotedPrice")) {
+          entries.push({
+            at, by,
             action: "QUOTED_EDIT",
             reason: "Client quoted price changed on a booking Plumtrips staff made in SBT",
-            before: { quotedPrice: fromQ },
-            after: { quotedPrice: toQ },
-          },
-        ]);
+            before: { quotedPrice: Number(before.pricing?.quotedPrice ?? before.pricing?.sellingPrice ?? 0) },
+            after: { quotedPrice: Number((booking as any).pricing?.quotedPrice ?? (booking as any).pricing?.sellingPrice ?? 0) },
+          });
+        }
+        if (entries.length) {
+          booking.set("pricingLocked.history", [...((booking as any).pricingLocked.history ?? []), ...entries]);
+        }
       }
     }
 
