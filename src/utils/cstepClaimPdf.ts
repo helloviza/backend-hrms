@@ -118,6 +118,8 @@ export const CLAIM_DECLARATION_TEXT =
   "I hereby declare that the expenses listed above were genuinely incurred by me for official purposes, and that no bill or invoice is available for them.";
 
 // BOARDING_PASS (P1): a booked flight leg ticked "Boarding pass not available".
+// Retired 2026-12-20 (boarding pass optional) — kept in the type so a
+// declaration generated before then still reads.
 export type CstepClaimDeclarationKind = "TRAVEL" | "FOOD" | "OTHER" | "EXPENSE" | "REPORT_LEG" | "BOARDING_PASS";
 
 const SERVICE_LABELS: Record<string, string> = {
@@ -218,19 +220,18 @@ export function claimDeclarationItems(
         amount: Number(l.amount) || 0,
       }));
   }
-  const noPass = (l: CstepDeclarationReportLeg) =>
-    !!l.arrangementId && l.travelMode === "FLIGHT" && l.boardingPassUnavailable === true && !(l.boardingPassAttachmentIds || []).length;
-  const declared = reportLegs.filter((l) => (!l.arrangementId && l.noBill === true && !l.attachmentId) || noPass(l));
+  // A booked flight's boarding pass is optional (2026-12-20) — a missing one
+  // is no longer declared, so only the traveller's own no-bill legs are.
+  const declared = reportLegs.filter((l) => !l.arrangementId && l.noBill === true && !l.attachmentId);
   return [...declared.filter((l) => l.direction === "ONWARD"), ...declared.filter((l) => l.direction !== "ONWARD")].map((l) => {
     // A booked leg seeded from its arrangement often has no route of its own —
     // its remarks (the arranged details) say what it was instead.
     const route = [l.fromLocation, l.toLocation].filter(Boolean).join(" → ");
-    const pass = noPass(l);
     return {
       lineId: String(l._id || ""),
-      kind: pass ? ("BOARDING_PASS" as const) : ("REPORT_LEG" as const),
+      kind: "REPORT_LEG" as const,
       date: l.fromDate,
-      particulars: `${pass ? "Boarding pass not available — " : ""}${l.direction === "ONWARD" ? "Onward" : "Return"} ${SERVICE_LABELS[l.travelMode] || l.travelMode}${route ? `: ${route}` : ""}${l.remarks ? ` — ${l.remarks}` : ""}`,
+      particulars: `${l.direction === "ONWARD" ? "Onward" : "Return"} ${SERVICE_LABELS[l.travelMode] || l.travelMode}${route ? `: ${route}` : ""}${l.remarks ? ` — ${l.remarks}` : ""}`,
       amount: Number(l.fare) || 0,
       currency: (l.currency || "INR").toUpperCase(),
     };

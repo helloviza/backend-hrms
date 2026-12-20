@@ -181,8 +181,13 @@ describe("Tour Proposal — vendor on the ledger row", () => {
 
   beforeAll(async () => {
     id = await arrangingRequest(TOUR);
-    [flight, train, bus] = await lines(id);
-    expect([flight, train, bus].map((l) => l.arrangedType)).toEqual(["FLIGHT", "TRAIN", "BUS"]);
+    // 2026-12-20: each directional mode seeds an Onward and a Return line;
+    // the ledger tests work on the onward ones.
+    const all = await lines(id);
+    expect(all.map((l: any) => `${l.arrangedType}:${l.direction}`)).toEqual([
+      "FLIGHT:ONWARD", "FLIGHT:RETURN", "TRAIN:ONWARD", "TRAIN:RETURN", "BUS:ONWARD", "BUS:RETURN",
+    ]);
+    [flight, train, bus] = all.filter((l: any) => l.direction === "ONWARD");
     expect(flight.paymentStatus).toBe("UNPAID"); // schema default on the seeded rows
   });
 
@@ -262,7 +267,8 @@ describe("Tour Proposal — vendor on the ledger row", () => {
     const after = await lines(id);
     expect(after.map((l) => l.arrangedType)).toEqual(["FLIGHT", "TRAIN", "CAB"]);
     expect(after[0]).toMatchObject({ vendorCode: "CSTEPVEN0001", vendorName: "Skyline Travels", status: "PENDING" });
-    expect((await trail(id, "MARK_ARRANGED")).pop()!.comment).toBe("Dropped 1 untouched seed line(s): BUS");
+    // The untouched seeded Return rows (2026-12-20) go with the untouched Bus.
+    expect((await trail(id, "MARK_ARRANGED")).pop()!.comment).toBe("Dropped 4 untouched seed line(s): FLIGHT, TRAIN, BUS, BUS");
     // Vendors are chosen only while ARRANGING.
     expect((await patch(ACT.official, `/requests/${id}/arrangements/${train._id}`, { vendorId: String(V.uk) })).status).toBe(409);
   });

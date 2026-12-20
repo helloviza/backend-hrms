@@ -253,13 +253,13 @@ describe("what a booked leg needs from the traveller", () => {
   let b: Booked;
   let legs: Awaited<ReturnType<typeof startReport>>;
 
-  it("only the flight's boarding pass blocks submit — not the hotel, the train, or the cab the Desk never documented", async () => {
+  // 2026-12-20: a booked flight's boarding pass is optional — nothing on a
+  // booked leg blocks submit (see "a booked flight with no boarding pass").
+  it("report/start links every booked leg (flight, hotel, train, cab) to its booking", async () => {
     b = await arrangedTour("QC booked-leg gate");
     legs = await startReport(b);
-    const r = await post(ACT.traveller, `/requests/${b.id}/report/submit`);
-    expect(r.status).toBe(400);
-    expect(r.body.missingLegs).toEqual([{ direction: "ONWARD", travelMode: "FLIGHT", need: "BOARDING_PASS" }]);
-    expect(r.body.error).toMatch(/Onward FLIGHT \(boarding pass\)/);
+    const all = await reportLegs(b.id);
+    expect(all.every((l) => l.arrangementId)).toBe(true);
   });
 
   it("a booked leg is locked to its booking — no flip to self-paid, no fare / mode / currency change, no bill, no no-bill", async () => {
@@ -294,8 +294,8 @@ describe("what a booked leg needs from the traveller", () => {
     ok(await del(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}/travel-proof/${second.attachment._id}`));
     expect((await col("cstepreportlegs").findOne({ _id: id$(legs.flightLeg) }))!.boardingPassAttachmentIds).toHaveLength(1);
     expect((await file(ACT.stranger, `/requests/${b.id}/report/legs/${legs.flightLeg}/travel-proof`, "x.pdf")).status).toBe(403);
-    // A pass on the leg: "not available" is refused.
-    expect((await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}`, { boardingPassUnavailable: true })).status).toBe(409);
+    // "Not available" is retired — refused outright (2026-12-20).
+    expect((await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}`, { boardingPassUnavailable: true })).status).toBe(400);
   });
 
   it("submit passes with the boarding pass — no bill or no-bill tick on any booked leg — and nothing is declared", async () => {
@@ -339,36 +339,35 @@ describe("what a booked leg needs from the traveller", () => {
   });
 });
 
-describe("a booked flight with no boarding pass", () => {
-  it("'Boarding pass not available' passes submit and puts the flight on the Declaration and the settlement line", async () => {
+describe("a booked flight with no boarding pass (optional since 2026-12-20)", () => {
+  it("submit passes with no pass and no tick; nothing is declared, on the report, the settlement line or the packet", async () => {
     const b = await arrangedTour("QC no boarding pass");
     const legs = await startReport(b);
-    expect((await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.hotelLeg}`, { boardingPassUnavailable: true })).status).toBe(409);
     expect((await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}`, { boardingPassUnavailable: "yes" })).status).toBe(400);
-    ok(await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}`, { boardingPassUnavailable: true }));
+    expect((await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}`, { boardingPassUnavailable: true })).status).toBe(400);
+    const before = rendered.length;
     ok(await post(ACT.traveller, `/requests/${b.id}/report/submit`));
-
-    const items = rendered[rendered.length - 1].items;
-    expect(items).toEqual([
-      expect.objectContaining({ kind: "BOARDING_PASS", lineId: legs.flightLeg, amount: FLIGHT_FARE, currency: "INR", particulars: "Boarding pass not available — Onward Flight: Bengaluru → Delhi — 6E-511 BLR-DEL", date: "2026-11-02" }), // Module B: the seeded leg now carries its route + departure date
-    ]);
+    expect(rendered.length).toBe(before); // no Declaration form
     const g = ok(await get(ACT.traveller, `/requests/${b.id}`)).body;
-    expect(g.hasDeclarationForm).toBe(true);
-    expect(g.claimDeclaration.map((d: any) => d.kind)).toEqual(["BOARDING_PASS"]);
+    expect(g.hasDeclarationForm).toBeFalsy();
+    expect(g.claimDeclaration).toEqual([]);
 
     ok(await post(ACT.manager, `/requests/${b.id}/report/approve`));
     ok(await post(ACT.official, `/requests/${b.id}/settlement/start`));
     const lines = ok(await get(ACT.official, `/requests/${b.id}/settlement`)).body.lines as any[];
-    expect(lines.find((l) => String(l.sourceId) === b.flight)).toMatchObject({ boardingPassUnavailable: true, noBill: false });
+    expect(lines.find((l) => String(l.sourceId) === b.flight)).toMatchObject({ boardingPassUnavailable: false, noBill: false });
 
     ok(await get(ACT.official, `/requests/${b.id}/packet`));
-    expect(packetCalls[packetCalls.length - 1][5].map((d: any) => d.kind)).toEqual(["BOARDING_PASS"]);
+    expect(packetCalls[packetCalls.length - 1][5]).toEqual([]);
   });
 
-  it("uploading a boarding pass clears the tick", async () => {
+  it("a tick left from before the change: uploading a pass clears it, and clearing it by hand is still accepted", async () => {
     const b = await arrangedTour("QC tick cleared");
     const legs = await startReport(b);
-    ok(await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}`, { boardingPassUnavailable: true }));
+    await col("cstepreportlegs").updateOne({ _id: id$(legs.flightLeg) }, { $set: { boardingPassUnavailable: true } });
+    ok(await patch(ACT.traveller, `/requests/${b.id}/report/legs/${legs.flightLeg}`, { boardingPassUnavailable: false }));
+    expect((await col("cstepreportlegs").findOne({ _id: id$(legs.flightLeg) }))!.boardingPassUnavailable).toBe(false);
+    await col("cstepreportlegs").updateOne({ _id: id$(legs.flightLeg) }, { $set: { boardingPassUnavailable: true } });
     ok(await proof(b.id, legs.flightLeg, "found-it.pdf"));
     expect((await col("cstepreportlegs").findOne({ _id: id$(legs.flightLeg) }))!.boardingPassUnavailable).toBe(false);
   });

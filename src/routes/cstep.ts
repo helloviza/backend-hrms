@@ -242,14 +242,13 @@ const TRAVEL_PROOF_FIELD_BY_MODE: Partial<Record<CstepServiceType, "boardingPass
 
 /** What a report leg still needs before report/submit, or null when it is
  * covered. A linked leg never needs a bill (the Desk's document covers it,
- * and a Desk that hasn't attached one never blocks the traveller); a linked
- * flight needs its boarding pass or the "not available" tick. An unlinked
- * leg needs a document or the "No bill available" tick, as before. */
-function reportLegDocumentGap(leg: any): "DOCUMENT" | "BOARDING_PASS" | null {
-  if (isLinkedBookedLeg(leg)) {
-    if (leg.travelMode !== "FLIGHT") return null;
-    return (leg.boardingPassAttachmentIds || []).length > 0 || leg.boardingPassUnavailable === true ? null : "BOARDING_PASS";
-  }
+ * and a Desk that hasn't attached one never blocks the traveller). Its
+ * boarding pass is optional (2026-12-20): a missing one never blocks submit
+ * — the paper copies stay covered by the hard-copy tracking — so the old
+ * "Boarding pass not available" tick is gone. An unlinked leg needs a
+ * document or the "No bill available" tick, as before. */
+function reportLegDocumentGap(leg: any): "DOCUMENT" | null {
+  if (isLinkedBookedLeg(leg)) return null;
   return leg.attachmentId || leg.noBill === true ? null : "DOCUMENT";
 }
 
@@ -705,8 +704,20 @@ function validateTourProposalPayload(body: any): string | null {
     }
   } else {
     if (!Array.isArray(body?.stations) || body.stations.length === 0) {
-      return "at least one station row is required for DOMESTIC requests";
+      return "at least one destination row is required for DOMESTIC requests";
     }
+    for (const [i, s] of (body.stations as any[]).entries()) {
+      const n = `Destination ${i + 1}`;
+      if (s?.fromDate && !isValidDateStr(s.fromDate)) return `${n}: From date is invalid`;
+      if (s?.toDate && !isValidDateStr(s.toDate)) return `${n}: To date is invalid`;
+      if (s?.fromDate && s?.toDate && String(s.toDate) < String(s.fromDate)) return `${n}: To date must be on or after the From date`;
+    }
+  }
+
+  const cab = body?.cabDetails;
+  if (cab != null && typeof cab === "object") {
+    if (cab.date && !isValidDateStr(cab.date)) return "Cab date is invalid";
+    if (cab.time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(cab.time))) return "Cab time must be HH:MM";
   }
 
   return null;
@@ -984,6 +995,7 @@ function pickFields(body: any) {
     modeOther,
     transportRequired,
     transportRequiredNote,
+    cabDetails,
     accommodationRequired,
     accommodationRequiredNote,
     mealPreference,
@@ -1042,6 +1054,7 @@ function pickFields(body: any) {
     modeOther,
     transportRequired,
     transportRequiredNote,
+    cabDetails,
     accommodationRequired,
     accommodationRequiredNote,
     mealPreference,
@@ -1171,6 +1184,24 @@ function scopeFieldsToFormType(fields: any, formType: CstepFormType): any {
   } else {
     for (const k of CLAIM_ONLY_FIELDS) delete fields[k];
     if (fields.perDiemEligible !== undefined) fields.perDiemEligible = isPerDiemEligible(fields);
+    if (Array.isArray(fields.stations)) {
+      fields.stations = fields.stations.map((s: any) => ({
+        from: s?.from,
+        to: s?.to,
+        durationOfStay: s?.durationOfStay,
+        fromDate: s?.fromDate || undefined,
+        toDate: s?.toDate || undefined,
+      }));
+    }
+    if (fields.cabDetails !== undefined) {
+      const c = fields.cabDetails;
+      const clean = c && typeof c === "object"
+        ? { from: cleanStr(c.from), to: cleanStr(c.to), date: cleanStr(c.date), time: cleanStr(c.time) }
+        : null;
+      // null (not undefined) so an edit that switches transport off, or
+      // empties the cab fields, clears what was stored — undefined keeps it.
+      fields.cabDetails = clean && Object.values(clean).some(Boolean) ? clean : null;
+    }
   }
   return fields;
 }
@@ -1369,40 +1400,78 @@ const MODE_TO_SERVICE_TYPE: Record<string, CstepServiceType> = {
   OTHER: "OTHER",
 };
 
-function buildSeedArrangementRows(doc: any): Array<{
+type SeedArrangementRow = {
   source: "REQUESTED";
   requestedType: CstepServiceType;
   arrangedType: CstepServiceType;
   details?: string;
   status: "PENDING";
-}> {
-  const rows: Array<{
-    source: "REQUESTED";
-    requestedType: CstepServiceType;
-    arrangedType: CstepServiceType;
-    details?: string;
-    status: "PENDING";
-  }> = [];
+  direction?: "ONWARD" | "RETURN";
+  fromLocation?: string;
+  toLocation?: string;
+  travelDate?: string;
+  travelTime?: string;
+};
+
+/** Return leg (2026-12-20) — a FLIGHT / TRAIN / BUS mode on a trip with a
+ * return date seeds TWO rows, Onward then Return, each with its own route
+ * and date read off the request's itinerary (requestTripHops: onward = the
+ * first hop on departureDate; return = back from the last destination to
+ * where the trip started, on returnDate). Before this only one row per mode
+ * was seeded, so the Desk typed the return flight in by hand. Both rows are
+ * ordinary PENDING lines: the Desk edits the route / date, or leaves a row it
+ * doesn't book untouched and mark-arranged drops it (arrangementIsUntouchedSeed
+ * — the seeded route alone is not a touch). */
+function buildSeedArrangementRows(doc: any): SeedArrangementRow[] {
+  const rows: SeedArrangementRow[] = [];
+  const { onward, ret } = requestTripHops(doc);
+  const hasReturn = !!cleanStr(doc.returnDate);
 
   for (const mode of doc.modesRequested || []) {
     const serviceType = MODE_TO_SERVICE_TYPE[mode];
     if (!serviceType) continue;
-    rows.push({
-      source: "REQUESTED",
+    const base = {
+      source: "REQUESTED" as const,
       requestedType: serviceType,
       arrangedType: serviceType,
       details: mode === "OTHER" && doc.modeOther ? doc.modeOther : undefined,
-      status: "PENDING",
+      status: "PENDING" as const,
+    };
+    if (!DIRECTIONAL_SERVICE_TYPES.has(serviceType)) {
+      rows.push(base);
+      continue;
+    }
+    const first = onward[0] || {};
+    rows.push({
+      ...base,
+      direction: "ONWARD",
+      fromLocation: first.fromLocation,
+      toLocation: first.toLocation,
+      travelDate: first.fromDate ?? cleanStr(doc.departureDate),
     });
+    if (hasReturn) {
+      rows.push({
+        ...base,
+        direction: "RETURN",
+        fromLocation: ret?.fromLocation,
+        toLocation: ret?.toLocation,
+        travelDate: ret?.fromDate ?? cleanStr(doc.returnDate),
+      });
+    }
   }
 
   if (doc.transportRequired) {
+    const cab = doc.cabDetails || {};
     rows.push({
       source: "REQUESTED",
       requestedType: "CAB",
       arrangedType: "CAB",
       details: doc.transportRequiredNote || undefined,
       status: "PENDING",
+      fromLocation: cleanStr(cab.from),
+      toLocation: cleanStr(cab.to),
+      travelDate: cleanStr(cab.date),
+      travelTime: cleanStr(cab.time),
     });
   }
 
@@ -1416,7 +1485,8 @@ function buildSeedArrangementRows(doc: any): Array<{
     });
   }
 
-  return rows;
+  // Drop route keys left undefined so a seeded row stores only what it has.
+  return rows.map((r) => Object.fromEntries(Object.entries(r).filter(([, v]) => v !== undefined)) as SeedArrangementRow);
 }
 
 /**
@@ -1505,6 +1575,22 @@ const VENDOR_PAYABLE_STATUSES = new Set<string>(CSTEP_VENDOR_PAYABLE_STATUSES);
 const DIRECTIONAL_SERVICE_TYPES = new Set<CstepServiceType>(["FLIGHT", "TRAIN", "BUS"]);
 
 function seededLegDirections(arrangements: any[]): Array<CstepReportDirection> {
+  // A line that carries its own direction (seeded Onward / Return since
+  // 2026-12-20, or set by the Desk) says which way it runs. A line without
+  // one is Onward when its mode already has an explicit Return line (a
+  // connection the Desk added); otherwise it keeps the creation-order rule
+  // (orderedLegDirections) — so a return the Desk still adds by hand after
+  // the seeded onward flight reads Return, as before.
+  const ordered = orderedLegDirections(arrangements);
+  const modesWithReturn = new Set(arrangements.filter((a) => a.direction === "RETURN").map((a) => a.arrangedType));
+  return arrangements.map((a, i) => {
+    if (a.direction === "RETURN") return DIRECTIONAL_SERVICE_TYPES.has(a.arrangedType) ? "RETURN" : "ONWARD";
+    if (a.direction === "ONWARD") return "ONWARD";
+    return modesWithReturn.has(a.arrangedType) ? "ONWARD" : ordered[i];
+  });
+}
+
+function orderedLegDirections(arrangements: any[]): Array<CstepReportDirection> {
   const lastIndexOfMode = new Map<string, number>();
   const countOfMode = new Map<string, number>();
   arrangements.forEach((a, i) => {
@@ -1598,9 +1684,13 @@ export function seedLegRoutes(
   const out: CstepSeedLegRoute[] = rows.map(() => ({}));
   const { onward, ret } = requestTripHops(request);
   if (!onward.length && !ret) return out;
+  // Onward legs first, then Return (stable): since 2026-12-20 the seeded
+  // return line can sit before a connection the Desk adds later, and a
+  // one-to-one mapping in row order would hand that connection the return hop.
   const directional = rows
     .map((r, i) => ({ r, i }))
-    .filter(({ r }) => DIRECTIONAL_SERVICE_TYPES.has(r.travelMode as CstepServiceType));
+    .filter(({ r }) => DIRECTIONAL_SERVICE_TYPES.has(r.travelMode as CstepServiceType))
+    .sort((x, y) => (x.r.direction === "RETURN" ? 1 : 0) - (y.r.direction === "RETURN" ? 1 : 0) || x.i - y.i);
   const trip = ret ? [...onward, ret] : onward;
   if (directional.length === trip.length) {
     directional.forEach(({ i }, k) => (out[i] = { ...trip[k] }));
@@ -1662,6 +1752,15 @@ function buildSeedReportLegs(arrangements: any[]): Array<{
     remarks: a.details || undefined,
     source: "SEEDED" as const,
     arrangementId: a._id, // P1 — the link the Desk's booking document flows through
+    // The line's own route (2026-12-20), when it has one; withSeedRoute
+    // fills only what is still blank from the request's itinerary.
+    ...(DIRECTIONAL_SERVICE_TYPES.has(a.arrangedType) || a.arrangedType === "CAB"
+      ? {
+          ...(cleanStr(a.fromLocation) ? { fromLocation: cleanStr(a.fromLocation) } : {}),
+          ...(cleanStr(a.toLocation) ? { toLocation: cleanStr(a.toLocation) } : {}),
+          ...(cleanStr(a.travelDate) ? { fromDate: cleanStr(a.travelDate) } : {}),
+        }
+      : {}),
   }));
 }
 
@@ -4701,6 +4800,25 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
     if ("details" in body) {
       line.details = String(body.details || "").trim() || undefined;
     }
+    // Route (2026-12-20) — the line's own leg, editable by the Desk.
+    if ("direction" in body) {
+      const d = body.direction == null || body.direction === "" ? undefined : body.direction;
+      if (d !== undefined && d !== "ONWARD" && d !== "RETURN") return res.status(400).json({ error: "direction must be ONWARD or RETURN" });
+      line.direction = d;
+    }
+    for (const k of ["fromLocation", "toLocation"] as const) {
+      if (k in body) line[k] = cleanStr(body[k]);
+    }
+    if ("travelDate" in body) {
+      const v = cleanStr(body.travelDate);
+      if (v && !isValidDateStr(v)) return res.status(400).json({ error: "travelDate is invalid" });
+      line.travelDate = v;
+    }
+    if ("travelTime" in body) {
+      const v = cleanStr(body.travelTime);
+      if (v && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) return res.status(400).json({ error: "travelTime must be HH:MM" });
+      line.travelTime = v;
+    }
     if ("status" in body) {
       if (body.status !== "PENDING" && body.status !== "ARRANGED") {
         return res.status(400).json({ error: "status must be PENDING or ARRANGED" });
@@ -4756,6 +4874,9 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
         (reopenedForChange ? "Change request — " : "") +
         `Requested: ${requestedLabel} -> Arranged: ${before.arrangedType} => ${line.arrangedType}` +
         (line.details ? ` — ${line.details}` : "") +
+        (["direction", "fromLocation", "toLocation", "travelDate", "travelTime"].some((k) => k in body)
+          ? ` | Route: ${line.direction ? (line.direction === "RETURN" ? "Return " : "Onward ") : ""}${[line.fromLocation, line.toLocation].filter(Boolean).join(" -> ") || "—"}${line.travelDate ? ` on ${line.travelDate}` : ""}${line.travelTime ? ` ${line.travelTime}` : ""}`
+          : "") +
         ` [${line.status}]` +
         amountLabel +
         (vendorResult.touched
@@ -5692,7 +5813,9 @@ router.post("/requests/:id/report/legs", async (req: any, res: any) => {
       // Module B — the route the report/start seed gives this booking, when
       // it comes back in that same direction (another direction is the
       // traveller's own call: the route stays blank for them to fill).
-      const [seed] = buildSeedReportLegs([a]);
+      // The bare seed carries no route of its own: the line's route (2026-12-20)
+      // comes back only through seededRow, i.e. only in the seed's direction.
+      const [{ fromLocation: _seedFrom, toLocation: _seedTo, fromDate: _seedDate, ...seed }] = buildSeedReportLegs([a]);
       const seededRow = seedReportLegs(arrangements, doc).find((r) => String(r.arrangementId) === String(a._id));
       const route: CstepSeedLegRoute =
         seededRow && seededRow.direction === direction
@@ -5868,19 +5991,17 @@ router.patch("/requests/:id/report/legs/:legId", async (req: any, res: any) => {
       }
       leg.noBill = body.noBill;
     }
-    // P1 — "Boarding pass not available", a linked flight's own tick:
-    // declared instead of uploaded, never alongside a boarding pass.
+    // "Boarding pass not available" is retired (2026-12-20): a boarding
+    // pass is optional, so there is nothing to declare. Clearing an old tick
+    // (false) is still accepted; setting it is refused.
     if ("boardingPassUnavailable" in body) {
       if (typeof body.boardingPassUnavailable !== "boolean") {
         return res.status(400).json({ error: "boardingPassUnavailable must be true or false" });
       }
-      if (!isLinkedBookedLeg(leg) || leg.travelMode !== "FLIGHT") {
-        return res.status(409).json({ error: "Only a flight booked by the Travel Desk takes a boarding pass" });
+      if (body.boardingPassUnavailable) {
+        return res.status(400).json({ error: "A boarding pass is optional — there is no \"not available\" declaration any more" });
       }
-      if (body.boardingPassUnavailable && (leg.boardingPassAttachmentIds || []).length > 0) {
-        return res.status(409).json({ error: "This leg already has a boarding pass" });
-      }
-      leg.boardingPassUnavailable = body.boardingPassUnavailable;
+      leg.boardingPassUnavailable = false;
     }
 
     await leg.save();
@@ -6513,9 +6634,9 @@ router.post("/requests/:id/report/submit", async (req: any, res: any) => {
     if (legsWithoutDocument.length > 0) {
       return res.status(400).json({
         error:
-          'Every leg needs a supporting document, or "No bill available" ticked — and a flight booked by the Travel Desk its boarding pass, or "Boarding pass not available" ticked — before the report can be submitted. Missing on: ' +
+          'Every leg you paid for needs a supporting document, or "No bill available" ticked, before the report can be submitted. Missing on: ' +
           legsWithoutDocument
-            .map(({ leg: l, need }) => `${l.direction === "ONWARD" ? "Onward" : "Return"} ${l.travelMode}${need === "BOARDING_PASS" ? " (boarding pass)" : ""}`)
+            .map(({ leg: l }) => `${l.direction === "ONWARD" ? "Onward" : "Return"} ${l.travelMode}`)
             .join(", "),
         missingLegs: legsWithoutDocument.map(({ leg: l, need }) => ({ direction: l.direction, travelMode: l.travelMode, need })),
       });
@@ -7578,7 +7699,9 @@ router.get("/requests/:id/settlement", async (req: any, res: any) => {
         ...line,
         bookingDocuments: pickPresigned(presigned, bookingIdsByArrangement.get(String(line.sourceId))),
         travelProofs: leg ? pickPresigned(presigned, [...(leg.boardingPassAttachmentIds || []), ...(leg.travelProofAttachmentIds || [])]) : [],
-        boardingPassUnavailable: leg?.travelMode === "FLIGHT" && leg.boardingPassUnavailable === true && !(leg.boardingPassAttachmentIds || []).length,
+        // Retired 2026-12-20 (boarding pass optional): never declared, so
+        // never flagged — even on a leg ticked before the change.
+        boardingPassUnavailable: false,
       };
     });
 

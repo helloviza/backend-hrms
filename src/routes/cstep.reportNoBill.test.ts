@@ -304,7 +304,7 @@ describe("settlement lines carry the tick", () => {
   // P1 — a booked (linked) leg is covered by the Travel Desk's booking
   // document, so it is never "No bill"; a booked flight declares "Boarding
   // pass not available" instead.
-  it("a booked flight ticked 'Boarding pass not available', and a ticked self-paid leg's line, read as declared; a billed one doesn't", async () => {
+  it("a ticked self-paid leg's line reads as declared; a booked flight with no boarding pass and a billed leg don't", async () => {
     const id = String(ok(await post(ACT.traveller, "/requests", { ...TOUR, purpose: "QC booked no-bill" })).body.request._id);
     ok(await post(ACT.manager, `/requests/${id}/approve`));
     const [flight] = ok(await post(ACT.official, `/requests/${id}/start-arranging`)).body.arrangements;
@@ -315,7 +315,8 @@ describe("settlement lines carry the tick", () => {
     const cab = await addLeg(id, { direction: "RETURN", travelMode: "CAB", fare: 700, paidBy: "SELF" });
     const train = await addLeg(id, { direction: "RETURN", travelMode: "TRAIN", fare: 500, paidBy: "SELF" });
     expect((await patch(ACT.traveller, `/requests/${id}/report/legs/${booked._id}`, { noBill: true })).status).toBe(409);
-    ok(await patch(ACT.traveller, `/requests/${id}/report/legs/${booked._id}`, { boardingPassUnavailable: true }));
+    // 2026-12-20: no "Boarding pass not available" tick — the pass is optional.
+    expect((await patch(ACT.traveller, `/requests/${id}/report/legs/${booked._id}`, { boardingPassUnavailable: true })).status).toBe(400);
     ok(await patch(ACT.traveller, `/requests/${id}/report/legs/${cab}`, { noBill: true }));
     ok(await uploadDoc(id, train));
     ok(await post(ACT.traveller, `/requests/${id}/report/submit`));
@@ -324,7 +325,7 @@ describe("settlement lines carry the tick", () => {
 
     const lines = ok(await get(ACT.official, `/requests/${id}/settlement`)).body.lines;
     const by = (source: string, sourceId: string) => lines.find((l: any) => l.source === source && String(l.sourceId) === sourceId);
-    expect(by("ARRANGEMENT", String(flight._id))).toMatchObject({ noBill: false, boardingPassUnavailable: true });
+    expect(by("ARRANGEMENT", String(flight._id))).toMatchObject({ noBill: false, boardingPassUnavailable: false });
     expect(by("ARRANGEMENT", String(flight._id)).attachmentId).toBeUndefined();
     expect(by("REPORT_LEG", cab)).toMatchObject({ noBill: true });
     expect(by("REPORT_LEG", train)).toMatchObject({ noBill: false });

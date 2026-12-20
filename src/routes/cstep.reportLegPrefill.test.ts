@@ -209,10 +209,10 @@ describe("report/start and + Add back fill the route from the request", () => {
       },
       [
         { arrangedType: "HOTEL", amount: 8000 },
-        { arrangedType: "FLIGHT", amount: 7600, details: "6E-512 DEL→BLR" },
         { arrangedType: "CAB", amount: 900 },
       ],
     );
+    // 2026-12-20: AIR seeds the onward AND the return flight for the Desk.
     legs = ok(await call("post", ACT.traveller, `/requests/${id}/report/start`)).body.legs;
     expect(legs).toHaveLength(4);
     expect(route(byMode("FLIGHT", "ONWARD")[0])).toEqual({ fromLocation: "Bengaluru", toLocation: "Delhi", fromDate: "2026-12-01", toDate: undefined });
@@ -253,16 +253,15 @@ describe("report/start and + Add back fill the route from the request", () => {
         type: "DOMESTIC", purpose: "QC prefill multi", departureDate: "2026-12-01", returnDate: "2026-12-09",
         stations: [{ from: "Bengaluru", to: "Delhi" }, { from: "Delhi", to: "Jaipur" }], modesRequested: ["AIR"],
       },
-      [
-        { arrangedType: "TRAIN", amount: 1200 },
-        { arrangedType: "FLIGHT", amount: 6900 },
-      ],
+      [{ arrangedType: "TRAIN", amount: 1200 }],
     );
+    // Seeded onward + return flights (each with its own route), then the
+    // Desk's connecting train, which takes the middle hop.
     const ml = ok(await call("post", ACT.traveller, `/requests/${mid}/report/start`)).body.legs;
     expect(ml.map((l: any) => [l.direction, l.travelMode, l.fromLocation, l.toLocation, l.fromDate])).toEqual([
       ["ONWARD", "FLIGHT", "Bengaluru", "Delhi", "2026-12-01"],
-      ["ONWARD", "TRAIN", "Delhi", "Jaipur", undefined],
       ["RETURN", "FLIGHT", "Jaipur", "Bengaluru", "2026-12-09"],
+      ["ONWARD", "TRAIN", "Delhi", "Jaipur", undefined],
     ]);
   });
 
@@ -272,7 +271,7 @@ describe("report/start and + Add back fill the route from the request", () => {
         type: "INTERNATIONAL", purpose: "QC prefill intl", justification: "QC conference", departureDate: "2026-12-02", returnDate: "2026-12-08",
         countries: [{ country: "Germany", fromDate: "2026-12-02", toDate: "2026-12-08" }], modesRequested: ["AIR"],
       },
-      [{ arrangedType: "FLIGHT", amount: 41000 }],
+      [],
     );
     const il = ok(await call("post", ACT.traveller, `/requests/${iid}/report/start`)).body.legs;
     expect(il.map((l: any) => [l.direction, l.fromLocation, l.toLocation, l.fromDate])).toEqual([
@@ -322,9 +321,9 @@ describe("report/start never seeds a rebooking charge as a leg (Module D)", () =
         type: "DOMESTIC", purpose: "QC rebook charge seed", departureDate: "2026-12-01", returnDate: "2026-12-04",
         stations: [{ from: "Bengaluru", to: "Delhi", durationOfStay: "3 days" }], modesRequested: ["AIR"],
       },
-      [{ arrangedType: "FLIGHT", amount: 7600, details: "6E-512 DEL→BLR" }],
+      [],
     );
-    const [onward] = (ok(await call("get", ACT.traveller, `/requests/${id}`)).body.arrangements as any[]).filter((a) => a.amount === 5000);
+    const [onward] = (ok(await call("get", ACT.traveller, `/requests/${id}`)).body.arrangements as any[]).filter((a) => a.direction === "ONWARD");
     const cr = ok(await call("post", ACT.traveller, `/requests/${id}/change-requests`, { arrangementId: String(onward._id), kind: "REBOOK", details: "Evening flight", reason: "Meeting moved" })).body;
     const changeRequestId = String((cr.changeRequest || cr.change || cr)._id);
     const charge = ok(await call("post", ACT.official, `/requests/${id}/arrangements`, { changeRequestId, amount: 1500, currency: "INR", vendorId: String(vendorId) })).body.line;
@@ -334,7 +333,6 @@ describe("report/start never seeds a rebooking charge as a leg (Module D)", () =
     expect(legs.some((l) => String(l.arrangementId) === String(charge._id))).toBe(false);
     const flight = (d: string) => legs.find((l) => l.travelMode === "FLIGHT" && l.direction === d);
     expect(route(flight("ONWARD"))).toEqual({ fromLocation: "Bengaluru", toLocation: "Delhi", fromDate: "2026-12-01", toDate: undefined });
-    expect(flight("RETURN").remarks).toBe("6E-512 DEL→BLR");
     expect(route(flight("RETURN"))).toEqual({ fromLocation: "Delhi", toLocation: "Bengaluru", fromDate: "2026-12-04", toDate: undefined });
   });
 });

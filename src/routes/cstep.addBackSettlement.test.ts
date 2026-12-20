@@ -207,15 +207,14 @@ describe("remove a booked leg → + Add back → settle", () => {
     expect(s.amountDueByCstep).toBe(control.settlement.amountDueByCstep);
   });
 
-  it("a restored leg ticked 'Boarding pass not available' keeps its declared line (P1: a booked leg is never No bill)", async () => {
+  it("a restored booked flight is never No bill, and needs no boarding pass to settle (optional since 2026-12-20)", async () => {
     const { id, flightId, seeded } = await bookedTour("QC add-back no-bill");
     await removeLeg(id, String(seeded._id));
     const back = ok(await send("post", ACT.traveller, `/requests/${id}/report/legs`, addBackBody(flightId))).body.leg;
     expect((await send("patch", ACT.traveller, `/requests/${id}/report/legs/${back._id}`, { noBill: true })).status).toBe(409);
-    ok(await send("patch", ACT.traveller, `/requests/${id}/report/legs/${back._id}`, { boardingPassUnavailable: true }));
     const { settlement: s, lines } = await submitAndSettle(id);
     expect(lines.filter((l) => l.mode === "FLIGHT")).toHaveLength(1);
-    expect(lines.find((l) => l.mode === "FLIGHT")).toMatchObject({ source: "ARRANGEMENT", noBill: false, boardingPassUnavailable: true });
+    expect(lines.find((l) => l.mode === "FLIGHT")).toMatchObject({ source: "ARRANGEMENT", noBill: false, boardingPassUnavailable: false });
     expect(s.totalCostOfTour).toBe(control.settlement.totalCostOfTour);
   });
 

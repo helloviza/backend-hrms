@@ -35,6 +35,20 @@ export interface ICstepStationEntry {
   from?: string;
   to?: string;
   durationOfStay?: string;
+  // Per-destination dates (2026-12-20) — when the traveller is at this
+  // destination. Optional; rows filed before them carry none.
+  fromDate?: string; // "YYYY-MM-DD"
+  toDate?: string; // "YYYY-MM-DD"
+}
+
+/** Cab booking (2026-12-20) — "Transport required": where the cab picks up
+ * and drops, and when. All optional; carried into the seeded CAB
+ * arrangement for the Travel Desk. */
+export interface ICstepCabDetails {
+  from?: string;
+  to?: string;
+  date?: string; // "YYYY-MM-DD"
+  time?: string; // "HH:MM", 24-hour
 }
 
 export interface ICstepCountryEntry {
@@ -196,6 +210,7 @@ export interface ICstepTravelRequest extends Document {
 
   transportRequired: boolean;
   transportRequiredNote?: string;
+  cabDetails?: ICstepCabDetails;
   accommodationRequired: boolean; // Tour Proposal: "Accommodation requirement". Event Request: "Travel & accommodation support required" — shared field, different on-screen label.
   accommodationRequiredNote?: string;
 
@@ -344,6 +359,18 @@ const CstepStationSchema = new Schema<ICstepStationEntry>(
     from: { type: String, trim: true },
     to: { type: String, trim: true },
     durationOfStay: { type: String, trim: true },
+    fromDate: { type: String },
+    toDate: { type: String },
+  },
+  { _id: false },
+);
+
+const CstepCabDetailsSchema = new Schema<ICstepCabDetails>(
+  {
+    from: { type: String, trim: true },
+    to: { type: String, trim: true },
+    date: { type: String },
+    time: { type: String },
   },
   { _id: false },
 );
@@ -529,6 +556,7 @@ const CstepTravelRequestSchema = new Schema<ICstepTravelRequest>(
 
     transportRequired: { type: Boolean, default: false },
     transportRequiredNote: { type: String, trim: true },
+    cabDetails: { type: CstepCabDetailsSchema },
     accommodationRequired: { type: Boolean, default: false },
     accommodationRequiredNote: { type: String, trim: true },
 

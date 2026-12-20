@@ -280,15 +280,10 @@ describe("#2 a round trip reads Onward then Return; #4 each added line says who 
     expect(dir(lines.cab)).toBe("ONWARD");
   });
 
-  it("#2 the missing-items message names the Onward and the Return flight", async () => {
+  it("#2 a round trip's booked flights need no boarding pass to submit (optional since 2026-12-20)", async () => {
     const r = await post(ACT.traveller, `/requests/${id}/report/submit`);
-    expect(r.status).toBe(400);
-    expect(r.body.missingLegs).toEqual([
-      { direction: "ONWARD", travelMode: "FLIGHT", need: "BOARDING_PASS" },
-      { direction: "RETURN", travelMode: "FLIGHT", need: "BOARDING_PASS" },
-    ]);
-    expect(r.body.error).toMatch(/Onward FLIGHT \(boarding pass\)/);
-    expect(r.body.error).toMatch(/Return FLIGHT \(boarding pass\)/);
+    expect(r.body.missingLegs).toBeUndefined();
+    expect(r.status).toBe(200);
   });
 });
 

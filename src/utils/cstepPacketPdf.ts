@@ -547,8 +547,8 @@ async function appendAttachment(
 
 /** P1 — a booked (linked) leg's documents: each of the Travel Desk's
  * booking documents and each boarding pass / ticket proof the traveller
- * added, every one behind its own caption page. A Desk that attached nothing, or a flight ticked
- * "Boarding pass not available", says so instead. */
+ * added, every one behind its own caption page. A Desk that attached nothing
+ * says so instead. */
 async function appendBookedLegDocuments(pdf: PdfLibDocument, font: PDFFont, boldFont: PDFFont, entry: CstepPacketReportLeg): Promise<void> {
   const { leg } = entry;
   const booking = entry.bookingDocuments || [];
@@ -566,15 +566,9 @@ async function appendBookedLegDocuments(pdf: PdfLibDocument, font: PDFFont, bold
     appendCaptionPage(pdf, font, boldFont, `${legCaption(leg)} — ${label}`, doc.originalName);
     await embedDocument(pdf, font, boldFont, doc);
   }
-  if (leg.travelMode === "FLIGHT" && proofs.length === 0 && leg.boardingPassUnavailable) {
-    appendPlaceholderMessage(
-      pdf,
-      font,
-      boldFont,
-      "The traveller marked this flight \"Boarding pass not available\" — it is listed on the self-declaration at the end of the supporting documents.",
-      "Boarding pass not available",
-    );
-  }
+  // A boarding pass is optional (2026-12-20): a flight without one simply
+  // has no proof pages — the old "not available" note and its
+  // self-declaration line are retired.
 }
 
 /** Merges one stored document into the packet: a PDF's pages, or a JPG/PNG

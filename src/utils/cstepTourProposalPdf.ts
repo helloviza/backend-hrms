@@ -137,8 +137,18 @@ function stationLines(stations?: ICstepStationEntry[]): string[] {
     .filter((s) => s.from || s.to)
     .map((s) => {
       const route = [s.from, s.to].filter(Boolean).join(" to "); // NotoSans has no "→" glyph
-      return s.durationOfStay ? `${route} · ${s.durationOfStay}` : route;
+      const range = [fmtDate(s.fromDate), fmtDate(s.toDate)].filter(Boolean).join(" – ");
+      return [route, range, s.durationOfStay].filter(Boolean).join(" · ");
     });
+}
+
+/** The cab's pick-up → drop and when (2026-12-20), or "". */
+function cabLine(request: Pick<ICstepTravelRequest, "transportRequired" | "cabDetails">): string {
+  const c = request.transportRequired ? request.cabDetails : undefined;
+  if (!c) return "";
+  const route = [c.from, c.to].filter(Boolean).join(" to ");
+  const when = [fmtDate(c.date), c.time].filter(Boolean).join(" ");
+  return [route, when].filter(Boolean).join(", ");
 }
 
 function countryLines(countries?: ICstepCountryEntry[]): string[] {
@@ -526,12 +536,12 @@ function generateDomesticProposalPdf(
       RH,
     ],
     ["Purpose of tour", request.purpose || "", RHL],
-    ["Station(s) to be visited with duration of stay", stationLines(request.stations).join("\n") || "", RHL],
+    ["Destination(s) to be visited with duration of stay", stationLines(request.stations).join("\n") || "", RHL],
     ["Date of departure", (fmtDate(request.departureDate) || "") + (request.departureTimeBand ? `\n${timeBandLabel(request.departureTimeBand)}` : ""), RH],
     ["Date of return", (fmtDate(request.returnDate) || "") + (request.returnTimeBand ? `\n${timeBandLabel(request.returnTimeBand)}` : ""), RH],
     ["Date(s) of Events", request.eventDates || "", RH],
     ["Mode of travel requested", modesLabel(request.modesRequested, request.modeOther), RH],
-    ["Transport requirement", yesNo(request.transportRequired, request.transportRequiredNote), RH],
+    ["Transport requirement", yesNo(request.transportRequired, [cabLine(request), request.transportRequiredNote].filter(Boolean).join(" · ")), RH],
     ["Accommodation requirement", yesNo(request.accommodationRequired, request.accommodationRequiredNote), RHL],
     ["Project debitable to", [request.project, request.projectDebitable].filter(Boolean).join(" — ") || "", RH],
     ["Is the tour sponsored?", yesNo(request.sponsored, request.sponsoredDetails), RHL],

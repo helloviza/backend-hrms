@@ -102,6 +102,16 @@ export interface ICstepArrangement extends Document {
   arrangedType: CstepServiceType; // what the Official actually arranged; may differ from requestedType
   details?: string; // free-text, manual entry
 
+  // Route (2026-12-20) — a FLIGHT / TRAIN / BUS / CAB line's own leg: which
+  // way it runs, from where to where, and when. Seeded from the request
+  // (onward + return legs, the cab's pick-up/drop) and editable by the Desk.
+  // Optional; lines seeded before this carry none.
+  direction?: "ONWARD" | "RETURN";
+  fromLocation?: string;
+  toLocation?: string;
+  travelDate?: string; // "YYYY-MM-DD"
+  travelTime?: string; // "HH:MM"
+
   // Amount + currency (additive, all optional — a row with no amount saves
   // fine). exchangeRate is INR per 1 unit of `currency` (always 1 for
   // INR). amountInr is FROZEN at write time (amount × exchangeRate,
@@ -182,6 +192,12 @@ const CstepArrangementSchema = new Schema<ICstepArrangement>(
     requestedType: { type: String, enum: CSTEP_SERVICE_TYPES },
     arrangedType: { type: String, enum: CSTEP_SERVICE_TYPES, required: true },
     details: { type: String, trim: true },
+
+    direction: { type: String, enum: ["ONWARD", "RETURN"] },
+    fromLocation: { type: String, trim: true },
+    toLocation: { type: String, trim: true },
+    travelDate: { type: String },
+    travelTime: { type: String },
 
     currency: { type: String, trim: true, uppercase: true, default: "INR" },
     amount: { type: Number },
