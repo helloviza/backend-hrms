@@ -1,4 +1,4 @@
-import nodemailer from "nodemailer";
+import nodemailer, { type Transporter } from "nodemailer";
 
 /**
  * Mail categories supported by the system.
@@ -189,7 +189,7 @@ function makeTransport() {
   });
 }
 
-let cachedTransport: nodemailer.Transporter | null = null;
+let cachedTransport: Transporter | null = null;
 
 function getTransport() {
   if (!cachedTransport) cachedTransport = makeTransport();
@@ -199,7 +199,7 @@ function getTransport() {
 // Override transports, keyed by SmtpOverride.cacheKey. A new version for the
 // same owner closes and drops the old one, so a settings change never leaves
 // a stale transport (or an old password) behind.
-const overrideTransports = new Map<string, nodemailer.Transporter>();
+const overrideTransports = new Map<string, Transporter>();
 
 function getOverrideTransport(o: SmtpOverride) {
   const hit = overrideTransports.get(o.cacheKey);
