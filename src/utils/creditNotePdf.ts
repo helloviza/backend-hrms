@@ -15,6 +15,7 @@ import type { ICreditNote } from "../models/CreditNote.js";
 import { getCompanySettings, type ICompanySettings } from "../models/CompanySettings.js";
 import { numberToWords } from "./numberToWords.js";
 import logger from "./logger.js";
+import { sacCell } from "./sacFormat.js";
 
 /* ── Font paths — resolved relative to this file ───── */
 const __filename = fileURLToPath(import.meta.url);
@@ -206,18 +207,22 @@ export async function generateCreditNotePdf(
     doc.on("error", reject);
 
     // ── Table column widths & x positions ──
+    // HSN/SAC (2026-12-20) after DESCRIPTION, its 9% taken from DESC; the
+    // other columns keep their widths and x-positions.
+    // IGST (6 cols): DESC 41 | SAC 9 | QTY 6 | RATE 13 | IGST 13 | CREDIT 18
+    // Split (7 cols): DESC 32 | SAC 9 | QTY 5 | RATE 12 | CGST 12 | SGST 12 | CREDIT 18
     const COL_W = isIgst
-      ? [CW * 0.50, CW * 0.06, CW * 0.13, CW * 0.13, CW * 0.18]
-      : [CW * 0.41, CW * 0.05, CW * 0.12, CW * 0.12, CW * 0.12, CW * 0.18];
+      ? [CW * 0.41, CW * 0.09, CW * 0.06, CW * 0.13, CW * 0.13, CW * 0.18]
+      : [CW * 0.32, CW * 0.09, CW * 0.05, CW * 0.12, CW * 0.12, CW * 0.12, CW * 0.18];
     const COL_X: number[] = [L];
     for (let i = 0; i < COL_W.length - 1; i++) COL_X.push(COL_X[i] + COL_W[i]);
     const HDR_H = 20;
     const HDRS = isIgst
-      ? ["DESCRIPTION", "QTY", "RATE", "IGST (18%)", "CREDIT"]
-      : ["DESCRIPTION", "QTY", "RATE", "CGST (9%)", `${gstLabel2} (9%)`, "CREDIT"];
+      ? ["DESCRIPTION", "HSN/SAC", "QTY", "RATE", "IGST (18%)", "CREDIT"]
+      : ["DESCRIPTION", "HSN/SAC", "QTY", "RATE", "CGST (9%)", `${gstLabel2} (9%)`, "CREDIT"];
     const ALIGNS: Array<"center" | "left" | "right"> = isIgst
-      ? ["left", "center", "right", "right", "right"]
-      : ["left", "center", "right", "right", "right", "right"];
+      ? ["left", "center", "center", "right", "right", "right"]
+      : ["left", "center", "center", "right", "right", "right", "right"];
 
     function drawTableHeader(yPos: number) {
       doc.rect(L, yPos, CW, HDR_H).fill(C_SURF_LOW);
@@ -527,17 +532,26 @@ export async function generateCreditNotePdf(
           .text(DISCLAIMER, descX, dY, { width: descW });
       }
 
+      // HSN/SAC — the code stamped on the line (utils/sacCodes.ts); "—" when unset.
+      const sacText = sacCell(li.sac);
+      doc.fontSize(9).font(FONT_NORMAL).fillColor(sacText === "—" ? C_MID : C_BODY)
+        .text(sacText, COL_X[1] + 2, y + 7, {
+          width: COL_W[1] - 4,
+          align: "center",
+          lineBreak: false,
+        });
+
       // QTY
       doc.fontSize(9).font(FONT_NORMAL).fillColor(C_BODY)
-        .text(String(li.qty ?? 1), COL_X[1] + 1, y + 7, {
-          width: COL_W[1] - 2,
+        .text(String(li.qty ?? 1), COL_X[2] + 1, y + 7, {
+          width: COL_W[2] - 2,
           align: "center",
           lineBreak: false,
         });
 
       // RATE
-      doc.text(fmtCur(li.rate ?? 0), COL_X[2] + 2, y + 7, {
-        width: COL_W[2] - 4,
+      doc.text(fmtCur(li.rate ?? 0), COL_X[3] + 2, y + 7, {
+        width: COL_W[3] - 4,
         align: "right",
         lineBreak: false,
       });
@@ -546,29 +560,7 @@ export async function generateCreditNotePdf(
         // IGST
         const igstVal = li.igst ?? 0;
         doc.fillColor(igstVal > 0 ? C_BODY : C_MID)
-          .text(igstVal > 0 ? fmtCur(igstVal) : "—", COL_X[3] + 2, y + 7, {
-            width: COL_W[3] - 4,
-            align: "right",
-            lineBreak: false,
-          });
-        // CREDIT amount
-        doc.fillColor(C_BODY)
-          .text(fmtCur(li.amount ?? 0), COL_X[4] + 2, y + 7, {
-            width: COL_W[4] - 4,
-            align: "right",
-            lineBreak: false,
-          });
-      } else {
-        // CGST + SGST (each = igst / 2)
-        const halfGst = (li.igst ?? 0) / 2;
-        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
-          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[3] + 2, y + 7, {
-            width: COL_W[3] - 4,
-            align: "right",
-            lineBreak: false,
-          });
-        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
-          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[4] + 2, y + 7, {
+          .text(igstVal > 0 ? fmtCur(igstVal) : "—", COL_X[4] + 2, y + 7, {
             width: COL_W[4] - 4,
             align: "right",
             lineBreak: false,
@@ -577,6 +569,28 @@ export async function generateCreditNotePdf(
         doc.fillColor(C_BODY)
           .text(fmtCur(li.amount ?? 0), COL_X[5] + 2, y + 7, {
             width: COL_W[5] - 4,
+            align: "right",
+            lineBreak: false,
+          });
+      } else {
+        // CGST + SGST (each = igst / 2)
+        const halfGst = (li.igst ?? 0) / 2;
+        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
+          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[4] + 2, y + 7, {
+            width: COL_W[4] - 4,
+            align: "right",
+            lineBreak: false,
+          });
+        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
+          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[5] + 2, y + 7, {
+            width: COL_W[5] - 4,
+            align: "right",
+            lineBreak: false,
+          });
+        // CREDIT amount
+        doc.fillColor(C_BODY)
+          .text(fmtCur(li.amount ?? 0), COL_X[6] + 2, y + 7, {
+            width: COL_W[6] - 4,
             align: "right",
             lineBreak: false,
           });

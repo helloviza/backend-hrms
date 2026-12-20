@@ -11,6 +11,7 @@ import { numberToWords } from "./numberToWords.js";
 import { invoiceHeaderDisplay } from "./invoiceHeaderDisplay.js";
 import { buildAllInclusiveRows, allInclusiveTaxNote } from "./invoiceLayout.js";
 import logger from "./logger.js";
+import { sacCell } from "./sacFormat.js";
 
 /* ── Font paths — resolved relative to this file ───── */
 const __filename = fileURLToPath(import.meta.url);
@@ -296,27 +297,30 @@ export async function generateInvoicePdf(
     // RATE widened (and DESC shrunk by the same amount) so crore-sized 8-digit
     // INR values don't overflow; DESC+QTY+RATE sum is unchanged, so the
     // GST/AMOUNT columns keep their exact x-positions.
-    // IGST (5 cols): DESC 48 | QTY 6 | RATE 15 | IGST 13 | AMT 18
-    // Split (6 cols): DESC 39 | QTY 5 | RATE 14 | CGST 12 | SGST 12 | AMT 18
+    // HSN/SAC (2026-12-20) sits after DESCRIPTION and takes its 9% from DESC
+    // (an 8-digit code at 9pt needs ~41pt; 9% of CW is ~47pt). Every other
+    // column keeps its width and x-position.
+    // IGST (6 cols): DESC 39 | SAC 9 | QTY 6 | RATE 15 | IGST 13 | AMT 18
+    // Split (7 cols): DESC 30 | SAC 9 | QTY 5 | RATE 14 | CGST 12 | SGST 12 | AMT 18
     // All-inclusive (2 cols): DESC 80 | AMT 20
     const COL_W = allInclusive
       ? [CW * 0.80, CW * 0.20]
       : isIgst
-      ? [CW * 0.48, CW * 0.06, CW * 0.15, CW * 0.13, CW * 0.18]
-      : [CW * 0.39, CW * 0.05, CW * 0.14, CW * 0.12, CW * 0.12, CW * 0.18];
+      ? [CW * 0.39, CW * 0.09, CW * 0.06, CW * 0.15, CW * 0.13, CW * 0.18]
+      : [CW * 0.30, CW * 0.09, CW * 0.05, CW * 0.14, CW * 0.12, CW * 0.12, CW * 0.18];
     const COL_X: number[] = [L];
     for (let i = 0; i < COL_W.length - 1; i++) COL_X.push(COL_X[i] + COL_W[i]);
     const HDR_H = 20;
     const HDRS = allInclusive
       ? ["DESCRIPTION", "AMOUNT"]
       : isIgst
-      ? ["DESCRIPTION", "QTY", "RATE", "IGST (18%)", "AMOUNT"]
-      : ["DESCRIPTION", "QTY", "RATE", "CGST (9%)", `${gstLabel2} (9%)`, "AMOUNT"];
+      ? ["DESCRIPTION", "HSN/SAC", "QTY", "RATE", "IGST (18%)", "AMOUNT"]
+      : ["DESCRIPTION", "HSN/SAC", "QTY", "RATE", "CGST (9%)", `${gstLabel2} (9%)`, "AMOUNT"];
     const ALIGNS: Array<"center" | "left" | "right"> = allInclusive
       ? ["left", "right"]
       : isIgst
-      ? ["left", "center", "right", "right", "right"]
-      : ["left", "center", "right", "right", "right", "right"];
+      ? ["left", "center", "center", "right", "right", "right"]
+      : ["left", "center", "center", "right", "right", "right", "right"];
 
     function drawTableHeader(y: number) {
       doc.rect(L, y, CW, HDR_H).fill(C_SURF_LOW);
@@ -657,17 +661,26 @@ export async function generateInvoicePdf(
           .text(DISCLAIMER, descX, dY, { width: descW });
       }
 
+      // HSN/SAC — the code stamped on the line (utils/sacCodes.ts); "—" when unset.
+      const sacText = sacCell(li.sac);
+      doc.fontSize(9).font(FONT_NORMAL).fillColor(sacText === "—" ? C_MID : C_BODY)
+        .text(sacText, COL_X[1] + 2, y + 7, {
+          width: COL_W[1] - 4,
+          align: "center",
+          lineBreak: false,
+        });
+
       // QTY
       doc.fontSize(9).font(FONT_NORMAL).fillColor(C_BODY)
-        .text(String(li.qty ?? 1), COL_X[1] + 1, y + 7, {
-          width: COL_W[1] - 2,
+        .text(String(li.qty ?? 1), COL_X[2] + 1, y + 7, {
+          width: COL_W[2] - 2,
           align: "center",
           lineBreak: false,
         });
 
       // RATE
-      doc.text(fmtCur(li.rate ?? 0), COL_X[2] + 2, y + 7, {
-        width: COL_W[2] - 4,
+      doc.text(fmtCur(li.rate ?? 0), COL_X[3] + 2, y + 7, {
+        width: COL_W[3] - 4,
         align: "right",
         lineBreak: false,
       });
@@ -676,29 +689,7 @@ export async function generateInvoicePdf(
         // IGST
         const igstVal = li.igst ?? 0;
         doc.fillColor(igstVal > 0 ? C_BODY : C_MID)
-          .text(igstVal > 0 ? fmtCur(igstVal) : "—", COL_X[3] + 2, y + 7, {
-            width: COL_W[3] - 4,
-            align: "right",
-            lineBreak: false,
-          });
-        // AMOUNT
-        doc.fillColor(C_BODY)
-          .text(fmtCur(li.amount ?? 0), COL_X[4] + 2, y + 7, {
-            width: COL_W[4] - 4,
-            align: "right",
-            lineBreak: false,
-          });
-      } else {
-        // CGST + SGST (each = igst / 2)
-        const halfGst = (li.igst ?? 0) / 2;
-        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
-          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[3] + 2, y + 7, {
-            width: COL_W[3] - 4,
-            align: "right",
-            lineBreak: false,
-          });
-        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
-          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[4] + 2, y + 7, {
+          .text(igstVal > 0 ? fmtCur(igstVal) : "—", COL_X[4] + 2, y + 7, {
             width: COL_W[4] - 4,
             align: "right",
             lineBreak: false,
@@ -707,6 +698,28 @@ export async function generateInvoicePdf(
         doc.fillColor(C_BODY)
           .text(fmtCur(li.amount ?? 0), COL_X[5] + 2, y + 7, {
             width: COL_W[5] - 4,
+            align: "right",
+            lineBreak: false,
+          });
+      } else {
+        // CGST + SGST (each = igst / 2)
+        const halfGst = (li.igst ?? 0) / 2;
+        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
+          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[4] + 2, y + 7, {
+            width: COL_W[4] - 4,
+            align: "right",
+            lineBreak: false,
+          });
+        doc.fillColor(halfGst > 0 ? C_BODY : C_MID)
+          .text(halfGst > 0 ? fmtCur(halfGst) : "—", COL_X[5] + 2, y + 7, {
+            width: COL_W[5] - 4,
+            align: "right",
+            lineBreak: false,
+          });
+        // AMOUNT
+        doc.fillColor(C_BODY)
+          .text(fmtCur(li.amount ?? 0), COL_X[6] + 2, y + 7, {
+            width: COL_W[6] - 4,
             align: "right",
             lineBreak: false,
           });

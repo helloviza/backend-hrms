@@ -20,8 +20,10 @@
 // contract the later auto-fill slice will call from the line builders.
 import { MANUAL_BOOKING_TYPES } from "../models/ManualBooking.js";
 
-/** A SAC code is exactly 6 or exactly 8 digits. */
-export const SAC_RE = /^(\d{6}|\d{8})$/;
+// The format (SAC_RE) and cleanSac live in sacFormat.ts (no imports, so the
+// PDF renderers can use them); re-exported here for existing callers.
+import { SAC_RE, cleanSac } from "./sacFormat.js";
+export { SAC_RE, cleanSac };
 
 // Built on first use, not at import: routes/invoices.ts and the line builders
 // import this file only for getSacForLine / cleanSac, and must not depend on
@@ -123,13 +125,3 @@ export function getSacForLine(
   return typeof raw === "string" ? raw.trim() : "";
 }
 
-/**
- * A line item's stored sac, coerced: a valid SAC (trimmed) or "". Used where
- * lines are re-shaped from stored or client-sent data (invoice edit /
- * add-bookings, credit-note copies), so a SAC survives the copy but junk
- * never lands on a tax document.
- */
-export function cleanSac(v: unknown): string {
-  const s = typeof v === "string" ? v.trim() : "";
-  return SAC_RE.test(s) ? s : "";
-}
