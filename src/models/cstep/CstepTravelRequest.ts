@@ -51,6 +51,80 @@ export interface ICstepCabDetails {
   time?: string; // "HH:MM", 24-hour
 }
 
+/**
+ * Flight-options acknowledgement loop (2026-12-21). On an approved Tour
+ * Proposal the Travel Desk may send flight options (2–4 per direction) for
+ * the traveller to pick one per direction and acknowledge, before booking.
+ * Optional: a Desk that books straight away never touches this.
+ *
+ *   SENT          — status OPTIONS_SENT, waiting on the requestor
+ *   ACKNOWLEDGED  — picked; the case is back with the Desk (ARRANGING), the
+ *                   picks pre-filled onto the FLIGHT lines
+ *   WITHDRAWN     — the Desk took the options back (status restored)
+ *
+ * The fare is indicative: it is what the search quoted when sent (or what
+ * the Desk typed for a manual option), never a held price.
+ */
+export const CSTEP_FLIGHT_OPTION_SOURCES = ["TBO", "BONTON", "MANUAL"] as const;
+export type CstepFlightOptionSource = (typeof CSTEP_FLIGHT_OPTION_SOURCES)[number];
+export type CstepFlightDirection = "ONWARD" | "RETURN";
+
+export interface ICstepFlightOption {
+  _id?: mongoose.Types.ObjectId;
+  direction: CstepFlightDirection;
+  airline?: string;
+  airlineCode?: string;
+  flightNo: string; // e.g. "6E-2341"
+  fromCode?: string; // IATA
+  toCode?: string;
+  fromCity?: string;
+  toCity?: string;
+  date?: string; // "YYYY-MM-DD"
+  depTime?: string; // "HH:MM"
+  arrTime?: string; // "HH:MM"
+  stops?: number;
+  durationMin?: number;
+  fare?: number;
+  currency?: string;
+  source: CstepFlightOptionSource;
+  fareIndicative: boolean;
+}
+
+/** One direction's acknowledged-vs-booked comparison, written at mark-arranged. */
+export interface ICstepFlightBookingComparison {
+  direction: CstepFlightDirection;
+  ackOptionId?: mongoose.Types.ObjectId;
+  ackFlightNo?: string;
+  ackFare?: number;
+  bookedLineId?: mongoose.Types.ObjectId;
+  bookedFlightNo?: string;
+  bookedFare?: number;
+  flightDeviates: boolean;
+  fareDeviates: boolean;
+  /** A different flight, or a fare >= 10% above the acknowledged one — the
+   * requestor gets a soft notice (never a block). */
+  material: boolean;
+  comparedAt: Date;
+}
+
+export interface ICstepFlightOptions {
+  status: "SENT" | "ACKNOWLEDGED" | "WITHDRAWN";
+  round: number; // 1 for the first send, +1 for every re-send
+  sentBy?: mongoose.Types.ObjectId;
+  sentAt?: Date;
+  note?: string;
+  /** Where the case was when the options went out — restored on withdraw. */
+  resumeStatus?: "APPROVED" | "ARRANGING";
+  options: ICstepFlightOption[];
+  selection?: {
+    onwardOptionId?: mongoose.Types.ObjectId;
+    returnOptionId?: mongoose.Types.ObjectId;
+    by?: mongoose.Types.ObjectId;
+    at?: Date;
+  };
+  comparison?: ICstepFlightBookingComparison[];
+}
+
 export interface ICstepCountryEntry {
   country?: string;
   fromDate?: string; // "YYYY-MM-DD"
@@ -211,6 +285,7 @@ export interface ICstepTravelRequest extends Document {
   transportRequired: boolean;
   transportRequiredNote?: string;
   cabDetails?: ICstepCabDetails;
+  flightOptions?: ICstepFlightOptions;
   accommodationRequired: boolean; // Tour Proposal: "Accommodation requirement". Event Request: "Travel & accommodation support required" — shared field, different on-screen label.
   accommodationRequiredNote?: string;
 
@@ -290,6 +365,7 @@ export interface ICstepTravelRequest extends Document {
     | "SUBMITTED"
     | "RETURNED"
     | "APPROVED"
+    | "OPTIONS_SENT" // flight options with the requestor (flightOptions)
     | "ARRANGING"
     | "ARRANGED"
     | "REPORT_PENDING"
@@ -371,6 +447,68 @@ const CstepCabDetailsSchema = new Schema<ICstepCabDetails>(
     to: { type: String, trim: true },
     date: { type: String },
     time: { type: String },
+  },
+  { _id: false },
+);
+
+const CstepFlightOptionSchema = new Schema<ICstepFlightOption>({
+  direction: { type: String, enum: ["ONWARD", "RETURN"], required: true },
+  airline: { type: String, trim: true },
+  airlineCode: { type: String, trim: true },
+  flightNo: { type: String, trim: true, required: true },
+  fromCode: { type: String, trim: true },
+  toCode: { type: String, trim: true },
+  fromCity: { type: String, trim: true },
+  toCity: { type: String, trim: true },
+  date: { type: String },
+  depTime: { type: String },
+  arrTime: { type: String },
+  stops: { type: Number },
+  durationMin: { type: Number },
+  fare: { type: Number },
+  currency: { type: String, trim: true, uppercase: true, default: "INR" },
+  source: { type: String, enum: CSTEP_FLIGHT_OPTION_SOURCES, required: true },
+  fareIndicative: { type: Boolean, default: true },
+});
+
+const CstepFlightComparisonSchema = new Schema<ICstepFlightBookingComparison>(
+  {
+    direction: { type: String, enum: ["ONWARD", "RETURN"], required: true },
+    ackOptionId: { type: Schema.Types.ObjectId },
+    ackFlightNo: { type: String },
+    ackFare: { type: Number },
+    bookedLineId: { type: Schema.Types.ObjectId },
+    bookedFlightNo: { type: String },
+    bookedFare: { type: Number },
+    flightDeviates: { type: Boolean, default: false },
+    fareDeviates: { type: Boolean, default: false },
+    material: { type: Boolean, default: false },
+    comparedAt: { type: Date },
+  },
+  { _id: false },
+);
+
+const CstepFlightOptionsSchema = new Schema<ICstepFlightOptions>(
+  {
+    status: { type: String, enum: ["SENT", "ACKNOWLEDGED", "WITHDRAWN"], required: true },
+    round: { type: Number, default: 1 },
+    sentBy: { type: Schema.Types.ObjectId, ref: "User" },
+    sentAt: { type: Date },
+    note: { type: String, trim: true },
+    resumeStatus: { type: String, enum: ["APPROVED", "ARRANGING"] },
+    options: { type: [CstepFlightOptionSchema], default: [] },
+    selection: {
+      type: new Schema(
+        {
+          onwardOptionId: { type: Schema.Types.ObjectId },
+          returnOptionId: { type: Schema.Types.ObjectId },
+          by: { type: Schema.Types.ObjectId, ref: "User" },
+          at: { type: Date },
+        },
+        { _id: false },
+      ),
+    },
+    comparison: { type: [CstepFlightComparisonSchema], default: undefined },
   },
   { _id: false },
 );
@@ -557,6 +695,7 @@ const CstepTravelRequestSchema = new Schema<ICstepTravelRequest>(
     transportRequired: { type: Boolean, default: false },
     transportRequiredNote: { type: String, trim: true },
     cabDetails: { type: CstepCabDetailsSchema },
+    flightOptions: { type: CstepFlightOptionsSchema },
     accommodationRequired: { type: Boolean, default: false },
     accommodationRequiredNote: { type: String, trim: true },
 
@@ -616,6 +755,7 @@ const CstepTravelRequestSchema = new Schema<ICstepTravelRequest>(
         "SUBMITTED",
         "RETURNED",
         "APPROVED",
+        "OPTIONS_SENT",
         "ARRANGING",
         "ARRANGED",
         "REPORT_PENDING",

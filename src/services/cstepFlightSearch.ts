@@ -1,0 +1,149 @@
+// apps/backend/src/services/cstepFlightSearch.ts
+//
+// CSTEP flight-options loop — the Desk's one-way search for one direction
+// (see cstepFlightOptions.ts). Its own module because it loads the TBO /
+// Bonton / SBT pricing modules (and with them the SBT models): routes/cstep.ts
+// imports it lazily, only when a search runs.
+import { searchFlights } from "./tbo.flight.service.js";
+import { searchBontonOneWay } from "./bonton/bontonFlights.js";
+import { supplierOnFor } from "./flightSuppliers/settings.js";
+import { flightRouteMargins } from "./sbtMargin.js";
+import { sellingFlightResults } from "./sbtQuote.js";
+import logger from "../utils/logger.js";
+import { optionFromTboResult, signOption, type FlightDirection, type FlightOptionInput, type SignedFlightOption } from "./cstepFlightOptions.js";
+
+type AnyObj = Record<string, any>;
+
+const SEARCH_TIMEOUT_MS = () => Number(process.env.CSTEP_FLIGHT_SEARCH_TIMEOUT_MS) || 30_000;
+/** How many results per supplier the Desk gets to pick from. */
+const RESULTS_CAP = 60;
+
+/* ── search ──────────────────────────────────────────────────────────── */
+
+export interface CstepFlightSearchInput {
+  direction: FlightDirection;
+  origin: string; // IATA
+  destination: string; // IATA
+  date: string; // YYYY-MM-DD
+  cabinClass?: number; // TBO code, 2 = economy
+}
+
+export interface CstepFlightSearchResult {
+  results: SignedFlightOption[];
+  /** Per supplier: how many results, or why none. */
+  suppliers: Array<{ source: "TBO" | "BONTON"; status: "OK" | "OFF" | "ERROR" | "TIMEOUT"; count: number }>;
+}
+
+class Timeout extends Error {}
+function withTimeout<T>(p: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
+  let t: NodeJS.Timeout;
+  return Promise.race([
+    p.finally(() => clearTimeout(t)),
+    new Promise<T>((_, reject) => {
+      t = setTimeout(() => {
+        onTimeout?.();
+        reject(new Timeout());
+      }, ms);
+    }),
+  ]);
+}
+
+const byDeparture = (a: FlightOptionInput, b: FlightOptionInput) =>
+  `${a.date || ""}${a.depTime || ""}`.localeCompare(`${b.date || ""}${b.depTime || ""}`);
+
+/**
+ * One direction's search. `req` is the Desk's own request (Bonton scopes its
+ * stored offers to the caller, as in SBT). Never throws for a supplier
+ * failure — that supplier simply reports ERROR / TIMEOUT.
+ */
+export async function searchCstepFlights(req: AnyObj, caseId: string, input: CstepFlightSearchInput): Promise<CstepFlightSearchResult> {
+  const workspaceId = req.workspaceObjectId;
+  const cabinClass = Number(input.cabinClass) || 2;
+  const base = { origin: input.origin, destination: input.destination, departDate: input.date };
+
+  const finish = (raw: Array<{ source: "TBO" | "BONTON"; list: AnyObj[] }>, suppliers: CstepFlightSearchResult["suppliers"]) => {
+    const results: SignedFlightOption[] = [];
+    for (const { source, list } of raw) {
+      for (const r of list.slice(0, RESULTS_CAP)) {
+        const o = optionFromTboResult(r, input.direction, source);
+        if (o) results.push(signOption(o, caseId));
+      }
+    }
+    results.sort(byDeparture);
+    return { results, suppliers };
+  };
+
+  // Same switch as the SBT route: TBO_ENV=mock answers from the bundled mock search.
+  if (process.env.TBO_ENV === "mock") {
+    const { mockFlightSearch } = await import("../data/mock-flights.js");
+    // The bundled mock is one fixed route and day; stamp it with the searched
+    // ones so a dev / QC run reads like a real search. Mock only.
+    const list = flatResults((mockFlightSearch as AnyObj)?.Response?.Results).map((r) => mockOnRoute(r, input));
+    return finish([{ source: "TBO", list }], [{ source: "TBO", status: "OK", count: list.length }, { source: "BONTON", status: "OFF", count: 0 }]);
+  }
+
+  const [tboOn, bontonOn] = await Promise.all([supplierOnFor("TBO", workspaceId), supplierOnFor("BONTON", workspaceId)]);
+  const margins = await flightRouteMargins(workspaceId);
+  const ms = SEARCH_TIMEOUT_MS();
+
+  const tbo = async (): Promise<{ list: AnyObj[]; status: "OK" | "OFF" | "ERROR" | "TIMEOUT" }> => {
+    if (!tboOn) return { list: [], status: "OFF" };
+    try {
+      const res: AnyObj = await withTimeout(searchFlights({ ...base, adults: 1, cabinClass, JourneyType: 1 }), ms);
+      const resp = res?.Response;
+      const status = resp?.ResponseStatus ?? resp?.Status;
+      if (!resp || (status !== undefined && status !== 1)) {
+        const msg = String(resp?.Error?.ErrorMessage ?? "");
+        return { list: [], status: /no\s*result/i.test(msg) ? "OK" : "ERROR" };
+      }
+      return { list: flatResults(sellingFlightResults(resp, margins)?.Results), status: "OK" };
+    } catch (err: any) {
+      if (!(err instanceof Timeout)) logger.warn("[CSTEP flight options] TBO search failed", { error: err?.message });
+      return { list: [], status: err instanceof Timeout ? "TIMEOUT" : "ERROR" };
+    }
+  };
+
+  const bonton = async (): Promise<{ list: AnyObj[]; status: "OK" | "OFF" | "ERROR" | "TIMEOUT" }> => {
+    if (!bontonOn) return { list: [], status: "OFF" };
+    const stop = new AbortController();
+    try {
+      const list = await withTimeout(
+        searchBontonOneWay(req, { ...base, adults: 1, children: 0, infants: 0, cabinClass }, stop.signal),
+        ms,
+        () => stop.abort(),
+      );
+      // Bonton answers in TBO's shape at NET — the same margin as TBO's.
+      return { list: flatResults(sellingFlightResults(list, margins)), status: "OK" };
+    } catch (err: any) {
+      if (!(err instanceof Timeout)) logger.warn("[CSTEP flight options] Bonton search failed", { error: err?.message });
+      return { list: [], status: err instanceof Timeout ? "TIMEOUT" : "ERROR" };
+    }
+  };
+
+  const [t, b] = await Promise.all([tbo(), bonton()]);
+  return finish(
+    [
+      { source: "TBO", list: t.list },
+      { source: "BONTON", list: b.list },
+    ],
+    [
+      { source: "TBO", status: t.status, count: Math.min(t.list.length, RESULTS_CAP) },
+      { source: "BONTON", status: b.status, count: Math.min(b.list.length, RESULTS_CAP) },
+    ],
+  );
+}
+
+function mockOnRoute(r: AnyObj, input: CstepFlightSearchInput): AnyObj {
+  const restamp = (iso: unknown) => String(iso || "").replace(/^\d{4}-\d{2}-\d{2}/, input.date);
+  const seg = (s: AnyObj) => ({
+    ...s,
+    Origin: { ...s.Origin, DepTime: restamp(s.Origin?.DepTime), Airport: { ...s.Origin?.Airport, AirportCode: input.origin, CityName: input.origin } },
+    Destination: { ...s.Destination, ArrTime: restamp(s.Destination?.ArrTime), Airport: { ...s.Destination?.Airport, AirportCode: input.destination, CityName: input.destination } },
+  });
+  return { ...r, Segments: (r.Segments || []).map((leg: any) => (Array.isArray(leg) ? leg.map(seg) : seg(leg))) };
+}
+
+function flatResults(x: unknown): AnyObj[] {
+  return Array.isArray(x) ? (x as any[]).flatMap((i) => (Array.isArray(i) ? i : [i])).filter((i) => i && typeof i === "object") : [];
+}
+

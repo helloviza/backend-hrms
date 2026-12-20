@@ -146,6 +146,15 @@ import {
 } from "../utils/cstepTravelRegister.js";
 import { env } from "../config/env.js";
 import { notifyCstep } from "../services/cstepNotifications.js";
+// The search itself (services/cstepFlightSearch.ts) loads the SBT supplier
+// modules and models, so it is imported lazily in the search route only.
+import {
+  cleanSentOption,
+  compareBooking,
+  comparisonLine,
+  pickLine,
+  normFlightNo,
+} from "../services/cstepFlightOptions.js";
 import {
   adminPrompted,
   CSTEP_HARD_COPY_STATUSES,
@@ -286,8 +295,8 @@ const EDITABLE_STATUSES = new Set(["DRAFT", "RETURNED"]);
 // REPORT_PENDING is included because report/start auto-fires just by opening
 // the report page, so it doesn't mean the report was filed. Never once the
 // report is submitted or money has moved (REPORT_SUBMITTED onwards).
-const CANCELLABLE_STATUSES = new Set(["DRAFT", "SUBMITTED", "RETURNED", "APPROVED", "ARRANGING", "ARRANGED", "REPORT_PENDING"]);
-const POST_APPROVAL_CANCELLABLE = new Set(["APPROVED", "ARRANGING", "ARRANGED", "REPORT_PENDING"]);
+const CANCELLABLE_STATUSES = new Set(["DRAFT", "SUBMITTED", "RETURNED", "APPROVED", "OPTIONS_SENT", "ARRANGING", "ARRANGED", "REPORT_PENDING"]);
+const POST_APPROVAL_CANCELLABLE = new Set(["APPROVED", "OPTIONS_SENT", "ARRANGING", "ARRANGED", "REPORT_PENDING"]);
 const FORM_TYPES = new Set<string>(CSTEP_FORM_TYPES);
 
 /** Resolves the formType for a create payload. An OMITTED formType still
@@ -2568,6 +2577,14 @@ router.get("/requests/:id", async (req: any, res: any) => {
       CHANGEABLE_STATUSES.has(doc.status) &&
       arrangements.some((a: any) => CHANGEABLE_SERVICE_TYPES.has(a.arrangedType)) &&
       (canHandleChanges || (await callerIsRequestTraveller(req, doc)));
+    // Flight-options loop — send (Desk, before any flight is booked),
+    // withdraw (Desk, while with the traveller), acknowledge (the requestor).
+    const flightBooked = arrangements.some((a: any) => a.arrangedType === "FLIGHT" && a.status === "ARRANGED" && !a.cancelled);
+    const canSendFlightOptions =
+      !isClaim && deskAuthority && (doc.status === "APPROVED" || doc.status === "ARRANGING" || doc.status === "OPTIONS_SENT") && !flightBooked;
+    const canWithdrawFlightOptions = !isClaim && deskAuthority && doc.status === "OPTIONS_SENT";
+    const canAcknowledgeFlightOptions = doc.status === "OPTIONS_SENT" && (await callerIsRequestTraveller(req, doc));
+
     const changeRequests = isClaim
       ? []
       : await CstepChangeRequest.find({ workspaceId: req.workspaceObjectId, travelRequestId: doc._id })
@@ -2626,6 +2643,9 @@ router.get("/requests/:id", async (req: any, res: any) => {
       changeRequests,
       canRequestChange,
       canHandleChanges,
+      canSendFlightOptions,
+      canWithdrawFlightOptions,
+      canAcknowledgeFlightOptions,
       claimAttachments,
       // The Declaration — every claim item with no bill, or every travel-report
       // leg marked "No bill available" (claimDeclarationItems, the same
@@ -3149,6 +3169,7 @@ router.delete("/travel-desk/:userId", async (req: any, res: any) => {
 // for the record so a report the Manager holds never drops off the board.
 const OFFICIAL_QUEUE_STAGES = [
   "APPROVED",
+  "OPTIONS_SENT",
   "ARRANGING",
   "ARRANGED",
   "REPORT_PENDING",
@@ -3824,7 +3845,7 @@ router.get("/reports/event-spend", async (req: any, res: any) => {
 // approves this period lists the trip under Approved by me.
 const APPROVER_PENDING_STATUSES = APPROVER_QUEUE_STATUSES;
 const APPROVER_REPORT_APPROVE_ACTIONS = ["APPROVE", "APPROVE_REPORT"];
-const APPROVER_PLANNED_STATUSES = ["APPROVED", "ARRANGING", "ARRANGED", "REPORT_PENDING", "REPORT_SUBMITTED"];
+const APPROVER_PLANNED_STATUSES = ["APPROVED", "OPTIONS_SENT", "ARRANGING", "ARRANGED", "REPORT_PENDING", "REPORT_SUBMITTED"];
 // TRANSFERRED_TO_FINANCE counts as closed. The trip's settlement is final
 // and only the payout is left. Leaving it out would hide the case from the
 // manager for as long as it sits with Finance.
@@ -4689,23 +4710,7 @@ router.post("/requests/:id/start-arranging", async (req: any, res: any) => {
       });
     }
 
-    const alreadySeeded = await CstepArrangement.exists({
-      workspaceId: req.workspaceObjectId,
-      requestId: doc._id,
-    });
-    if (!alreadySeeded) {
-      const seedRows = buildSeedArrangementRows(doc);
-      if (seedRows.length > 0) {
-        await CstepArrangement.insertMany(
-          seedRows.map((row) => ({
-            ...row,
-            workspaceId: req.workspaceObjectId,
-            requestId: doc._id,
-            createdBy: new mongoose.Types.ObjectId(uid),
-          })),
-        );
-      }
-    }
+    await seedArrangementsOnce(req, doc, uid);
 
     const arrangements = await CstepArrangement.find({
       workspaceId: req.workspaceObjectId,
@@ -4819,6 +4824,11 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
       if (v && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) return res.status(400).json({ error: "travelTime must be HH:MM" });
       line.travelTime = v;
     }
+    if ("flightNo" in body) {
+      const v = cleanStr(body.flightNo);
+      if (v && v.length > 40) return res.status(400).json({ error: "flightNo is too long" });
+      line.flightNo = v;
+    }
     if ("status" in body) {
       if (body.status !== "PENDING" && body.status !== "ARRANGED") {
         return res.status(400).json({ error: "status must be PENDING or ARRANGED" });
@@ -4874,8 +4884,8 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
         (reopenedForChange ? "Change request — " : "") +
         `Requested: ${requestedLabel} -> Arranged: ${before.arrangedType} => ${line.arrangedType}` +
         (line.details ? ` — ${line.details}` : "") +
-        (["direction", "fromLocation", "toLocation", "travelDate", "travelTime"].some((k) => k in body)
-          ? ` | Route: ${line.direction ? (line.direction === "RETURN" ? "Return " : "Onward ") : ""}${[line.fromLocation, line.toLocation].filter(Boolean).join(" -> ") || "—"}${line.travelDate ? ` on ${line.travelDate}` : ""}${line.travelTime ? ` ${line.travelTime}` : ""}`
+        (["direction", "fromLocation", "toLocation", "travelDate", "travelTime", "flightNo"].some((k) => k in body)
+          ? ` | Route: ${line.direction ? (line.direction === "RETURN" ? "Return " : "Onward ") : ""}${[line.fromLocation, line.toLocation].filter(Boolean).join(" -> ") || "—"}${line.travelDate ? ` on ${line.travelDate}` : ""}${line.travelTime ? ` ${line.travelTime}` : ""}${line.flightNo ? ` | Flight: ${line.flightNo}` : ""}`
           : "") +
         ` [${line.status}]` +
         amountLabel +
@@ -5243,6 +5253,368 @@ router.patch("/requests/:id/arrangements/:lineId/missing-amount", async (req: an
 });
 
 /* ─────────────────────────────────────────────────────────────────────
+ * Flight-options acknowledgement loop (2026-12-21). Optional: a Desk that
+ * books straight away never touches it.
+ *
+ *   POST /requests/:id/flight-options/search       Desk — one direction's
+ *        one-way search (TBO + Bonton, services/cstepFlightOptions.ts)
+ *   POST /requests/:id/flight-options              Desk — send 2–4 options
+ *        per direction: APPROVED / ARRANGING -> OPTIONS_SENT
+ *   POST /requests/:id/flight-options/withdraw     Desk — take them back:
+ *        OPTIONS_SENT -> where it was
+ *   POST /requests/:id/flight-options/acknowledge  requestor — one pick per
+ *        direction: OPTIONS_SENT -> ARRANGING, picks pre-filled onto the
+ *        FLIGHT lines (still fully editable)
+ *
+ * mark-arranged then compares each pick with the FLIGHT line booked for
+ * that direction (compareAcknowledgedFlights): recorded, flagged in the
+ * audit trail, and a soft notice to the requestor when material. Never a
+ * block.
+ * ───────────────────────────────────────────────────────────────────── */
+
+/** Seed the REQUESTED arrangement rows once (start-arranging, acknowledge). */
+async function seedArrangementsOnce(req: any, doc: any, uid: string): Promise<void> {
+  const alreadySeeded = await CstepArrangement.exists({ workspaceId: req.workspaceObjectId, requestId: doc._id });
+  if (alreadySeeded) return;
+  const seedRows = buildSeedArrangementRows(doc);
+  if (seedRows.length === 0) return;
+  await CstepArrangement.insertMany(
+    seedRows.map((row) => ({
+      ...row,
+      workspaceId: req.workspaceObjectId,
+      requestId: doc._id,
+      createdBy: new mongoose.Types.ObjectId(uid),
+    })),
+  );
+}
+
+/** Per-user search budget — a search reaches the live suppliers. */
+const FLIGHT_SEARCH_WINDOW_MS = 10 * 60 * 1000;
+const FLIGHT_SEARCH_MAX = 30;
+const flightSearchLog = new Map<string, number[]>();
+function flightSearchAllowed(uid: string): boolean {
+  const now = Date.now();
+  const recent = (flightSearchLog.get(uid) || []).filter((t) => now - t < FLIGHT_SEARCH_WINDOW_MS);
+  if (recent.length >= FLIGHT_SEARCH_MAX) {
+    flightSearchLog.set(uid, recent);
+    return false;
+  }
+  recent.push(now);
+  flightSearchLog.set(uid, recent);
+  return true;
+}
+
+const FLIGHT_OPTION_STATUSES = new Set(["APPROVED", "ARRANGING", "OPTIONS_SENT"]);
+const IATA_CODE = /^[A-Z]{3}$/;
+
+router.post("/requests/:id/flight-options/search", async (req: any, res: any) => {
+  try {
+    const doc = await loadRequest(req, req.params.id);
+    if (!doc) return res.status(404).json({ error: "Travel request not found" });
+    if (!(await callerCanArrangeForTraveller(req, doc.travelerProfileId))) {
+      return res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can perform this action" });
+    }
+    if (isClaimFormType(doc.formType)) return res.status(409).json({ error: "A claim has no flights to arrange" });
+    if (!FLIGHT_OPTION_STATUSES.has(doc.status)) {
+      return res.status(409).json({ error: "Flight options are searched on an approved request, before its flights are booked" });
+    }
+    const body = req.body || {};
+    const direction = body.direction === "RETURN" ? "RETURN" : body.direction === "ONWARD" ? "ONWARD" : null;
+    const origin = String(body.origin || "").trim().toUpperCase();
+    const destination = String(body.destination || "").trim().toUpperCase();
+    const date = String(body.date || "").trim();
+    if (!direction) return res.status(400).json({ error: "direction must be ONWARD or RETURN" });
+    if (!IATA_CODE.test(origin) || !IATA_CODE.test(destination)) {
+      return res.status(400).json({ error: "Pick the from and to airports from the list" });
+    }
+    if (origin === destination) return res.status(400).json({ error: "From and to must be different airports" });
+    if (!isValidDateStr(date)) return res.status(400).json({ error: "Enter the travel date" });
+    if (!flightSearchAllowed(ownerId(req))) {
+      return res.status(429).json({ error: "Too many flight searches — wait a few minutes and try again" });
+    }
+    const { searchCstepFlights } = await import("../services/cstepFlightSearch.js");
+    const out = await searchCstepFlights(req, String(doc._id), {
+      direction,
+      origin,
+      destination,
+      date,
+      cabinClass: Number(body.cabinClass) || 2,
+    });
+    res.json({ ok: true, ...out });
+  } catch (err: any) {
+    console.error("[CSTEP flight-options search]", err?.message);
+    res.status(500).json({ error: "Flight search failed" });
+  }
+});
+
+router.post("/requests/:id/flight-options", async (req: any, res: any) => {
+  try {
+    const doc = await loadRequest(req, req.params.id);
+    if (!doc) return res.status(404).json({ error: "Travel request not found" });
+    if (!(await callerCanArrangeForTraveller(req, doc.travelerProfileId))) {
+      return res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can perform this action" });
+    }
+    if (isClaimFormType(doc.formType)) return res.status(409).json({ error: "A claim has no flights to arrange" });
+    if (!FLIGHT_OPTION_STATUSES.has(doc.status)) {
+      return res.status(409).json({ error: "Flight options can be sent only on an approved request, before its flights are booked" });
+    }
+    const flightBooked = await CstepArrangement.exists({
+      workspaceId: req.workspaceObjectId,
+      requestId: doc._id,
+      arrangedType: "FLIGHT",
+      status: "ARRANGED",
+      cancelled: { $ne: true },
+    });
+    if (flightBooked) return res.status(409).json({ error: "A flight is already booked on this request — options can't be sent now" });
+
+    const raw: any[] = Array.isArray(req.body?.options) ? req.body.options : [];
+    const options: any[] = [];
+    for (const o of raw) {
+      const r = cleanSentOption(o, String(doc._id));
+      if ("error" in r) return res.status(400).json({ error: r.error });
+      options.push(r.option);
+    }
+    const counts = { ONWARD: 0, RETURN: 0 };
+    for (const o of options) counts[o.direction as "ONWARD" | "RETURN"]++;
+    if (!counts.ONWARD && !counts.RETURN) return res.status(400).json({ error: "Choose the flight options to send" });
+    for (const d of ["ONWARD", "RETURN"] as const) {
+      if (counts[d] && (counts[d] < 2 || counts[d] > 4)) {
+        return res.status(400).json({ error: `Send 2 to 4 ${d === "ONWARD" ? "onward" : "return"} options (${counts[d]} chosen)` });
+      }
+    }
+    const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 500) : "";
+
+    const uid = ownerId(req);
+    const prev: any = doc.flightOptions;
+    const resumeStatus = doc.status === "OPTIONS_SENT" ? prev?.resumeStatus || "APPROVED" : doc.status;
+    doc.flightOptions = {
+      status: "SENT",
+      round: (Number(prev?.round) || 0) + 1,
+      sentBy: new mongoose.Types.ObjectId(uid),
+      sentAt: new Date(),
+      ...(note ? { note } : {}),
+      resumeStatus,
+      options,
+    } as any;
+    doc.status = "OPTIONS_SENT";
+    await doc.save();
+
+    const summary = (["ONWARD", "RETURN"] as const)
+      .filter((d) => counts[d])
+      .map((d) => `${d === "ONWARD" ? "Onward" : "Return"}: ${options.filter((o) => o.direction === d).map((o) => `${o.flightNo}${o.source === "MANUAL" ? " (manual)" : ""}`).join(", ")}`)
+      .join(" | ");
+    const entry = await CstepApproval.create({
+      workspaceId: req.workspaceObjectId,
+      entityType: "REQUEST",
+      entityId: doc._id,
+      stage: "OFFICIAL",
+      actor: new mongoose.Types.ObjectId(uid),
+      action: "SEND_FLIGHT_OPTIONS",
+      ...adminOverrideMark(req),
+      comment: `Sent ${options.length} flight option(s) — fares indicative. ${summary}${note ? ` | Note: ${note}` : ""}`,
+      at: new Date().toISOString(),
+    });
+    await notifyCstep("FLIGHT_OPTIONS_SENT", doc, { logEntryId: entry._id, optionCount: options.length });
+
+    res.json({ ok: true, request: doc.toObject() });
+  } catch (err: any) {
+    console.error("[CSTEP flight-options send]", err?.message);
+    res.status(500).json({ error: err?.message || "Failed to send flight options" });
+  }
+});
+
+router.post("/requests/:id/flight-options/withdraw", async (req: any, res: any) => {
+  try {
+    const doc = await loadRequest(req, req.params.id);
+    if (!doc) return res.status(404).json({ error: "Travel request not found" });
+    if (!(await callerCanArrangeForTraveller(req, doc.travelerProfileId))) {
+      return res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can perform this action" });
+    }
+    if (doc.status !== "OPTIONS_SENT") return res.status(409).json({ error: "No flight options are waiting on the traveller" });
+    const fo: any = doc.flightOptions;
+    doc.status = fo?.resumeStatus === "ARRANGING" ? "ARRANGING" : "APPROVED";
+    if (fo) fo.status = "WITHDRAWN";
+    await doc.save();
+    await CstepApproval.create({
+      workspaceId: req.workspaceObjectId,
+      entityType: "REQUEST",
+      entityId: doc._id,
+      stage: "OFFICIAL",
+      actor: new mongoose.Types.ObjectId(ownerId(req)),
+      action: "WITHDRAW_FLIGHT_OPTIONS",
+      ...adminOverrideMark(req),
+      comment: "Flight options withdrawn — the Desk books directly",
+      at: new Date().toISOString(),
+    });
+    res.json({ ok: true, request: doc.toObject() });
+  } catch (err: any) {
+    console.error("[CSTEP flight-options withdraw]", err?.message);
+    res.status(500).json({ error: err?.message || "Failed to withdraw flight options" });
+  }
+});
+
+router.post("/requests/:id/flight-options/acknowledge", async (req: any, res: any) => {
+  try {
+    const doc = await loadRequest(req, req.params.id);
+    if (!doc) return res.status(404).json({ error: "Travel request not found" });
+    if (!(await callerIsRequestTraveller(req, doc))) {
+      return res.status(403).json({ error: "Only the requestor or the traveller can acknowledge flight options" });
+    }
+    if (doc.status !== "OPTIONS_SENT") return res.status(409).json({ error: "No flight options are waiting on you" });
+    const fo: any = doc.flightOptions;
+    const all: any[] = fo?.options || [];
+    const picks: Record<"ONWARD" | "RETURN", any> = { ONWARD: undefined, RETURN: undefined };
+    for (const d of ["ONWARD", "RETURN"] as const) {
+      const offered = all.filter((o) => o.direction === d);
+      if (!offered.length) continue;
+      const id = String(req.body?.[d === "ONWARD" ? "onwardOptionId" : "returnOptionId"] || "");
+      const pick = offered.find((o) => String(o._id) === id);
+      if (!pick) return res.status(400).json({ error: `Pick one ${d === "ONWARD" ? "onward" : "return"} flight` });
+      picks[d] = pick;
+    }
+
+    const uid = ownerId(req);
+    fo.selection = {
+      ...(picks.ONWARD ? { onwardOptionId: picks.ONWARD._id } : {}),
+      ...(picks.RETURN ? { returnOptionId: picks.RETURN._id } : {}),
+      by: new mongoose.Types.ObjectId(uid),
+      at: new Date(),
+    };
+    fo.status = "ACKNOWLEDGED";
+    doc.status = "ARRANGING";
+    await doc.save();
+
+    // Back with the Desk: the lines exist (seeded by the Desk's first open,
+    // or now), and each pick is pre-filled onto its direction's FLIGHT line.
+    await seedArrangementsOnce(req, doc, String(fo.sentBy || uid));
+    for (const pick of [picks.ONWARD, picks.RETURN].filter(Boolean)) {
+      await prefillFlightLine(req, doc, pick, fo.sentBy);
+    }
+
+    const entry = await CstepApproval.create({
+      workspaceId: req.workspaceObjectId,
+      entityType: "REQUEST",
+      entityId: doc._id,
+      stage: "TRAVELLER",
+      actor: new mongoose.Types.ObjectId(uid),
+      action: "ACKNOWLEDGE_FLIGHT_OPTIONS",
+      comment: [picks.ONWARD, picks.RETURN].filter(Boolean).map(pickLine).join(" | "),
+      at: new Date().toISOString(),
+    });
+    await notifyCstep("FLIGHT_OPTIONS_ACKNOWLEDGED", doc, {
+      logEntryId: entry._id,
+      flightLines: [picks.ONWARD, picks.RETURN].filter(Boolean).map(pickLine),
+    });
+
+    res.json({ ok: true, request: doc.toObject() });
+  } catch (err: any) {
+    console.error("[CSTEP flight-options acknowledge]", err?.message);
+    res.status(500).json({ error: err?.message || "Failed to acknowledge flight options" });
+  }
+});
+
+/** Pre-fill the picked option onto its direction's open FLIGHT line, or add
+ * one. Every field stays editable — the Desk may book something else. */
+async function prefillFlightLine(req: any, doc: any, pick: any, sentBy: any): Promise<void> {
+  const lines: any[] = await CstepArrangement.find({
+    workspaceId: req.workspaceObjectId,
+    requestId: doc._id,
+    arrangedType: "FLIGHT",
+    status: "PENDING",
+    cancelled: { $ne: true },
+  }).sort({ createdAt: 1 });
+  let line = lines.find((l) => l.direction === pick.direction && l.paymentStatus !== "PAID");
+  if (!line) {
+    line = new CstepArrangement({
+      workspaceId: req.workspaceObjectId,
+      requestId: doc._id,
+      source: "ADDED",
+      arrangedType: "FLIGHT",
+      addedByRole: "TRAVEL_DESK",
+      createdBy: sentBy || new mongoose.Types.ObjectId(ownerId(req)),
+      direction: pick.direction,
+    });
+  }
+  line.flightNo = pick.flightNo;
+  line.ackOptionId = pick._id;
+  // A seeded line already names the cities ("Bengaluru") — keep them; an
+  // empty (added) line takes the option's city, else its airport code.
+  line.fromLocation = line.fromLocation || pick.fromCity || pick.fromCode;
+  line.toLocation = line.toLocation || pick.toCity || pick.toCode;
+  if (pick.date) line.travelDate = pick.date;
+  if (pick.depTime) line.travelTime = pick.depTime;
+  if (!line.details) {
+    line.details = [pick.airline, pick.flightNo, pick.depTime && pick.arrTime ? `${pick.depTime}–${pick.arrTime}` : pick.depTime].filter(Boolean).join(" ");
+  }
+  if (Number(pick.fare) > 0 && (pick.currency || "INR") === "INR") {
+    const amt = computeArrangementAmountFields({ amount: pick.fare, currency: "INR" });
+    if (amt.ok && amt.touched) {
+      line.currency = amt.fields.currency;
+      line.amount = amt.fields.amount;
+      line.exchangeRate = amt.fields.exchangeRate;
+      line.rateDate = amt.fields.rateDate;
+      line.rateSource = amt.fields.rateSource;
+      line.amountInr = amt.fields.amountInr;
+    }
+  }
+  await line.save();
+}
+
+/** At mark-arranged: each acknowledged pick vs the FLIGHT line booked that
+ * way. Recorded on the case and in the audit trail; a material change gets
+ * the requestor a soft notice. Never throws into mark-arranged. */
+async function compareAcknowledgedFlights(req: any, doc: any): Promise<void> {
+  try {
+    const fo: any = doc.flightOptions;
+    if (!fo || fo.status !== "ACKNOWLEDGED" || !fo.selection) return;
+    const picks = [fo.selection.onwardOptionId, fo.selection.returnOptionId]
+      .filter(Boolean)
+      .map((id: any) => (fo.options || []).find((o: any) => String(o._id) === String(id)))
+      .filter(Boolean);
+    if (!picks.length) return;
+    const booked: any[] = await CstepArrangement.find({
+      workspaceId: req.workspaceObjectId,
+      requestId: doc._id,
+      arrangedType: "FLIGHT",
+      status: "ARRANGED",
+      cancelled: { $ne: true },
+    })
+      .sort({ createdAt: 1 })
+      .lean();
+    const comparisons = picks.map((pick: any) => {
+      const sameWay = booked.filter((l) => (l.direction || "ONWARD") === pick.direction);
+      const line =
+        sameWay.find((l) => normFlightNo(l.flightNo) === normFlightNo(pick.flightNo)) ||
+        sameWay.find((l) => String(l.ackOptionId || "") === String(pick._id)) ||
+        sameWay[0];
+      return compareBooking(pick, line);
+    });
+    fo.comparison = comparisons.map((c) => ({ ...c, comparedAt: new Date() }));
+    await doc.save();
+
+    const deviates = comparisons.filter((c) => c.flightDeviates || c.fareDeviates);
+    const entry = await CstepApproval.create({
+      workspaceId: req.workspaceObjectId,
+      entityType: "REQUEST",
+      entityId: doc._id,
+      stage: "OFFICIAL",
+      actor: new mongoose.Types.ObjectId(ownerId(req)),
+      action: "FLIGHT_BOOKING_COMPARED",
+      comment: deviates.length
+        ? `DEVIATION from the acknowledged flights — ${comparisons.map(comparisonLine).join(" | ")}`
+        : `Booked as acknowledged — ${comparisons.map(comparisonLine).join(" | ")}`,
+      at: new Date().toISOString(),
+    });
+    const material = comparisons.filter((c) => c.material);
+    if (material.length) {
+      await notifyCstep("FLIGHT_BOOKING_DEVIATION", doc, { logEntryId: entry._id, flightLines: material.map(comparisonLine) });
+    }
+  } catch (err: any) {
+    console.error("[CSTEP flight-options compare]", err?.message);
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────────────
  * POST /requests/:id/mark-arranged — Official/Admin marks the whole
  * request arranged: ARRANGING -> ARRANGED. Logs MARK_ARRANGED. Does NOT
  * hard-block on incomplete lines (still PENDING) — the Official's
@@ -5292,6 +5664,7 @@ router.post("/requests/:id/mark-arranged", async (req: any, res: any) => {
       at: new Date().toISOString(),
     });
     await notifyCstep("ARRANGED", doc, { logEntryId: entry._id });
+    await compareAcknowledgedFlights(req, doc);
 
     res.json({ ok: true, request: doc.toObject() });
   } catch (err: any) {

@@ -111,6 +111,8 @@ export interface ICstepArrangement extends Document {
   toLocation?: string;
   travelDate?: string; // "YYYY-MM-DD"
   travelTime?: string; // "HH:MM"
+  flightNo?: string; // FLIGHT lines — e.g. "6E-2341"; compared with an acknowledged option
+  ackOptionId?: mongoose.Types.ObjectId; // the flight option this line was pre-filled from
 
   // Amount + currency (additive, all optional — a row with no amount saves
   // fine). exchangeRate is INR per 1 unit of `currency` (always 1 for
@@ -198,6 +200,8 @@ const CstepArrangementSchema = new Schema<ICstepArrangement>(
     toLocation: { type: String, trim: true },
     travelDate: { type: String },
     travelTime: { type: String },
+    flightNo: { type: String, trim: true },
+    ackOptionId: { type: Schema.Types.ObjectId },
 
     currency: { type: String, trim: true, uppercase: true, default: "INR" },
     amount: { type: Number },

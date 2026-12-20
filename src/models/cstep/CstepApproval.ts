@@ -91,7 +91,14 @@ export type CstepApprovalAction =
   | "ADD_SETTLEMENT_LINE"
   // Module D — the Travel Desk / an Admin cancels a booking and records the
   // vendor's credit note (the comment carries its ref and amount).
-  | "CANCEL_BOOKING";
+  | "CANCEL_BOOKING"
+  // Flight-options loop (2026-12-21): Desk sends / withdraws options, the
+  // requestor acknowledges a pick, and mark-arranged compares the booking
+  // with the pick (comment carries any deviation).
+  | "SEND_FLIGHT_OPTIONS"
+  | "WITHDRAW_FLIGHT_OPTIONS"
+  | "ACKNOWLEDGE_FLIGHT_OPTIONS"
+  | "FLIGHT_BOOKING_COMPARED";
 
 export interface ICstepApproval extends Document {
   workspaceId: mongoose.Types.ObjectId;
@@ -168,6 +175,10 @@ const CstepApprovalSchema = new Schema<ICstepApproval>({
       "HARD_COPY",
       "ADD_SETTLEMENT_LINE",
       "CANCEL_BOOKING",
+      "SEND_FLIGHT_OPTIONS",
+      "WITHDRAW_FLIGHT_OPTIONS",
+      "ACKNOWLEDGE_FLIGHT_OPTIONS",
+      "FLIGHT_BOOKING_COMPARED",
     ],
     required: true,
   },

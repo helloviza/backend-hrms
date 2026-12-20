@@ -19,14 +19,14 @@
 // departureDate is the request's own "YYYY-MM-DD" string (Tour Proposal
 // departure, Event Request start), so plain string comparison orders it.
 
-export const DESK_DASHBOARD_STATUSES = ["APPROVED", "ARRANGING", "ARRANGED"] as const;
+export const DESK_DASHBOARD_STATUSES = ["APPROVED", "OPTIONS_SENT", "ARRANGING", "ARRANGED"] as const;
 
 /** A departure this many days away or fewer, still unarranged, is flagged. */
 export const DESK_NEAR_DAYS = 3;
 
 export type DeskUrgency = "OVERDUE" | "DUE_SOON";
 
-export type DeskAction = "AWAITING_ARRANGEMENT" | "PENDING_SERVICES" | "READY_TO_MARK_ARRANGED";
+export type DeskAction = "AWAITING_ARRANGEMENT" | "AWAITING_TRAVELLER" | "PENDING_SERVICES" | "READY_TO_MARK_ARRANGED";
 
 export type DeskServiceCounts = { pending: number; total: number };
 
@@ -68,10 +68,17 @@ export function buildDeskDashboard(
   const upcoming = rows.filter((r) => r.daysToDeparture !== null && r.daysToDeparture >= 0).sort(byDeparture);
 
   const pending = rows
-    .filter((r) => r.status === "APPROVED" || r.status === "ARRANGING")
+    .filter((r) => r.status === "APPROVED" || r.status === "OPTIONS_SENT" || r.status === "ARRANGING")
     .map((r) => {
+      // OPTIONS_SENT — flight options are with the traveller (flight-options loop).
       const deskAction: DeskAction =
-        r.status === "APPROVED" ? "AWAITING_ARRANGEMENT" : r.pendingServices > 0 ? "PENDING_SERVICES" : "READY_TO_MARK_ARRANGED";
+        r.status === "APPROVED"
+          ? "AWAITING_ARRANGEMENT"
+          : r.status === "OPTIONS_SENT"
+            ? "AWAITING_TRAVELLER"
+            : r.pendingServices > 0
+              ? "PENDING_SERVICES"
+              : "READY_TO_MARK_ARRANGED";
       const urgency: DeskUrgency | null =
         r.daysToDeparture === null ? null : r.daysToDeparture < 0 ? "OVERDUE" : r.daysToDeparture <= DESK_NEAR_DAYS ? "DUE_SOON" : null;
       return { ...r, deskAction, urgency };

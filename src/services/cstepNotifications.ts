@@ -40,6 +40,10 @@
 //   SETTLED, ARRANGED,         email, first one present
 //   CHANGE_RESOLVED
 //   CHANGE_RAISED            Official user   — a cancel / rebook on an arranged service
+//   FLIGHT_OPTIONS_SENT      owner — the Desk sent flight options to pick from
+//   FLIGHT_OPTIONS_ACKNOWLEDGED Official user — the requestor picked; back to the Desk
+//   FLIGHT_BOOKING_DEVIATION owner — the booked flight / fare differs materially
+//                            from the one acknowledged (a soft notice, no block)
 //   REPORT_REMINDER          the request's creator (the one who can file the
 //                            report) + the traveller if a different email;
 //                            from the 2nd reminder also the Tour Approver.
@@ -89,7 +93,10 @@ export type CstepNotifyEvent =
   | "CHANGE_RESOLVED"
   | "REPORT_REMINDER"
   | "FINANCE_ADJUSTED"
-  | "HARD_COPY_PENDING";
+  | "HARD_COPY_PENDING"
+  | "FLIGHT_OPTIONS_SENT"
+  | "FLIGHT_OPTIONS_ACKNOWLEDGED"
+  | "FLIGHT_BOOKING_DEVIATION";
 
 type Role = "APPROVER" | "OFFICIAL" | "FINANCE" | "ADMIN" | "OWNER" | "REMINDER";
 
@@ -113,6 +120,9 @@ const RECIPIENT: Record<CstepNotifyEvent, Role> = {
   REPORT_REMINDER: "REMINDER",
   FINANCE_ADJUSTED: "OWNER",
   HARD_COPY_PENDING: "OWNER",
+  FLIGHT_OPTIONS_SENT: "OWNER",
+  FLIGHT_OPTIONS_ACKNOWLEDGED: "OFFICIAL",
+  FLIGHT_BOOKING_DEVIATION: "OWNER",
 };
 
 export type CstepNotifyCtx = {
@@ -164,6 +174,11 @@ export type CstepNotifyCtx = {
   /** REIMBURSED / SETTLED — P3 L3: Finance closed the case without the paper
    * copy, so the mail asks the traveller to send it to Finance. */
   hardCopyPending?: boolean;
+  /** FLIGHT_OPTIONS_SENT — how many options went out. */
+  optionCount?: number;
+  /** FLIGHT_OPTIONS_ACKNOWLEDGED / FLIGHT_BOOKING_DEVIATION — one line per
+   * direction, e.g. "Onward: 6E-2341 → AI-864, ₹4,300 → ₹6,300". */
+  flightLines?: string[];
 };
 
 export type CstepNotifyResult =
@@ -290,6 +305,12 @@ function copyFor(event: CstepNotifyEvent, who: string, kind: string, claim: bool
       return claim
         ? { subject: `Your ${lower} is settled`, badge: "Settled", tone: "green", headline: `Your ${lower} is settled`, instruction: "Nothing is due either way on this claim, so it is closed." }
         : { subject: "Your claim is settled", badge: "Settled", tone: "green", headline: "Your claim is settled", instruction: "Nothing is owed on this trip, so it is closed." };
+    case "FLIGHT_OPTIONS_SENT":
+      return { subject: "Flight options to choose from", badge: "Your pick needed", tone: "orange", headline: "The Travel Desk has sent you flight options", instruction: `Open your request, pick one flight for each direction and acknowledge it. ${ctx.optionCount ? `${ctx.optionCount} options are waiting. ` : ""}Fares are indicative — live fares can change before booking.` };
+    case "FLIGHT_OPTIONS_ACKNOWLEDGED":
+      return { subject: `Flight choice acknowledged — ${who}`, badge: "Ready to book", tone: "green", headline: `${who} has picked their flights`, instruction: "The picks are pre-filled on the flight lines. Book them, or book an alternative and record it.", note: (ctx.flightLines || []).join("\n"), noteLabel: "Picked" };
+    case "FLIGHT_BOOKING_DEVIATION":
+      return { subject: "Your booked flight differs from your choice", badge: "Booking changed", tone: "orange", headline: "Your flight was booked differently from the one you picked", instruction: "The Travel Desk could not book exactly what you acknowledged. The booking is in the portal; contact the Desk if it does not work for you.", note: (ctx.flightLines || []).join("\n"), noteLabel: "What changed" };
     case "ARRANGED":
       return { subject: "Your travel has been arranged", badge: "Arranged", tone: "green", headline: "Your travel has been arranged", instruction: "After your trip, file your travel report in the portal." };
     case "CHANGE_RAISED": {
@@ -357,7 +378,7 @@ function copyFor(event: CstepNotifyEvent, who: string, kind: string, claim: bool
  * gets the photo.
  */
 function bandFor(event: CstepNotifyEvent, ctx: CstepNotifyCtx): CstepEmailInput["band"] {
-  if (["RETURN", "RETURN_REPORT", "RETURN_TO_OFFICIAL", "RETURN_TO_ADMIN", "REJECTED", "REPORT_REMINDER", "FINANCE_ADJUSTED", "HARD_COPY_PENDING"].includes(event)) return "plain";
+  if (["RETURN", "RETURN_REPORT", "RETURN_TO_OFFICIAL", "RETURN_TO_ADMIN", "REJECTED", "REPORT_REMINDER", "FINANCE_ADJUSTED", "HARD_COPY_PENDING", "FLIGHT_BOOKING_DEVIATION"].includes(event)) return "plain";
   if (event === "CHANGE_RESOLVED" && ctx.change?.outcome === "DECLINED") return "plain";
   if (event === "TRANSFERRED_TO_FINANCE" && ctx.direction === "COLLECT") return "plain";
   return "photo";
@@ -430,6 +451,18 @@ function nextStepsFor(event: CstepNotifyEvent, claim: boolean, ctx: CstepNotifyC
       ];
     case "REJECTED":
       return [{ title: "Closed", detail: "No further action is possible on this request. File a new one if you still need it." }];
+    case "FLIGHT_OPTIONS_SENT":
+      return [
+        { title: "Pick", detail: "Choose one flight for each direction." },
+        { title: "Acknowledge", detail: "The Travel Desk books once you acknowledge." },
+      ];
+    case "FLIGHT_OPTIONS_ACKNOWLEDGED":
+      return [
+        { title: "Book", detail: "Book the picked flights, or an alternative if they are gone." },
+        { title: "Mark arranged", detail: "Any difference from the pick is recorded and flagged." },
+      ];
+    case "FLIGHT_BOOKING_DEVIATION":
+      return [{ title: "Check the booking", detail: "Open your request to see the booked flights." }];
     case "ARRANGED":
       return [
         { title: "Travel", detail: "Your bookings are in the portal." },
