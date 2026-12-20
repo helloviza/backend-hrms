@@ -1,10 +1,13 @@
 {
-  // The production build (package.json "build", run by App Runner): the server
-  // only. Test files are left out: they are never run from dist, and type
-  // checking 669 of them pushed tsc to ~4.9 GB, at the edge of the build's heap
-  // cap (an out-of-memory build seen 2026-12-13). Tests are type checked by
-  // `pnpm typecheck` (tsconfig.json, everything). rootDir is set in
-  // tsconfig.json, so dist paths do not change.
+  // The production program: the server only. Test files are left out, because
+  // they never run from dist. Since 2026-12-20 App Runner does not run tsc on
+  // this. package.json "build" transpiles these files with
+  // scripts/build-transpile.mjs and does no type check, because tsc here peaked
+  // at ~3.7 GB and got the first build attempt killed. The type check of this
+  // program is `pnpm typecheck:build`, which is REQUIRED before every backend
+  // push (docs/deploy/backend-deploy-checklist.md). `pnpm typecheck` checks
+  // everything, tests included. rootDir is set in tsconfig.json, so dist paths
+  // do not change.
   "extends": "./tsconfig.json",
   "exclude": ["dist", "node_modules", "src/tests", "src/**/*.test.ts"]
 }
