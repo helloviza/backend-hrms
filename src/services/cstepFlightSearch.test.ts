@@ -35,6 +35,9 @@ vi.mock("../utils/logger.js", () => ({ default: fakeLog }));
 const { searchCstepFlights } = await import("./cstepFlightSearch.js");
 const { applyMargin } = await import("../utils/margin.js");
 const { bontonPgCharge } = await import("./bonton/bontonPg.js");
+const { unsealSupplier } = await import("./cstepFlightOptions.js");
+/** The supplier is sealed in each result — the test unseals it; a client cannot. */
+const supplierOf = (o: any) => unsealSupplier(o.ref);
 
 const flight = (ri: string, fno: string, net: number, dep = "2027-02-10T06:00:00") => ({
   ResultIndex: ri,
@@ -113,10 +116,11 @@ describe("Bonton — priced exactly as the SBT search prices it", () => {
     tboSearch.mockResolvedValue(tboAnswer(1, [flight("OB1", "6E-2341", 4300)]));
     bontonSearch.mockResolvedValue([flight("X2~abc", "QP-1101", 4000, "2027-02-10T07:00:00")]);
     const r = await searchCstepFlights(req, "case1", input);
-    const bt = r.results.find((o) => o.source === "BONTON")!;
+    expect(r.results.every((o) => o.source === "LIVE")).toBe(true);
+    const bt = r.results.find((o) => supplierOf(o) === "BONTON")!;
     expect(bt.fare).toBe(applyMargin(4000, 10) + bontonPgCharge(4000));
     expect(bt.fare).toBe(4400 + 80);
-    expect(r.results.find((o) => o.source === "TBO")!.fare).toBe(4730);
+    expect(r.results.find((o) => supplierOf(o) === "TBO")!.fare).toBe(4730);
     expect(r.partial).toBe(false);
   });
   it("Bonton up, TBO down → partial, TBO's reason kept", async () => {
@@ -124,7 +128,8 @@ describe("Bonton — priced exactly as the SBT search prices it", () => {
     tboSearch.mockResolvedValue(tboAnswer(3, [], { ErrorCode: 2, ErrorMessage: "Invalid TokenId" }));
     bontonSearch.mockResolvedValue([flight("X2~abc", "QP-1101", 4000)]);
     const r = await searchCstepFlights(req, "case1", input);
-    expect(r.results.map((o) => o.source)).toEqual(["BONTON"]);
+    expect(r.results.map(supplierOf)).toEqual(["BONTON"]);
+    expect(JSON.stringify(r.results, (k, v) => (k === "ref" || k === "sig" ? undefined : v))).not.toMatch(/TBO|BONTON/);
     expect(r.partial).toBe(true);
     expect(r.suppliers).toEqual([
       { source: "TBO", status: "ERROR", count: 0, message: "Invalid TokenId" },

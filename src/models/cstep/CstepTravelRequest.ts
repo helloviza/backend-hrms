@@ -62,10 +62,15 @@ export interface ICstepCabDetails {
  *                   picks pre-filled onto the FLIGHT lines
  *   WITHDRAWN     — the Desk took the options back (status restored)
  *
- * The fare is indicative: it is what the search quoted when sent (or what
- * the Desk typed for a manual option), never a held price.
+ * The fare is the live fare when sent (or what the Desk typed for a manual
+ * option), confirmed only at booking — never a held price.
+ *
+ * source is LIVE (a search result) or MANUAL (added by the Desk). The
+ * supplier never sits on an option (2026-12-21): it is kept in
+ * flightOptionSuppliers, which no query returns unless it asks for it.
+ * TBO / BONTON stay valid only for options stored before that.
  */
-export const CSTEP_FLIGHT_OPTION_SOURCES = ["TBO", "BONTON", "MANUAL"] as const;
+export const CSTEP_FLIGHT_OPTION_SOURCES = ["LIVE", "MANUAL", "TBO", "BONTON"] as const;
 export type CstepFlightOptionSource = (typeof CSTEP_FLIGHT_OPTION_SOURCES)[number];
 export type CstepFlightDirection = "ONWARD" | "RETURN";
 
@@ -87,7 +92,16 @@ export interface ICstepFlightOption {
   fare?: number;
   currency?: string;
   source: CstepFlightOptionSource;
-  fareIndicative: boolean;
+  /** "Live fare · confirmed at booking". */
+  fareLabel?: string;
+  /** Retired 2026-12-21 (was always true); kept readable on older cases. */
+  fareIndicative?: boolean;
+}
+
+/** Which supplier a LIVE option came from — backend records only. */
+export interface ICstepFlightOptionSupplier {
+  optionId: mongoose.Types.ObjectId;
+  supplier: "TBO" | "BONTON";
 }
 
 /** One direction's acknowledged-vs-booked comparison, written at mark-arranged. */
@@ -286,6 +300,8 @@ export interface ICstepTravelRequest extends Document {
   transportRequiredNote?: string;
   cabDetails?: ICstepCabDetails;
   flightOptions?: ICstepFlightOptions;
+  /** select: false — the supplier behind each LIVE option, never sent to a client. */
+  flightOptionSuppliers?: ICstepFlightOptionSupplier[];
   accommodationRequired: boolean; // Tour Proposal: "Accommodation requirement". Event Request: "Travel & accommodation support required" — shared field, different on-screen label.
   accommodationRequiredNote?: string;
 
@@ -468,7 +484,8 @@ const CstepFlightOptionSchema = new Schema<ICstepFlightOption>({
   fare: { type: Number },
   currency: { type: String, trim: true, uppercase: true, default: "INR" },
   source: { type: String, enum: CSTEP_FLIGHT_OPTION_SOURCES, required: true },
-  fareIndicative: { type: Boolean, default: true },
+  fareLabel: { type: String },
+  fareIndicative: { type: Boolean },
 });
 
 const CstepFlightComparisonSchema = new Schema<ICstepFlightBookingComparison>(
@@ -696,6 +713,16 @@ const CstepTravelRequestSchema = new Schema<ICstepTravelRequest>(
     transportRequiredNote: { type: String, trim: true },
     cabDetails: { type: CstepCabDetailsSchema },
     flightOptions: { type: CstepFlightOptionsSchema },
+    flightOptionSuppliers: {
+      type: [
+        new Schema(
+          { optionId: { type: Schema.Types.ObjectId, required: true }, supplier: { type: String, enum: ["TBO", "BONTON"], required: true } },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
+      select: false,
+    },
     accommodationRequired: { type: Boolean, default: false },
     accommodationRequiredNote: { type: String, trim: true },
 

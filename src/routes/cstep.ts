@@ -155,6 +155,8 @@ import {
   pickLine,
   normFlightNo,
   flightSearchDefaults,
+  publicRequest,
+  fareOptionLabels,
 } from "../services/cstepFlightOptions.js";
 import {
   adminPrompted,
@@ -2622,7 +2624,7 @@ router.get("/requests/:id", async (req: any, res: any) => {
 
     res.json({
       ok: true,
-      request: doc.toObject(),
+      request: publicRequest(doc.toObject()),
       canApprove,
       canApproveReport,
       canDecide,
@@ -5354,7 +5356,19 @@ router.post("/requests/:id/flight-options/search", async (req: any, res: any) =>
       date,
       cabinClass: Number(body.cabinClass) || 2,
     });
-    res.json({ ok: true, ...out });
+    // The client never learns which supplier answered (or failed): only how
+    // complete the answer is. The names stay in the server log.
+    const { suppliers, ...pub } = out;
+    const on = suppliers.filter((s) => s.status !== "OFF");
+    res.json({
+      ok: true,
+      ...pub,
+      coverage: {
+        sources: on.length,
+        failed: on.filter((s) => s.status === "ERROR").length,
+        timedOut: on.filter((s) => s.status === "TIMEOUT").length,
+      },
+    });
   } catch (err: any) {
     console.error("[CSTEP flight-options search]", err?.message);
     res.status(500).json({ error: "Flight search failed" });
@@ -5383,10 +5397,12 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
 
     const raw: any[] = Array.isArray(req.body?.options) ? req.body.options : [];
     const options: any[] = [];
+    const suppliers: Array<string | null> = [];
     for (const o of raw) {
       const r = cleanSentOption(o, String(doc._id));
       if ("error" in r) return res.status(400).json({ error: r.error });
       options.push(r.option);
+      suppliers.push(r.supplier);
     }
     const counts = { ONWARD: 0, RETURN: 0 };
     for (const o of options) counts[o.direction as "ONWARD" | "RETURN"]++;
@@ -5410,12 +5426,27 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
       resumeStatus,
       options,
     } as any;
+    // The supplier behind each LIVE option — records only (select: false).
+    const stored: any[] = (doc.flightOptions as any).options;
+    doc.flightOptionSuppliers = stored
+      .map((o: any, i: number) => (suppliers[i] ? { optionId: o._id, supplier: suppliers[i] } : null))
+      .filter(Boolean) as any;
     doc.status = "OPTIONS_SENT";
     await doc.save();
 
+    const labels = fareOptionLabels(options);
     const summary = (["ONWARD", "RETURN"] as const)
       .filter((d) => counts[d])
-      .map((d) => `${d === "ONWARD" ? "Onward" : "Return"}: ${options.filter((o) => o.direction === d).map((o) => `${o.flightNo}${o.source === "MANUAL" ? " (manual)" : ""}`).join(", ")}`)
+      .map((d) => {
+        const picks = options
+          .map((o, i) => ({ o, i }))
+          .filter(({ o }) => o.direction === d)
+          .map(({ o, i }) => {
+            const tags = [labels.get(i)?.toLowerCase(), o.source === "MANUAL" ? "added by Desk" : ""].filter(Boolean);
+            return `${o.flightNo}${tags.length ? ` (${tags.join(", ")})` : ""}`;
+          });
+        return `${d === "ONWARD" ? "Onward" : "Return"}: ${picks.join(", ")}`;
+      })
       .join(" | ");
     const entry = await CstepApproval.create({
       workspaceId: req.workspaceObjectId,
@@ -5425,12 +5456,12 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
       actor: new mongoose.Types.ObjectId(uid),
       action: "SEND_FLIGHT_OPTIONS",
       ...adminOverrideMark(req),
-      comment: `Sent ${options.length} flight option(s) — fares indicative. ${summary}${note ? ` | Note: ${note}` : ""}`,
+      comment: `Sent ${options.length} flight option(s) — live fares, confirmed at booking. ${summary}${note ? ` | Note: ${note}` : ""}`,
       at: new Date().toISOString(),
     });
     await notifyCstep("FLIGHT_OPTIONS_SENT", doc, { logEntryId: entry._id, optionCount: options.length });
 
-    res.json({ ok: true, request: doc.toObject() });
+    res.json({ ok: true, request: publicRequest(doc.toObject()) });
   } catch (err: any) {
     console.error("[CSTEP flight-options send]", err?.message);
     res.status(500).json({ error: err?.message || "Failed to send flight options" });
@@ -5460,7 +5491,7 @@ router.post("/requests/:id/flight-options/withdraw", async (req: any, res: any) 
       comment: "Flight options withdrawn — the Desk books directly",
       at: new Date().toISOString(),
     });
-    res.json({ ok: true, request: doc.toObject() });
+    res.json({ ok: true, request: publicRequest(doc.toObject()) });
   } catch (err: any) {
     console.error("[CSTEP flight-options withdraw]", err?.message);
     res.status(500).json({ error: err?.message || "Failed to withdraw flight options" });
@@ -5520,7 +5551,7 @@ router.post("/requests/:id/flight-options/acknowledge", async (req: any, res: an
       flightLines: [picks.ONWARD, picks.RETURN].filter(Boolean).map(pickLine),
     });
 
-    res.json({ ok: true, request: doc.toObject() });
+    res.json({ ok: true, request: publicRequest(doc.toObject()) });
   } catch (err: any) {
     console.error("[CSTEP flight-options acknowledge]", err?.message);
     res.status(500).json({ error: err?.message || "Failed to acknowledge flight options" });
@@ -5680,7 +5711,7 @@ router.post("/requests/:id/mark-arranged", async (req: any, res: any) => {
     await notifyCstep("ARRANGED", doc, { logEntryId: entry._id });
     await compareAcknowledgedFlights(req, doc);
 
-    res.json({ ok: true, request: doc.toObject() });
+    res.json({ ok: true, request: publicRequest(doc.toObject()) });
   } catch (err: any) {
     console.error("[CSTEP requests mark-arranged]", err?.message);
     res.status(500).json({ error: err?.message || "Failed to mark travel request arranged" });

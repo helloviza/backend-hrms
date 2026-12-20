@@ -148,8 +148,11 @@ const search = (id: string, direction: "ONWARD" | "RETURN", date = direction ===
 const NET: Map<string, number> = new Map(
   ((mockFlightSearch as any).Response.Results as any[])
     .flat()
-    .map((r: any) => [optionFromTboResult(r, "ONWARD", "TBO")!.flightNo, Number(r.Fare.PublishedFare)] as [string, number]),
+    .map((r: any) => [optionFromTboResult(r, "ONWARD")!.flightNo, Number(r.Fare.PublishedFare)] as [string, number]),
 );
+/** CSTEP's mock adds a dearer fare (+₹1,200 net) for the first mock flight — a real search's fare families. */
+const FLEXI_FLIGHT = optionFromTboResult(((mockFlightSearch as any).Response.Results as any[]).flat()[0], "ONWARD")!.flightNo;
+const netsOf = (flightNo: string) => [NET.get(flightNo)!, ...(flightNo === FLEXI_FLIGHT ? [NET.get(flightNo)! + 1200] : [])];
 
 describe("pre-fill — origin and destination from the request", () => {
   it("a request with no From starts at the traveller's base; return is reversed", async () => {
@@ -197,7 +200,10 @@ describe("workspace margin on every fare — displayed = sent = acknowledged = b
     ok(await call("post", ACT.official, `/requests/${id}/start-arranging`));
     const shown = ok(await search(id, "ONWARD")).body.results as any[];
     // Displayed: every result is the margined net, the same rounding SBT uses.
-    for (const o of shown) expect(o.fare).toBe(applyMargin(NET.get(o.flightNo)!, pct));
+    for (const o of shown) expect(netsOf(o.flightNo).map((n) => applyMargin(n, pct))).toContain(o.fare);
+    // The same flight twice, at two margined fares, cheapest first.
+    const fam = shown.filter((o) => o.flightNo === FLEXI_FLIGHT).map((o) => o.fare);
+    expect(fam).toEqual(netsOf(FLEXI_FLIGHT).map((n) => applyMargin(n, pct)));
     const [a, b] = shown;
     ok(await call("post", ACT.official, `/requests/${id}/flight-options`, { options: [a, b] }));
     const stored = (await detail(id)).request.flightOptions.options as any[];

@@ -131,6 +131,9 @@ const detail = async (id: string, as = ACT.official) => ok(await call("get", as,
 const trail = async (id: string, action: string) =>
   col("cstepapprovals").find({ entityId: new mongoose.Types.ObjectId(id), action }).sort({ _id: 1 }).toArray();
 const events = () => notify.mock.calls.map((c: any[]) => c[0]);
+/** A response as text, minus the opaque ref / sig tokens (random base64). */
+const visible = (body: any) => JSON.stringify(body, (k, v) => (k === "ref" || k === "sig" ? undefined : v));
+const SUPPLIER_NAME = /TBO|BONTON|Bonton|supplier/;
 
 /** Approve, open for arranging, search both ways, send 2 + 2 (one manual). */
 async function sent(): Promise<{ id: string; options: any[] }> {
@@ -149,10 +152,14 @@ describe("search (Desk only, TBO_ENV=mock)", () => {
     const r = ok(await search(id, "RETURN"));
     expect(r.body.results.length).toBeGreaterThanOrEqual(4);
     const f = r.body.results[0];
-    expect(f).toMatchObject({ direction: "RETURN", fromCode: "BOM", toCode: "DEL", date: "2027-02-13", source: "TBO" });
+    expect(f).toMatchObject({ direction: "RETURN", fromCode: "BOM", toCode: "DEL", date: "2027-02-13", source: "LIVE" });
     expect(f.flightNo).toBeTruthy();
     expect(f.fare).toBeGreaterThan(0);
     expect(typeof f.sig).toBe("string");
+    expect(typeof f.ref).toBe("string");
+    // Nothing in the answer names a supplier — not the results, not the coverage.
+    expect(visible(r.body)).not.toMatch(SUPPLIER_NAME);
+    expect(r.body.coverage).toEqual({ sources: 1, failed: 0, timedOut: 0 });
     expect((await search(id, "ONWARD", ACT.traveller)).status).toBe(403);
     expect((await search(id, "ONWARD", ACT.stranger)).status).toBe(403);
   });
@@ -165,22 +172,33 @@ describe("search (Desk only, TBO_ENV=mock)", () => {
 });
 
 describe("send", () => {
-  it("2 + 2 options: OPTIONS_SENT, search results keep their supplier, a typed one is MANUAL, every fare indicative", async () => {
+  it("2 + 2 options: OPTIONS_SENT, search results are LIVE (supplier kept server-side only), a typed one is MANUAL, every fare a live fare", async () => {
     const { id, options } = await sent();
     const d = await detail(id);
     expect(d.request.status).toBe("OPTIONS_SENT");
     expect(d.request.flightOptions).toMatchObject({ status: "SENT", round: 1, resumeStatus: "ARRANGING", note: "Fares move fast" });
     expect(options.map((o: any) => [o.direction, o.source])).toEqual([
-      ["ONWARD", "TBO"],
-      ["ONWARD", "TBO"],
-      ["RETURN", "TBO"],
+      ["ONWARD", "LIVE"],
+      ["ONWARD", "LIVE"],
+      ["RETURN", "LIVE"],
       ["RETURN", "MANUAL"],
     ]);
-    expect(options.every((o: any) => o.fareIndicative === true)).toBe(true);
+    expect(options.every((o: any) => o.fareLabel === "Live fare · confirmed at booking" && o.fareIndicative === undefined)).toBe(true);
+    // Neither the Desk's nor the traveller's view names a supplier…
+    expect(visible(d)).not.toMatch(SUPPLIER_NAME);
+    expect(visible(await detail(id, ACT.traveller))).not.toMatch(SUPPLIER_NAME);
+    // …but the case records it, for booking and records, against each LIVE option.
+    const raw: any = await col(mongoose.model("CstepTravelRequest").collection.name).findOne({ _id: new mongoose.Types.ObjectId(id) });
+    expect(raw.flightOptionSuppliers.map((s: any) => s.supplier)).toEqual(["TBO", "TBO", "TBO"]);
+    const liveIds = raw.flightOptions.options.filter((o: any) => o.source === "LIVE").map((o: any) => String(o._id));
+    expect(raw.flightOptionSuppliers.map((s: any) => String(s.optionId))).toEqual(liveIds);
     expect(d.canWithdrawFlightOptions).toBe(true);
     const [e] = await trail(id, "SEND_FLIGHT_OPTIONS");
-    expect(e.comment).toContain("Sent 4 flight option(s) — fares indicative");
-    expect(e.comment).toContain("QP-1402 (manual)");
+    expect(e.comment).toContain("Sent 4 flight option(s) — live fares, confirmed at booking");
+    expect(e.comment).toContain("QP-1402 (added by Desk)");
+    // The mock's first flight comes at two fares — both sent, each labelled.
+    expect(e.comment).toContain("Onward: 6E-2341 (fare option 1), 6E-2341 (fare option 2)");
+    expect(e.comment).not.toMatch(SUPPLIER_NAME);
     expect(events()).toContain("FLIGHT_OPTIONS_SENT");
     // The traveller sees the acknowledge action, the Desk does not.
     expect((await detail(id, ACT.traveller)).canAcknowledgeFlightOptions).toBe(true);
@@ -192,7 +210,7 @@ describe("send", () => {
     const [a, b] = ok(await search(id, "ONWARD")).body.results;
     ok(await call("post", ACT.official, `/requests/${id}/flight-options`, { options: [{ ...a, fare: 1 }, b] }));
     const opts = (await detail(id)).request.flightOptions.options;
-    expect(opts.map((o: any) => o.source)).toEqual(["MANUAL", "TBO"]);
+    expect(opts.map((o: any) => o.source)).toEqual(["MANUAL", "LIVE"]);
   });
 
   it("needs 2 to 4 per direction; only the traveller's Travel Desk (or an Admin) may send", async () => {
@@ -250,7 +268,7 @@ describe("acknowledge", () => {
     const [e] = await trail(id, "ACKNOWLEDGE_FLIGHT_OPTIONS");
     expect(e.stage).toBe("TRAVELLER");
     expect(e.comment).toContain(`Onward: ${pickOn.flightNo}`);
-    expect(e.comment).toContain("Return: QP-1402 Akasa Air on 2027-02-13 19:10→21:20, ₹4,800 (indicative)");
+    expect(e.comment).toContain("Return: QP-1402 Akasa Air on 2027-02-13 19:10→21:20, ₹4,800 (live fare, confirmed at booking)");
     expect(events()).toContain("FLIGHT_OPTIONS_ACKNOWLEDGED");
     // Acknowledging twice is refused.
     expect((await call("post", ACT.traveller, `/requests/${id}/flight-options/acknowledge`, { onwardOptionId: pickOn._id, returnOptionId: pickRet._id })).status).toBe(409);

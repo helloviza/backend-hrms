@@ -13,6 +13,19 @@ import { addPgToSelling, bontonPgByResultIndex } from "./sbtFlightBalancer.js";
 import logger from "../utils/logger.js";
 import { optionFromTboResult, signOption, type FlightDirection, type FlightOptionInput, type SignedFlightOption } from "./cstepFlightOptions.js";
 
+/**
+ * Mock only (TBO_ENV=mock): the bundled mock has one fare per flight; a real
+ * search often returns one flight at several fares (fare families). Add a
+ * second, dearer fare for the first mock flight so a dev / QC run shows it.
+ */
+function withMockFareFamily(list: AnyObj[]): AnyObj[] {
+  if (!list.length) return list;
+  const f = list[0];
+  const up = (n: unknown) => (Number(n) > 0 ? Number(n) + 1200 : n);
+  const flexi = { ...f, ResultIndex: `${f.ResultIndex}-FLEXI`, Fare: { ...f.Fare, BaseFare: up(f.Fare?.BaseFare), PublishedFare: up(f.Fare?.PublishedFare), OfferedFare: up(f.Fare?.OfferedFare), TotalFare: up(f.Fare?.TotalFare) } };
+  return [...list, flexi];
+}
+
 type AnyObj = Record<string, any>;
 
 const SEARCH_TIMEOUT_MS = () => Number(process.env.CSTEP_FLIGHT_SEARCH_TIMEOUT_MS) || 30_000;
@@ -54,8 +67,11 @@ function withTimeout<T>(p: Promise<T>, ms: number, onTimeout?: () => void): Prom
   ]);
 }
 
+// By departure; one flight's several fares together, cheapest first.
 const byDeparture = (a: FlightOptionInput, b: FlightOptionInput) =>
-  `${a.date || ""}${a.depTime || ""}`.localeCompare(`${b.date || ""}${b.depTime || ""}`);
+  `${a.date || ""}${a.depTime || ""}`.localeCompare(`${b.date || ""}${b.depTime || ""}`) ||
+  String(a.flightNo).localeCompare(String(b.flightNo)) ||
+  (a.fare ?? Infinity) - (b.fare ?? Infinity);
 
 /**
  * One direction's search. `req` is the Desk's own request (Bonton scopes its
@@ -71,8 +87,8 @@ export async function searchCstepFlights(req: AnyObj, caseId: string, input: Cst
     const results: SignedFlightOption[] = [];
     for (const { source, list } of raw) {
       for (const r of list.slice(0, RESULTS_CAP)) {
-        const o = optionFromTboResult(r, input.direction, source);
-        if (o) results.push(signOption(o, caseId));
+        const o = optionFromTboResult(r, input.direction);
+        if (o) results.push(signOption(o, caseId, source));
       }
     }
     results.sort(byDeparture);
@@ -91,7 +107,7 @@ export async function searchCstepFlights(req: AnyObj, caseId: string, input: Cst
     // The bundled mock is one fixed route and day; stamp it with the searched
     // ones so a dev / QC run reads like a real search. Mock only. Priced
     // exactly as a live TBO answer is.
-    const net = flatResults((mockFlightSearch as AnyObj)?.Response?.Results).map((r) => mockOnRoute(r, input));
+    const net = withMockFareFamily(flatResults((mockFlightSearch as AnyObj)?.Response?.Results).map((r) => mockOnRoute(r, input)));
     const list = flatResults(sellingFlightResults(net, margins));
     return finish([{ source: "TBO", list }], [{ source: "TBO", status: "OK", count: list.length }, { source: "BONTON", status: "OFF", count: 0 }]);
   }

@@ -12,20 +12,32 @@
 //                        trimmed to what an option needs. The live SBT search
 //                        route is not touched: this calls the same services.
 //   signOption /         every search result carries an HMAC of its fields,
-//   verifyOption         so a sent option keeps source TBO/BONTON only when
-//                        it is exactly what the search returned; anything
-//                        else is stored as MANUAL.
+//   verifyOption         so a sent option stays LIVE only when it is exactly
+//                        what the search returned; anything else is stored
+//                        as MANUAL ("Added by Desk").
+//
+// The supplier (TBO / Bonton) never reaches a client (2026-12-21): an option
+// says only LIVE or MANUAL. The search result carries the supplier sealed
+// (AES-256-GCM, `ref`) so a sent option can be traced back to it; the case
+// keeps it in flightOptionSuppliers (select: false), for booking and records.
 //   compareBooking       acknowledged option vs the booked FLIGHT line.
 //
-// Nothing here books, holds or quotes a fare for booking: a search fare is
-// indicative — live fares move before the Desk books.
+// Nothing here books or holds a fare: a search fare is the live fare when
+// searched, confirmed only at booking (LIVE_FARE_WORDING).
 import crypto from "crypto";
 import { env } from "../config/env.js";
 
 type AnyObj = Record<string, any>;
 
 export type FlightDirection = "ONWARD" | "RETURN";
-export type FlightOptionSource = "TBO" | "BONTON" | "MANUAL";
+/** What a client sees: a search fare (LIVE) or one the Desk typed (MANUAL). */
+export type FlightOptionSource = "LIVE" | "MANUAL";
+/** Backend only — never sent to a client. */
+export type FlightSupplier = "TBO" | "BONTON";
+const SUPPLIERS: readonly FlightSupplier[] = ["TBO", "BONTON"];
+
+/** The one wording for an option's fare, everywhere it is shown or stored. */
+export const LIVE_FARE_WORDING = "Live fare · confirmed at booking";
 
 /** One flight as the Desk sees it in search results and as it is stored on the case. */
 export interface FlightOptionInput {
@@ -48,7 +60,9 @@ export interface FlightOptionInput {
 }
 
 export interface SignedFlightOption extends FlightOptionInput {
-  /** HMAC over the option's fields — proof it came from this search. */
+  /** The supplier, sealed — opaque to the client. */
+  ref: string;
+  /** HMAC over the option's fields and its supplier — proof it came from this search. */
   sig: string;
 }
 
@@ -70,7 +84,7 @@ export function normFlightNo(s: unknown): string {
 }
 
 /** A TBO-shaped one-way result → the option fields (null if it has no segments). */
-export function optionFromTboResult(r: AnyObj, direction: FlightDirection, source: "TBO" | "BONTON"): FlightOptionInput | null {
+export function optionFromTboResult(r: AnyObj, direction: FlightDirection): FlightOptionInput | null {
   const segs: AnyObj[] = Array.isArray(r?.Segments)
     ? (r.Segments as any[]).flatMap((x: any) => (Array.isArray(x) ? x : [x])).filter(Boolean)
     : [];
@@ -104,7 +118,7 @@ export function optionFromTboResult(r: AnyObj, direction: FlightDirection, sourc
     durationMin: Number.isFinite(depMs) && Number.isFinite(arrMs) && arrMs > depMs ? Math.round((arrMs - depMs) / 60000) : undefined,
     fare: Number.isFinite(fare) && fare > 0 ? Math.round(fare) : undefined,
     currency: String(r?.Fare?.Currency || "INR").toUpperCase(),
-    source,
+    source: "LIVE",
   };
   return opt.flightNo ? opt : null;
 }
@@ -121,19 +135,46 @@ function canonical(o: AnyObj): string {
 }
 
 const secret = () => `cstep-flight-options:${env.JWT_SECRET}`;
+const sealKey = () => crypto.createHash("sha256").update(`cstep-flight-supplier:${env.JWT_SECRET}`).digest();
 
-/** Signed per case, so a result can't be replayed onto another case. */
-export function signOption(o: FlightOptionInput, caseId: string): SignedFlightOption {
-  const sig = crypto.createHmac("sha256", secret()).update(`${caseId}|${canonical(o)}`).digest("hex").slice(0, 32);
-  return { ...o, sig };
+/** The supplier, encrypted with a fresh IV — two results from one supplier look unrelated. */
+export function sealSupplier(s: FlightSupplier): string {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv("aes-256-gcm", sealKey(), iv);
+  const ct = Buffer.concat([c.update(s, "utf8"), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]).toString("base64url");
 }
 
-export function verifyOption(o: AnyObj, caseId: string): boolean {
-  if (!o || typeof o.sig !== "string" || (o.source !== "TBO" && o.source !== "BONTON")) return false;
-  const want = signOption(o as FlightOptionInput, caseId).sig;
-  const a = Buffer.from(want);
+/** The sealed supplier back, or null if the ref was not sealed here. */
+export function unsealSupplier(ref: unknown): FlightSupplier | null {
+  try {
+    const buf = Buffer.from(String(ref || ""), "base64url");
+    if (buf.length < 29) return null;
+    const d = crypto.createDecipheriv("aes-256-gcm", sealKey(), buf.subarray(0, 12));
+    d.setAuthTag(buf.subarray(12, 28));
+    const s = Buffer.concat([d.update(buf.subarray(28)), d.final()]).toString("utf8");
+    return (SUPPLIERS as readonly string[]).includes(s) ? (s as FlightSupplier) : null;
+  } catch {
+    return null;
+  }
+}
+
+const mac = (o: AnyObj, caseId: string, supplier: string) =>
+  crypto.createHmac("sha256", secret()).update(`${caseId}|${canonical(o)}|${supplier}`).digest("hex").slice(0, 32);
+
+/** Signed per case, so a result can't be replayed onto another case. */
+export function signOption(o: FlightOptionInput, caseId: string, supplier: FlightSupplier): SignedFlightOption {
+  return { ...o, ref: sealSupplier(supplier), sig: mac(o, caseId, supplier) };
+}
+
+/** The supplier of an untouched search result, or null (edited / typed / forged). */
+export function verifyOption(o: AnyObj, caseId: string): FlightSupplier | null {
+  if (!o || typeof o.sig !== "string" || o.source !== "LIVE") return null;
+  const supplier = unsealSupplier(o.ref);
+  if (!supplier) return null;
+  const a = Buffer.from(mac(o, caseId, supplier));
   const b = Buffer.from(o.sig);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  return a.length === b.length && crypto.timingSafeEqual(a, b) ? supplier : null;
 }
 
 /* ── manual options ──────────────────────────────────────────────────── */
@@ -141,7 +182,11 @@ export function verifyOption(o: AnyObj, caseId: string): boolean {
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** Clean one option the Desk sent. Returns the stored shape, or an error. */
-export function cleanSentOption(o: AnyObj, caseId: string): { ok: true; option: FlightOptionInput & { fareIndicative: true } } | { ok: false; error: string } {
+export type StoredFlightOption = FlightOptionInput & { fareLabel: string };
+export function cleanSentOption(
+  o: AnyObj,
+  caseId: string,
+): { ok: true; option: StoredFlightOption; supplier: FlightSupplier | null } | { ok: false; error: string } {
   const direction = o?.direction === "RETURN" ? "RETURN" : o?.direction === "ONWARD" ? "ONWARD" : null;
   if (!direction) return { ok: false, error: "Each option needs a direction (ONWARD or RETURN)" };
   const str = (v: unknown, max = 80) => (typeof v === "string" ? v.trim().slice(0, max) : "") || undefined;
@@ -155,8 +200,9 @@ export function cleanSentOption(o: AnyObj, caseId: string): { ok: true; option: 
   }
   const fare = o?.fare === undefined || o?.fare === null || o?.fare === "" ? undefined : Number(o.fare);
   if (fare !== undefined && (!Number.isFinite(fare) || fare < 0)) return { ok: false, error: `Flight ${flightNo}: the fare must be a positive number` };
-  const fromSearch = verifyOption(o, caseId);
-  const option: FlightOptionInput & { fareIndicative: true } = {
+  const supplier = verifyOption(o, caseId);
+  const fromSearch = !!supplier;
+  const option: StoredFlightOption = {
     direction,
     airline: str(o?.airline),
     airlineCode: str(o?.airlineCode, 3)?.toUpperCase(),
@@ -172,12 +218,12 @@ export function cleanSentOption(o: AnyObj, caseId: string): { ok: true; option: 
     durationMin: fromSearch && Number.isFinite(Number(o?.durationMin)) ? Number(o.durationMin) : undefined,
     fare: fare === undefined ? undefined : Math.round(fare),
     currency: (str(o?.currency, 3) || "INR").toUpperCase(),
-    // A search result keeps its supplier only if it is untouched; an edited
-    // or hand-typed flight is the Desk's own entry.
-    source: fromSearch ? (o.source as "TBO" | "BONTON") : "MANUAL",
-    fareIndicative: true,
+    // A search result stays LIVE only if it is untouched; an edited or
+    // hand-typed flight is the Desk's own entry.
+    source: fromSearch ? "LIVE" : "MANUAL",
+    fareLabel: LIVE_FARE_WORDING,
   };
-  return { ok: true, option };
+  return { ok: true, option, supplier };
 }
 
 /* ── acknowledged vs booked ──────────────────────────────────────────── */
@@ -239,7 +285,52 @@ export function comparisonLine(c: BookingComparison): string {
 export function pickLine(o: AnyObj): string {
   const dir = o.direction === "RETURN" ? "Return" : "Onward";
   const times = o.depTime ? ` ${o.depTime}${o.arrTime ? `→${o.arrTime}` : ""}` : "";
-  return `${dir}: ${o.flightNo}${o.airline ? ` ${o.airline}` : ""}${o.date ? ` on ${o.date}` : ""}${times}${o.fare ? `, ${inr(o.fare)} (indicative)` : ""}`;
+  return `${dir}: ${o.flightNo}${o.airline ? ` ${o.airline}` : ""}${o.date ? ` on ${o.date}` : ""}${times}${o.fare ? `, ${inr(o.fare)} (live fare, confirmed at booking)` : ""}`;
+}
+
+/* ── what a client gets ──────────────────────────────────────────────── */
+
+/**
+ * The case's flight options as any client sees them: LIVE / MANUAL only —
+ * cases sent before 2026-12-21 stored the supplier in `source` — and the
+ * fare wording, never the retired "indicative" flag.
+ */
+export function publicFlightOptions(fo: AnyObj | null | undefined): AnyObj | null | undefined {
+  if (!fo || !Array.isArray(fo.options)) return fo;
+  return {
+    ...fo,
+    options: fo.options.map((o: AnyObj) => {
+      const { fareIndicative: _drop, ...rest } = o || {};
+      return { ...rest, source: rest.source === "MANUAL" ? "MANUAL" : "LIVE", fareLabel: LIVE_FARE_WORDING };
+    }),
+  };
+}
+
+/** A request object for a client: options neutral, the supplier record removed. */
+export function publicRequest<T extends AnyObj>(r: T): T {
+  if (!r) return r;
+  const { flightOptionSuppliers: _hidden, ...rest } = r as AnyObj;
+  return (rest.flightOptions ? { ...rest, flightOptions: publicFlightOptions(rest.flightOptions) } : rest) as T;
+}
+
+/**
+ * Same flight (number, day, times) at several fares → "Fare option 1", "2"…
+ * by price, so they read as fare choices, not duplicates. Keys are list
+ * positions; a flight with one fare gets no label.
+ */
+export function fareOptionLabels(list: AnyObj[]): Map<number, string> {
+  const groups = new Map<string, number[]>();
+  list.forEach((o, i) => {
+    const k = [o?.direction, normFlightNo(o?.flightNo), o?.date, o?.depTime, o?.arrTime].join("|");
+    groups.set(k, [...(groups.get(k) || []), i]);
+  });
+  const out = new Map<number, string>();
+  for (const idx of groups.values()) {
+    if (idx.length < 2) continue;
+    [...idx].sort((a, b) => (Number(list[a]?.fare) || Infinity) - (Number(list[b]?.fare) || Infinity) || a - b)
+      .forEach((i, n) => out.set(i, `Fare option ${n + 1}`));
+  }
+  return out;
 }
 
 /* ── search pre-fill ──────────────────────────────────────────────────── */

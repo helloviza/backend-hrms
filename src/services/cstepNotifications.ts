@@ -306,7 +306,7 @@ function copyFor(event: CstepNotifyEvent, who: string, kind: string, claim: bool
         ? { subject: `Your ${lower} is settled`, badge: "Settled", tone: "green", headline: `Your ${lower} is settled`, instruction: "Nothing is due either way on this claim, so it is closed." }
         : { subject: "Your claim is settled", badge: "Settled", tone: "green", headline: "Your claim is settled", instruction: "Nothing is owed on this trip, so it is closed." };
     case "FLIGHT_OPTIONS_SENT":
-      return { subject: "Flight options to choose from", badge: "Your pick needed", tone: "orange", headline: "The Travel Desk has sent you flight options", instruction: `Open your request, pick one flight for each direction and acknowledge it. ${ctx.optionCount ? `${ctx.optionCount} options are waiting. ` : ""}Fares are indicative — live fares can change before booking.` };
+      return { subject: "Flight options to choose from", badge: "Your pick needed", tone: "orange", headline: "The Travel Desk has sent you flight options", instruction: `Open your request, pick one flight for each direction and acknowledge it. ${ctx.optionCount ? `${ctx.optionCount} options are waiting. ` : ""}Fares are live and confirmed at booking.` };
     case "FLIGHT_OPTIONS_ACKNOWLEDGED":
       return { subject: `Flight choice acknowledged — ${who}`, badge: "Ready to book", tone: "green", headline: `${who} has picked their flights`, instruction: "The picks are pre-filled on the flight lines. Book them, or book an alternative and record it.", note: (ctx.flightLines || []).join("\n"), noteLabel: "Picked" };
     case "FLIGHT_BOOKING_DEVIATION":
