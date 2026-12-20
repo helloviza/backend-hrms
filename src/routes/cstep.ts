@@ -154,6 +154,7 @@ import {
   comparisonLine,
   pickLine,
   normFlightNo,
+  flightSearchDefaults,
 } from "../services/cstepFlightOptions.js";
 import {
   adminPrompted,
@@ -2584,6 +2585,13 @@ router.get("/requests/:id", async (req: any, res: any) => {
       !isClaim && deskAuthority && (doc.status === "APPROVED" || doc.status === "ARRANGING" || doc.status === "OPTIONS_SENT") && !flightBooked;
     const canWithdrawFlightOptions = !isClaim && deskAuthority && doc.status === "OPTIONS_SENT";
     const canAcknowledgeFlightOptions = doc.status === "OPTIONS_SENT" && (await callerIsRequestTraveller(req, doc));
+    // The Desk's search pre-fill: the request's route, its start defaulting
+    // to the traveller's base (workLocation) when the request has no From.
+    let flightSearch: ReturnType<typeof flightSearchDefaults> | undefined;
+    if (canSendFlightOptions) {
+      const tp: any = await TravellerProfile.findOne({ _id: doc.travelerProfileId, workspaceId: req.workspaceObjectId }).select("workLocation").lean();
+      flightSearch = flightSearchDefaults(doc, tp?.workLocation);
+    }
 
     const changeRequests = isClaim
       ? []
@@ -2644,6 +2652,7 @@ router.get("/requests/:id", async (req: any, res: any) => {
       canRequestChange,
       canHandleChanges,
       canSendFlightOptions,
+      ...(flightSearch ? { flightSearchDefaults: flightSearch } : {}),
       canWithdrawFlightOptions,
       canAcknowledgeFlightOptions,
       claimAttachments,
@@ -5329,6 +5338,11 @@ router.post("/requests/:id/flight-options/search", async (req: any, res: any) =>
     }
     if (origin === destination) return res.status(400).json({ error: "From and to must be different airports" });
     if (!isValidDateStr(date)) return res.status(400).json({ error: "Enter the travel date" });
+    // Suppliers refuse a past day (TBO: "Departure Date can not less than
+    // today date") — say so plainly instead of a failed search.
+    if (date < todayIST()) {
+      return res.status(400).json({ error: `${date} has already passed — search from today (${todayIST()}) on`, code: "PAST_DATE" });
+    }
     if (!flightSearchAllowed(ownerId(req))) {
       return res.status(429).json({ error: "Too many flight searches — wait a few minutes and try again" });
     }

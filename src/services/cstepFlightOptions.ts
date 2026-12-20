@@ -241,3 +241,60 @@ export function pickLine(o: AnyObj): string {
   const times = o.depTime ? ` ${o.depTime}${o.arrTime ? `→${o.arrTime}` : ""}` : "";
   return `${dir}: ${o.flightNo}${o.airline ? ` ${o.airline}` : ""}${o.date ? ` on ${o.date}` : ""}${times}${o.fare ? `, ${inr(o.fare)} (indicative)` : ""}`;
 }
+
+/* ── search pre-fill ──────────────────────────────────────────────────── */
+
+export interface FlightSearchLeg {
+  fromCity?: string;
+  toCity?: string;
+  date?: string;
+}
+export interface FlightSearchDefaults {
+  onward: FlightSearchLeg;
+  return: FlightSearchLeg | null;
+  /** Where the trip's start (onward From / return To) came from. */
+  originSource: "REQUEST" | "TRAVELLER_BASE" | "NONE";
+}
+
+const txt = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const samePlace = (a?: string, b?: string) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * The Desk's search, pre-filled from the request (2026-12-21 fix). The form
+ * never requires a station's "From", so the trip's start is the request's
+ * own first From when filled, else the traveller's base
+ * (TravellerProfile.workLocation — the same "traveller location" Tally
+ * uses), else blank for the Desk to pick. Onward = start → first stop;
+ * return = last destination → start (a last row that already comes home is
+ * itself the return), on the request's return date — the same reading as
+ * the seeded arrangement lines (requestTripHops). An international request
+ * names countries, not cities: the start is filled, the rest is the Desk's.
+ */
+export function flightSearchDefaults(doc: AnyObj, travellerBase?: string): FlightSearchDefaults {
+  const base = txt(travellerBase);
+  const departureDate = txt(doc?.departureDate);
+  const returnDate = txt(doc?.returnDate);
+  const stations = (Array.isArray(doc?.stations) ? doc.stations : [])
+    .map((s: AnyObj) => ({ from: txt(s?.from), to: txt(s?.to) }))
+    .filter((s: { from?: string; to?: string }) => s.from || s.to);
+
+  if (doc?.type !== "INTERNATIONAL" && stations.length) {
+    const own = stations[0].from;
+    const home = own || base;
+    const originSource = own ? "REQUEST" : base ? "TRAVELLER_BASE" : "NONE";
+    const last = stations[stations.length - 1];
+    const endsHome = stations.length > 1 && samePlace(last.to, home);
+    const firstStop = stations[0].to;
+    const ret: FlightSearchLeg | null = returnDate
+      ? endsHome
+        ? { fromCity: last.from || stations[stations.length - 2]?.to, toCity: last.to, date: returnDate }
+        : { fromCity: last.to || last.from, toCity: home, date: returnDate }
+      : null;
+    return { onward: { fromCity: home, toCity: firstStop, date: departureDate }, return: ret, originSource };
+  }
+  return {
+    onward: { fromCity: base, date: departureDate },
+    return: returnDate ? { toCity: base, date: returnDate } : null,
+    originSource: base ? "TRAVELLER_BASE" : "NONE",
+  };
+}

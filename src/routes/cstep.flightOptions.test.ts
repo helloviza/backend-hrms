@@ -105,8 +105,8 @@ beforeEach(() => notify.mockClear());
 const TRIP = {
   type: "DOMESTIC",
   purpose: "Flight options QC",
-  departureDate: "2026-12-10",
-  returnDate: "2026-12-13",
+  departureDate: "2027-02-10",
+  returnDate: "2027-02-13",
   stations: [{ from: "Delhi", to: "Mumbai" }],
   modesRequested: ["AIR"],
   transportRequired: false,
@@ -125,7 +125,7 @@ const search = (id: string, direction: "ONWARD" | "RETURN", as = ACT.official) =
     direction,
     origin: direction === "ONWARD" ? "DEL" : "BOM",
     destination: direction === "ONWARD" ? "BOM" : "DEL",
-    date: direction === "ONWARD" ? "2026-12-10" : "2026-12-13",
+    date: direction === "ONWARD" ? "2027-02-10" : "2027-02-13",
   });
 const detail = async (id: string, as = ACT.official) => ok(await call("get", as, `/requests/${id}`)).body;
 const trail = async (id: string, action: string) =>
@@ -138,7 +138,7 @@ async function sent(): Promise<{ id: string; options: any[] }> {
   ok(await call("post", ACT.official, `/requests/${id}/start-arranging`));
   const onward = ok(await search(id, "ONWARD")).body.results;
   const ret = ok(await search(id, "RETURN")).body.results;
-  const manual = { direction: "RETURN", airline: "Akasa Air", flightNo: "QP-1402", date: "2026-12-13", depTime: "19:10", arrTime: "21:20", fare: 4800 };
+  const manual = { direction: "RETURN", airline: "Akasa Air", flightNo: "QP-1402", date: "2027-02-13", depTime: "19:10", arrTime: "21:20", fare: 4800 };
   ok(await call("post", ACT.official, `/requests/${id}/flight-options`, { options: [onward[0], onward[1], ret[2], manual], note: "Fares move fast" }));
   return { id, options: (await detail(id)).request.flightOptions.options };
 }
@@ -149,7 +149,7 @@ describe("search (Desk only, TBO_ENV=mock)", () => {
     const r = ok(await search(id, "RETURN"));
     expect(r.body.results.length).toBeGreaterThanOrEqual(4);
     const f = r.body.results[0];
-    expect(f).toMatchObject({ direction: "RETURN", fromCode: "BOM", toCode: "DEL", date: "2026-12-13", source: "TBO" });
+    expect(f).toMatchObject({ direction: "RETURN", fromCode: "BOM", toCode: "DEL", date: "2027-02-13", source: "TBO" });
     expect(f.flightNo).toBeTruthy();
     expect(f.fare).toBeGreaterThan(0);
     expect(typeof f.sig).toBe("string");
@@ -159,7 +159,7 @@ describe("search (Desk only, TBO_ENV=mock)", () => {
 
   it("refuses a missing airport code or date", async () => {
     const id = await approved();
-    expect((await call("post", ACT.official, `/requests/${id}/flight-options/search`, { direction: "ONWARD", origin: "Delhi", destination: "BOM", date: "2026-12-10" })).status).toBe(400);
+    expect((await call("post", ACT.official, `/requests/${id}/flight-options/search`, { direction: "ONWARD", origin: "Delhi", destination: "BOM", date: "2027-02-10" })).status).toBe(400);
     expect((await call("post", ACT.official, `/requests/${id}/flight-options/search`, { direction: "ONWARD", origin: "DEL", destination: "BOM", date: "" })).status).toBe(400);
   });
 });
@@ -243,14 +243,14 @@ describe("acknowledge", () => {
     const on = flights.find((a: any) => a.direction === "ONWARD");
     const back = flights.find((a: any) => a.direction === "RETURN");
     expect(on).toMatchObject({ flightNo: pickOn.flightNo, amount: pickOn.fare, amountInr: pickOn.fare, travelTime: pickOn.depTime, status: "PENDING" });
-    expect(back).toMatchObject({ flightNo: "QP-1402", amount: 4800, travelTime: "19:10", travelDate: "2026-12-13", details: "Akasa Air QP-1402 19:10–21:20" });
+    expect(back).toMatchObject({ flightNo: "QP-1402", amount: 4800, travelTime: "19:10", travelDate: "2027-02-13", details: "Akasa Air QP-1402 19:10–21:20" });
     // The seeded lines keep their city names; the pick does not overwrite them with codes.
     expect(on).toMatchObject({ fromLocation: "Delhi", toLocation: "Mumbai" });
     expect(back).toMatchObject({ fromLocation: "Mumbai", toLocation: "Delhi" });
     const [e] = await trail(id, "ACKNOWLEDGE_FLIGHT_OPTIONS");
     expect(e.stage).toBe("TRAVELLER");
     expect(e.comment).toContain(`Onward: ${pickOn.flightNo}`);
-    expect(e.comment).toContain("Return: QP-1402 Akasa Air on 2026-12-13 19:10→21:20, ₹4,800 (indicative)");
+    expect(e.comment).toContain("Return: QP-1402 Akasa Air on 2027-02-13 19:10→21:20, ₹4,800 (indicative)");
     expect(events()).toContain("FLIGHT_OPTIONS_ACKNOWLEDGED");
     // Acknowledging twice is refused.
     expect((await call("post", ACT.traveller, `/requests/${id}/flight-options/acknowledge`, { onwardOptionId: pickOn._id, returnOptionId: pickRet._id })).status).toBe(409);
