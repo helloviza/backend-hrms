@@ -17,6 +17,7 @@ import { TBOCity, TBOHotelMaster, normalizeSearch } from "../jobs/static-data-re
 import { resolveMargin } from "./sbtMargin.js";
 import { applyMarginWithFloor, hotelMarginBase } from "../utils/margin.js";
 import logger from "../utils/logger.js";
+import { photoTokenFor } from "./cstepHotelPhotos.js";
 import {
   compactTiers,
   hotelOptionFromRoom,
@@ -46,6 +47,8 @@ export interface CstepHotelResult {
   area?: string;
   city: string;
   starRating?: number;
+  /** Opaque photo token (services/cstepHotelPhotos.ts) — never the supplier's code or URLs. */
+  photo?: string;
   /** Cheapest first. */
   rates: SignedHotelOption[];
 }
@@ -123,6 +126,7 @@ export function shapeHotelResults(hotels: AnyObj[], caseId: string, stay: CstepH
       ...(first.area ? { area: first.area } : {}),
       city: first.city,
       ...(first.starRating ? { starRating: first.starRating } : {}),
+      ...(code && photoTokenFor(code) ? { photo: photoTokenFor(code) } : {}),
       rates: rates.slice(0, RATES_PER_HOTEL),
     });
   }

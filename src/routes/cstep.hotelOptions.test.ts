@@ -191,6 +191,14 @@ describe("hotel search (Desk only, TBO_ENV=mock)", () => {
       expect("freeCancelUntil" in x).toBe(false);
     }
     expect(visible(r.body)).not.toMatch(SUPPLIER_NAME);
+    // Photos (2026-12-22): an opaque token per hotel — never the supplier's code or a photo URL.
+    const { hotelCodeOfToken } = await import("../services/cstepHotelPhotos.js");
+    for (const h of r.body.hotels) {
+      expect(typeof h.photo).toBe("string");
+      expect(hotelCodeOfToken(h.photo)).toMatch(/^MOCKH\d$/);
+    }
+    expect(new Set(r.body.hotels.map((h: any) => h.photo)).size).toBe(3);
+    expect(JSON.stringify(r.body)).not.toMatch(/MOCKH\d|https?:\/\/[^"]*\.(jpe?g|png|webp)/i);
   });
 
   it("refuses the traveller, a past check-in, a reversed stay", async () => {
@@ -236,6 +244,10 @@ describe("send — flights and a hotel in one proposal", () => {
     expect(hotels.every((o: any) => o.fareRules?.status === "OK" && o.fareRules.wording === "Cancellation policy as of search · confirmed at booking")).toBe(true);
     expect(hotels[1].freeCancelUntil).toBe("2027-02-06");
     expect(hotels[0].freeCancelUntil).toBeUndefined();
+    // Each LIVE rate carries the hotel's photo token, set by the server from the sealed ref.
+    const { hotelCodeOfToken } = await import("../services/cstepHotelPhotos.js");
+    expect(hotels.every((o: any) => typeof o.photo === "string" && hotelCodeOfToken(o.photo) === hotelCodeOfToken(hotels[0].photo))).toBe(true);
+    expect(JSON.stringify(await detail(id, ACT.traveller))).not.toMatch(/MOCKH\d/);
     expect(visible(d)).not.toMatch(SUPPLIER_NAME);
     expect(visible(await detail(id, ACT.traveller))).not.toMatch(SUPPLIER_NAME);
     const raw: any = await col(mongoose.model("CstepTravelRequest").collection.name).findOne({ _id: new mongoose.Types.ObjectId(id) });
@@ -257,11 +269,13 @@ describe("send — flights and a hotel in one proposal", () => {
     expect((await call("post", ACT.official, `/requests/${id}/flight-options`, { options: [g.rates[0], other.rates[0]] })).body.error).toMatch(/One hotel per stay/);
     const five = [...g.rates, { ...g.rates[0], fare: 1 }, { ...g.rates[1], fare: 2 }];
     expect((await call("post", ACT.official, `/requests/${id}/flight-options`, { options: five })).body.error).toMatch(/1 to 4 rates/);
-    const manual = { kind: "HOTEL", hotelName: "Sea Breeze Inn", area: "Juhu", city: "Mumbai", starRating: 3, roomType: "Twin Room", board: "Breakfast", refundable: true, checkIn: "2027-02-10", checkOut: "2027-02-13", fare: 9000 };
+    // A client-supplied photo token is never trusted: a typed hotel has no photos.
+    const manual = { kind: "HOTEL", hotelName: "Sea Breeze Inn", area: "Juhu", city: "Mumbai", starRating: 3, roomType: "Twin Room", board: "Breakfast", refundable: true, checkIn: "2027-02-10", checkOut: "2027-02-13", fare: 9000, photo: g.photo };
     ok(await call("post", ACT.official, `/requests/${id}/flight-options`, { options: [manual] }));
     const d = await detail(id);
     expect(d.request.status).toBe("OPTIONS_SENT");
     expect(d.request.flightOptions.options[0]).toMatchObject({ kind: "HOTEL", source: "MANUAL", nights: 3, fare: 9000, farePerNight: 3000, hotelName: "Sea Breeze Inn" });
+    expect(d.request.flightOptions.options[0].photo).toBeUndefined();
     // The typed rate's policy: the Desk confirms it at booking.
     const r = ok(await call("get", ACT.traveller, `/requests/${id}/flight-options/${d.request.flightOptions.options[0]._id}/rules`)).body.rules;
     expect(r).toMatchObject({ status: "UNAVAILABLE" });

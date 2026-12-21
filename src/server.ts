@@ -796,6 +796,11 @@ app.use("/api/expense-advances", requireAuth, requireWorkspace, attachExpenseGra
 import expenseActivityRouter from "./routes/expenseActivity.js";
 app.use("/api/expense-activity", requireAuth, requireWorkspace, attachExpenseGrant, requireFeature("expensesEnabled"), expenseActivityRouter);
 
+// CSTEP hotel-option photos — PUBLIC (an <img> can't send the Bearer token),
+// by opaque token only; mounted before every authed /api/cstep router.
+import cstepHotelPhotosRouter from "./routes/cstep.hotelPhotos.js";
+app.use("/api/cstep/hotel-photos", cstepHotelPhotosRouter);
+
 // CSTEP Travel & Claim Portal (Phase 3) — pre-trip travel request form.
 // Tenant-scoped via req.workspaceObjectId in-router; owner-only mutations.
 import cstepRouter from "./routes/cstep.js";

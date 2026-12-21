@@ -113,6 +113,7 @@ export interface ICstepFlightOption {
   stayKey?: string; // "<city>|<check-in>|<check-out>"
   hotelName?: string;
   hotelKey?: string; // opaque per hotel (LIVE only) — never the supplier's code
+  photo?: string; // opaque photo token (LIVE only; 2026-12-22) — services/cstepHotelPhotos.ts
   area?: string;
   city?: string;
   starRating?: number;
@@ -567,6 +568,7 @@ const CstepFlightOptionSchema = new Schema<ICstepFlightOption>({
   stayKey: { type: String, required: isHotelOption },
   hotelName: { type: String, trim: true, required: isHotelOption },
   hotelKey: { type: String },
+  photo: { type: String },
   area: { type: String, trim: true },
   city: { type: String, trim: true },
   starRating: { type: Number },

@@ -183,6 +183,7 @@ import {
   HOTEL_RATES_MIN,
   HOTEL_STAYS_MAX,
 } from "../services/cstepHotelOptions.js";
+import { photoTokenFor } from "../services/cstepHotelPhotos.js";
 import {
   adminPrompted,
   CSTEP_HARD_COPY_STATUSES,
@@ -5514,6 +5515,13 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
     for (const o of raw) {
       const r = isHotel(o) ? cleanSentHotelOption(o, String(doc._id)) : cleanSentOption(o, String(doc._id));
       if ("error" in r) return res.status(400).json({ error: r.error });
+      // A search hotel's photos, by opaque token — set here from the verified
+      // sealed ref, never taken from the client. A typed hotel has none.
+      if (isHotel(r.option) && r.ref) {
+        const hc = unsealHotelRef(r.ref)?.hotelCode;
+        const photo = hc ? photoTokenFor(hc) : undefined;
+        if (photo) (r.option as any).photo = photo;
+      }
       options.push(r.option);
       suppliers.push(r.supplier);
       refs.push(r.ref);
