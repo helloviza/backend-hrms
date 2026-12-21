@@ -232,7 +232,11 @@ describe("send", () => {
     const r = ok(await search(id, "ONWARD")).body.results;
     const res = await call("post", ACT.official, `/requests/${id}/flight-options`, { options: r.slice(0, 2) });
     expect(res.status).toBe(409);
-    expect((await detail(id)).canSendFlightOptions).toBe(false);
+    // Hotel options (2026-12-21) may still go out — the card stays for them,
+    // flights are closed.
+    const d = await detail(id);
+    expect(d.travelOptionKinds).toEqual({ flight: false, hotel: true });
+    expect(d.canSendFlightOptions).toBe(true);
   });
 });
 
@@ -538,5 +542,10 @@ describe("compareBooking", () => {
   it("a cheaper booking deviates on fare but is never material", () => {
     const c = compareBooking({ direction: "ONWARD", flightNo: "AI-864", fare: 6300 }, { _id: "x", flightNo: "AI-864", amount: 5100 });
     expect(c).toMatchObject({ fareDeviates: true, material: false });
+  });
+  it("exactly 10% higher is material (12000 × 1.1 is 13200.000000000002 in floating point); a rupee under is not", () => {
+    const ack = { direction: "ONWARD", flightNo: "AI-864", fare: 12000 };
+    expect(compareBooking(ack, { _id: "x", flightNo: "AI-864", amount: 13200 })).toMatchObject({ flightDeviates: false, fareDeviates: true, material: true });
+    expect(compareBooking(ack, { _id: "x", flightNo: "AI-864", amount: 13199 })).toMatchObject({ flightDeviates: false, fareDeviates: true, material: false });
   });
 });

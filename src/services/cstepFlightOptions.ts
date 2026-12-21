@@ -47,6 +47,10 @@ const SUPPLIERS: readonly FlightSupplier[] = ["TBO", "BONTON"];
 export const LIVE_FARE_WORDING = "Live fare · confirmed at booking";
 /** The same for a fare's cancellation / change rules. */
 export const FARE_RULES_WORDING = "Fare rules as of search · confirmed at booking";
+/** The same for a hotel rate's cancellation policy (cstepHotelOptions.ts). */
+export const HOTEL_RULES_WORDING = "Cancellation policy as of search · confirmed at booking";
+/** A hotel the Desk typed in was never searched: its terms are as the Desk entered them. */
+export const MANUAL_HOTEL_RULES_WORDING = "Cancellation policy as entered by the Desk · confirmed at booking";
 
 /** One cancellation / change band, as shown: "4 hours to 3 days before departure" · "₹3,500". */
 export interface FareRuleRow {
@@ -405,7 +409,10 @@ export function compareBooking(ack: AnyObj, line: AnyObj | undefined): BookingCo
   const bookedFlightNo = line?.flightNo ? String(line.flightNo) : undefined;
   const flightDeviates = !line || normFlightNo(bookedFlightNo) !== normFlightNo(ack?.flightNo);
   const fareDeviates = ackFare !== undefined && bookedFare !== undefined ? Math.round(ackFare) !== Math.round(bookedFare) : false;
-  const fareRiseMaterial = ackFare !== undefined && bookedFare !== undefined && bookedFare >= ackFare * (1 + MATERIAL_FARE_RISE);
+  // In whole tenths of a rupee: 12000 × 1.1 is 13200.000000000002 in floating
+  // point, so an exact 10% rise would otherwise slip under the threshold.
+  const fareRiseMaterial =
+    ackFare !== undefined && bookedFare !== undefined && Math.round(bookedFare * 10) >= Math.round(ackFare * (1 + MATERIAL_FARE_RISE) * 10);
   return {
     direction: ack.direction,
     ackOptionId: ack._id,
@@ -452,7 +459,8 @@ export function publicFlightOptions(fo: AnyObj | null | undefined): AnyObj | nul
     ...fo,
     options: fo.options.map((o: AnyObj) => {
       const { fareIndicative: _drop, ...rest } = o || {};
-      const fareRules = rest.fareRules ? { ...rest.fareRules, wording: FARE_RULES_WORDING } : undefined;
+      const hotel = rest.kind === "HOTEL";
+      const fareRules = rest.fareRules ? { ...rest.fareRules, wording: hotel ? (rest.source === "MANUAL" ? MANUAL_HOTEL_RULES_WORDING : HOTEL_RULES_WORDING) : FARE_RULES_WORDING } : undefined;
       return { ...rest, source: rest.source === "MANUAL" ? "MANUAL" : "LIVE", fareLabel: LIVE_FARE_WORDING, ...(fareRules ? { fareRules } : {}) };
     }),
   };
@@ -473,14 +481,18 @@ export function publicRequest<T extends AnyObj>(r: T): T {
 export function fareOptionLabels(list: AnyObj[]): Map<number, string> {
   const groups = new Map<string, number[]>();
   list.forEach((o, i) => {
-    const k = [o?.direction, normFlightNo(o?.flightNo), o?.date, o?.depTime, o?.arrTime].join("|");
+    // A hotel's several rates for one stay read "Rate option 1, 2…" the same way.
+    const k = o?.kind === "HOTEL"
+      ? ["HOTEL", o?.stayKey, o?.hotelKey || String(o?.hotelName || "").toLowerCase().replace(/[^a-z0-9]+/g, "")].join("|")
+      : [o?.direction, normFlightNo(o?.flightNo), o?.date, o?.depTime, o?.arrTime].join("|");
     groups.set(k, [...(groups.get(k) || []), i]);
   });
   const out = new Map<number, string>();
   for (const idx of groups.values()) {
     if (idx.length < 2) continue;
+    const word = list[idx[0]]?.kind === "HOTEL" ? "Rate option" : "Fare option";
     [...idx].sort((a, b) => (Number(list[a]?.fare) || Infinity) - (Number(list[b]?.fare) || Infinity) || a - b)
-      .forEach((i, n) => out.set(i, `Fare option ${n + 1}`));
+      .forEach((i, n) => out.set(i, `${word} ${n + 1}`));
   }
   return out;
 }

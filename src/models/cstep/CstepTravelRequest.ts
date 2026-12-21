@@ -76,10 +76,13 @@ export type CstepFlightDirection = "ONWARD" | "RETURN";
 
 export interface ICstepFlightOption {
   _id?: mongoose.Types.ObjectId;
-  direction: CstepFlightDirection;
+  /** FLIGHT (absent on options stored before 2026-12-21's hotel loop) or HOTEL. */
+  kind?: "FLIGHT" | "HOTEL";
+  /** FLIGHT only. */
+  direction?: CstepFlightDirection;
   airline?: string;
   airlineCode?: string;
-  flightNo: string; // e.g. "6E-2341"
+  flightNo?: string; // e.g. "6E-2341" — FLIGHT only
   fromCode?: string; // IATA
   toCode?: string;
   fromCity?: string;
@@ -104,11 +107,31 @@ export interface ICstepFlightOption {
   fareClass?: string;
   /** Cancellation / change rules, read when the option was sent — as of search, confirmed at booking. */
   fareRules?: ICstepFlightFareRules;
+
+  // HOTEL options (2026-12-21) — one rate of one hotel for one stay; a
+  // proposal carries 1–4 rates of a single hotel per stay (stayKey).
+  stayKey?: string; // "<city>|<check-in>|<check-out>"
+  hotelName?: string;
+  hotelKey?: string; // opaque per hotel (LIVE only) — never the supplier's code
+  area?: string;
+  city?: string;
+  starRating?: number;
+  roomType?: string;
+  board?: string; // "Room only", "Breakfast"…
+  inclusions?: string[];
+  checkIn?: string; // "YYYY-MM-DD"
+  checkOut?: string;
+  nights?: number;
+  farePerNight?: number; // fare is the stay's total
+  /** Free cancellation up to and including this day — from the policy read at send. */
+  freeCancelUntil?: string;
 }
 
 export interface ICstepFlightFareRules {
   status: "OK" | "UNAVAILABLE";
   asOf?: Date;
+  /** Hotels: free cancellation up to and including this day. */
+  freeCancelUntil?: string;
   cancellation: Array<{ window: string; charge: string }>;
   change: Array<{ window: string; charge: string }>;
   note?: string;
@@ -127,7 +150,15 @@ export interface ICstepFlightOptionSupplier {
 
 /** One direction's acknowledged-vs-booked comparison, written at mark-arranged. */
 export interface ICstepFlightBookingComparison {
-  direction: CstepFlightDirection;
+  /** FLIGHT (absent on older cases) or HOTEL. */
+  kind?: "FLIGHT" | "HOTEL";
+  /** FLIGHT only. */
+  direction?: CstepFlightDirection;
+  /** HOTEL only — the stay compared, and the hotels picked / booked. */
+  stayKey?: string;
+  ackHotelName?: string;
+  bookedHotelName?: string;
+  hotelDeviates?: boolean;
   ackOptionId?: mongoose.Types.ObjectId;
   ackFlightNo?: string;
   ackFare?: number;
@@ -154,6 +185,8 @@ export interface ICstepFlightOptions {
   selection?: {
     onwardOptionId?: mongoose.Types.ObjectId;
     returnOptionId?: mongoose.Types.ObjectId;
+    /** One picked rate per stay (HOTEL options). */
+    hotelOptionIds?: mongoose.Types.ObjectId[];
     by?: mongoose.Types.ObjectId;
     at?: Date;
   };
@@ -493,6 +526,7 @@ export const CstepFlightFareRulesSchema = new Schema<ICstepFlightFareRules>(
   {
     status: { type: String, enum: ["OK", "UNAVAILABLE"], required: true },
     asOf: { type: Date },
+    freeCancelUntil: { type: String },
     cancellation: { type: [CstepFareRuleRowSchema], default: [] },
     change: { type: [CstepFareRuleRowSchema], default: [] },
     note: { type: String },
@@ -501,11 +535,15 @@ export const CstepFlightFareRulesSchema = new Schema<ICstepFlightFareRules>(
   { _id: false },
 );
 
+const isHotelOption = function (this: any) {
+  return this?.kind === "HOTEL";
+};
 const CstepFlightOptionSchema = new Schema<ICstepFlightOption>({
-  direction: { type: String, enum: ["ONWARD", "RETURN"], required: true },
+  kind: { type: String, enum: ["FLIGHT", "HOTEL"] },
+  direction: { type: String, enum: ["ONWARD", "RETURN"], required: function (this: any) { return !isHotelOption.call(this); } },
   airline: { type: String, trim: true },
   airlineCode: { type: String, trim: true },
-  flightNo: { type: String, trim: true, required: true },
+  flightNo: { type: String, trim: true, required: function (this: any) { return !isHotelOption.call(this); } },
   fromCode: { type: String, trim: true },
   toCode: { type: String, trim: true },
   fromCity: { type: String, trim: true },
@@ -526,11 +564,30 @@ const CstepFlightOptionSchema = new Schema<ICstepFlightOption>({
   baggageCabin: { type: String, trim: true },
   fareClass: { type: String, trim: true },
   fareRules: { type: CstepFlightFareRulesSchema },
+  stayKey: { type: String, required: isHotelOption },
+  hotelName: { type: String, trim: true, required: isHotelOption },
+  hotelKey: { type: String },
+  area: { type: String, trim: true },
+  city: { type: String, trim: true },
+  starRating: { type: Number },
+  roomType: { type: String, trim: true },
+  board: { type: String, trim: true },
+  inclusions: { type: [String], default: undefined },
+  checkIn: { type: String },
+  checkOut: { type: String },
+  nights: { type: Number },
+  farePerNight: { type: Number },
+  freeCancelUntil: { type: String },
 });
 
 const CstepFlightComparisonSchema = new Schema<ICstepFlightBookingComparison>(
   {
-    direction: { type: String, enum: ["ONWARD", "RETURN"], required: true },
+    kind: { type: String, enum: ["FLIGHT", "HOTEL"] },
+    direction: { type: String, enum: ["ONWARD", "RETURN"], required: function (this: any) { return this?.kind !== "HOTEL"; } },
+    stayKey: { type: String },
+    ackHotelName: { type: String },
+    bookedHotelName: { type: String },
+    hotelDeviates: { type: Boolean },
     ackOptionId: { type: Schema.Types.ObjectId },
     ackFlightNo: { type: String },
     ackFare: { type: Number },
@@ -559,6 +616,7 @@ const CstepFlightOptionsSchema = new Schema<ICstepFlightOptions>(
         {
           onwardOptionId: { type: Schema.Types.ObjectId },
           returnOptionId: { type: Schema.Types.ObjectId },
+          hotelOptionIds: { type: [Schema.Types.ObjectId], default: undefined },
           by: { type: Schema.Types.ObjectId, ref: "User" },
           at: { type: Date },
         },

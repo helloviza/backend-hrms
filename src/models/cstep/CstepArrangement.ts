@@ -112,7 +112,11 @@ export interface ICstepArrangement extends Document {
   travelDate?: string; // "YYYY-MM-DD"
   travelTime?: string; // "HH:MM"
   flightNo?: string; // FLIGHT lines — e.g. "6E-2341"; compared with an acknowledged option
-  ackOptionId?: mongoose.Types.ObjectId; // the flight option this line was pre-filled from
+  // HOTEL lines (2026-12-21) — the hotel booked and its check-out (check-in
+  // is travelDate); compared with an acknowledged hotel option.
+  hotelName?: string;
+  checkOutDate?: string; // "YYYY-MM-DD"
+  ackOptionId?: mongoose.Types.ObjectId; // the flight / hotel option this line was pre-filled from
   /** That option's fare terms as acknowledged (type, refundable, baggage, rules) — the record of what was picked. */
   ackFareTerms?: {
     fareType?: string;
@@ -121,6 +125,10 @@ export interface ICstepArrangement extends Document {
     baggageCabin?: string;
     fareClass?: string;
     fareRules?: unknown;
+    // HOTEL picks
+    roomType?: string;
+    board?: string;
+    freeCancelUntil?: string;
   };
 
   // Amount + currency (additive, all optional — a row with no amount saves
@@ -210,6 +218,8 @@ const CstepArrangementSchema = new Schema<ICstepArrangement>(
     travelDate: { type: String },
     travelTime: { type: String },
     flightNo: { type: String, trim: true },
+    hotelName: { type: String, trim: true },
+    checkOutDate: { type: String },
     ackOptionId: { type: Schema.Types.ObjectId },
     ackFareTerms: {
       type: new Schema(
@@ -220,6 +230,9 @@ const CstepArrangementSchema = new Schema<ICstepArrangement>(
           baggageCabin: { type: String },
           fareClass: { type: String },
           fareRules: { type: Schema.Types.Mixed },
+          roomType: { type: String },
+          board: { type: String },
+          freeCancelUntil: { type: String },
         },
         { _id: false },
       ),

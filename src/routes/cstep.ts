@@ -161,7 +161,28 @@ import {
   unsealRef,
   verifiedRef,
   FARE_RULES_WORDING,
+  HOTEL_RULES_WORDING,
+  MANUAL_HOTEL_RULES_WORDING,
 } from "../services/cstepFlightOptions.js";
+// Hotel options (2026-12-21) — the hotel half of the same loop. The search
+// (services/cstepHotelSearch.ts) and its policy reads load SBT modules, so
+// they are imported lazily, like the flight search.
+import {
+  cleanSentHotelOption,
+  compareHotelBooking,
+  hotelComparisonLine,
+  hotelPickLine,
+  hotelSearchDefaults,
+  hotelTermsLine,
+  nightsBetween,
+  normHotelName,
+  unsealHotelRef,
+  verifiedHotelRef,
+  HOTEL_MAX_NIGHTS,
+  HOTEL_RATES_MAX,
+  HOTEL_RATES_MIN,
+  HOTEL_STAYS_MAX,
+} from "../services/cstepHotelOptions.js";
 import {
   adminPrompted,
   CSTEP_HARD_COPY_STATUSES,
@@ -2586,9 +2607,13 @@ router.get("/requests/:id", async (req: any, res: any) => {
       (canHandleChanges || (await callerIsRequestTraveller(req, doc)));
     // Flight-options loop — send (Desk, before any flight is booked),
     // withdraw (Desk, while with the traveller), acknowledge (the requestor).
+    // Hotel options (2026-12-21) ride the same loop: flights may be sent until
+    // a flight is booked, hotels until a hotel is.
     const flightBooked = arrangements.some((a: any) => a.arrangedType === "FLIGHT" && a.status === "ARRANGED" && !a.cancelled);
-    const canSendFlightOptions =
-      !isClaim && deskAuthority && (doc.status === "APPROVED" || doc.status === "ARRANGING" || doc.status === "OPTIONS_SENT") && !flightBooked;
+    const hotelBooked = arrangements.some((a: any) => a.arrangedType === "HOTEL" && a.status === "ARRANGED" && !a.cancelled);
+    const optionsOpen = !isClaim && deskAuthority && (doc.status === "APPROVED" || doc.status === "ARRANGING" || doc.status === "OPTIONS_SENT");
+    const travelOptionKinds = { flight: optionsOpen && !flightBooked, hotel: optionsOpen && !hotelBooked };
+    const canSendFlightOptions = travelOptionKinds.flight || travelOptionKinds.hotel;
     const canWithdrawFlightOptions = !isClaim && deskAuthority && doc.status === "OPTIONS_SENT";
     const canAcknowledgeFlightOptions = doc.status === "OPTIONS_SENT" && (await callerIsRequestTraveller(req, doc));
     // The Desk's search pre-fill: the request's route, its start defaulting
@@ -2659,6 +2684,7 @@ router.get("/requests/:id", async (req: any, res: any) => {
       canHandleChanges,
       canSendFlightOptions,
       ...(flightSearch ? { flightSearchDefaults: flightSearch } : {}),
+      ...(canSendFlightOptions ? { travelOptionKinds, hotelSearchDefaults: hotelSearchDefaults(doc) } : {}),
       canWithdrawFlightOptions,
       canAcknowledgeFlightOptions,
       claimAttachments,
@@ -4844,6 +4870,17 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
       if (v && v.length > 40) return res.status(400).json({ error: "flightNo is too long" });
       line.flightNo = v;
     }
+    // HOTEL lines (2026-12-21): the hotel booked and its check-out day.
+    if ("hotelName" in body) {
+      const v = cleanStr(body.hotelName);
+      if (v && v.length > 120) return res.status(400).json({ error: "hotelName is too long" });
+      line.hotelName = v;
+    }
+    if ("checkOutDate" in body) {
+      const v = cleanStr(body.checkOutDate);
+      if (v && !isValidDateStr(v)) return res.status(400).json({ error: "checkOutDate is invalid" });
+      line.checkOutDate = v;
+    }
     if ("status" in body) {
       if (body.status !== "PENDING" && body.status !== "ARRANGED") {
         return res.status(400).json({ error: "status must be PENDING or ARRANGED" });
@@ -4901,6 +4938,9 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
         (line.details ? ` — ${line.details}` : "") +
         (["direction", "fromLocation", "toLocation", "travelDate", "travelTime", "flightNo"].some((k) => k in body)
           ? ` | Route: ${line.direction ? (line.direction === "RETURN" ? "Return " : "Onward ") : ""}${[line.fromLocation, line.toLocation].filter(Boolean).join(" -> ") || "—"}${line.travelDate ? ` on ${line.travelDate}` : ""}${line.travelTime ? ` ${line.travelTime}` : ""}${line.flightNo ? ` | Flight: ${line.flightNo}` : ""}`
+          : "") +
+        (["hotelName", "checkOutDate"].some((k) => k in body)
+          ? ` | Hotel: ${line.hotelName || "—"}${line.travelDate ? ` ${line.travelDate}` : ""}${line.checkOutDate ? ` to ${line.checkOutDate}` : ""}`
           : "") +
         ` [${line.status}]` +
         amountLabel +
@@ -5385,6 +5425,54 @@ router.post("/requests/:id/flight-options/search", async (req: any, res: any) =>
   }
 });
 
+/**
+ * Hotel options (2026-12-21) — one stay's search: the city's hotels priced
+ * live (TBO, the workspace's SBT hotel margin), each rate signed for this
+ * case. Same gates and search budget as the flight search; the answer never
+ * names the supplier.
+ */
+router.post("/requests/:id/flight-options/hotel-search", async (req: any, res: any) => {
+  try {
+    const doc = await loadRequest(req, req.params.id);
+    if (!doc) return res.status(404).json({ error: "Travel request not found" });
+    if (!(await callerCanArrangeForTraveller(req, doc.travelerProfileId))) {
+      return res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can perform this action" });
+    }
+    if (isClaimFormType(doc.formType)) return res.status(409).json({ error: "A claim has no hotel to arrange" });
+    if (!FLIGHT_OPTION_STATUSES.has(doc.status)) {
+      return res.status(409).json({ error: "Hotel options are searched on an approved request, before its hotel is booked" });
+    }
+    const body = req.body || {};
+    const city = String(body.city || "").trim().slice(0, 80);
+    const checkIn = String(body.checkIn || "").trim();
+    const checkOut = String(body.checkOut || "").trim();
+    if (!city) return res.status(400).json({ error: "Enter the city" });
+    if (!isValidDateStr(checkIn) || !isValidDateStr(checkOut)) return res.status(400).json({ error: "Enter the check-in and check-out dates" });
+    const nights = nightsBetween(checkIn, checkOut);
+    if (!nights) return res.status(400).json({ error: "Check-out must be after check-in" });
+    if (nights > HOTEL_MAX_NIGHTS) return res.status(400).json({ error: `A stay is at most ${HOTEL_MAX_NIGHTS} nights` });
+    if (checkIn < todayIST()) {
+      return res.status(400).json({ error: `${checkIn} has already passed — search from today (${todayIST()}) on`, code: "PAST_DATE" });
+    }
+    if (!flightSearchAllowed(ownerId(req))) {
+      return res.status(429).json({ error: "Too many searches — wait a few minutes and try again" });
+    }
+    const { searchCstepHotels } = await import("../services/cstepHotelSearch.js");
+    const out = await searchCstepHotels(req, String(doc._id), { city, checkIn, checkOut });
+    if (out.status === "NO_CITY") return res.status(400).json({ error: out.message, code: "NO_CITY" });
+    res.json({
+      ok: true,
+      hotels: out.hotels,
+      city: out.city,
+      nights,
+      ...(out.status !== "OK" ? { failed: true, message: out.message } : {}),
+    });
+  } catch (err: any) {
+    console.error("[CSTEP hotel-options search]", err?.message);
+    res.status(500).json({ error: "Hotel search failed" });
+  }
+});
+
 router.post("/requests/:id/flight-options", async (req: any, res: any) => {
   try {
     const doc = await loadRequest(req, req.params.id);
@@ -5403,26 +5491,54 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
       status: "ARRANGED",
       cancelled: { $ne: true },
     });
-    if (flightBooked) return res.status(409).json({ error: "A flight is already booked on this request — options can't be sent now" });
-
     const raw: any[] = Array.isArray(req.body?.options) ? req.body.options : [];
+    // Flights can't be offered once a flight is booked; hotels once a hotel is.
+    const isHotel = (o: any) => o?.kind === "HOTEL";
+    if (flightBooked && (!raw.length || raw.some((o) => !isHotel(o)))) {
+      return res.status(409).json({ error: "A flight is already booked on this request — options can't be sent now" });
+    }
+    if (raw.some(isHotel)) {
+      const hotelBooked = await CstepArrangement.exists({
+        workspaceId: req.workspaceObjectId,
+        requestId: doc._id,
+        arrangedType: "HOTEL",
+        status: "ARRANGED",
+        cancelled: { $ne: true },
+      });
+      if (hotelBooked) return res.status(409).json({ error: "A hotel is already booked on this request — hotel options can't be sent now" });
+    }
+
     const options: any[] = [];
     const suppliers: Array<string | null> = [];
     const refs: Array<string | undefined> = [];
     for (const o of raw) {
-      const r = cleanSentOption(o, String(doc._id));
+      const r = isHotel(o) ? cleanSentHotelOption(o, String(doc._id)) : cleanSentOption(o, String(doc._id));
       if ("error" in r) return res.status(400).json({ error: r.error });
       options.push(r.option);
       suppliers.push(r.supplier);
       refs.push(r.ref);
     }
+    const flights = options.filter((o) => !isHotel(o));
+    const hotels = options.filter(isHotel);
     const counts = { ONWARD: 0, RETURN: 0 };
-    for (const o of options) counts[o.direction as "ONWARD" | "RETURN"]++;
-    if (!counts.ONWARD && !counts.RETURN) return res.status(400).json({ error: "Choose the flight options to send" });
+    for (const o of flights) counts[o.direction as "ONWARD" | "RETURN"]++;
+    if (!counts.ONWARD && !counts.RETURN && !hotels.length) return res.status(400).json({ error: "Choose the flight options to send" });
     for (const d of ["ONWARD", "RETURN"] as const) {
       if (counts[d] && (counts[d] < 2 || counts[d] > 4)) {
         return res.status(400).json({ error: `Send 2 to 4 ${d === "ONWARD" ? "onward" : "return"} options (${counts[d]} chosen)` });
       }
+    }
+    // Hotels: per stay, one hotel at 1–4 of its rates; at most HOTEL_STAYS_MAX stays.
+    const stays = new Map<string, any[]>();
+    for (const o of hotels) stays.set(o.stayKey, [...(stays.get(o.stayKey) || []), o]);
+    if (stays.size > HOTEL_STAYS_MAX) return res.status(400).json({ error: `Send hotels for up to ${HOTEL_STAYS_MAX} stays` });
+    for (const rates of stays.values()) {
+      const where = `${rates[0].city} (${rates[0].checkIn} to ${rates[0].checkOut})`;
+      if (rates.length < HOTEL_RATES_MIN || rates.length > HOTEL_RATES_MAX) {
+        return res.status(400).json({ error: `Send ${HOTEL_RATES_MIN} to ${HOTEL_RATES_MAX} rates for the stay in ${where} (${rates.length} chosen)` });
+      }
+      const hotelIds = new Set(rates.map((o) => o.hotelKey || normHotelName(o.hotelName)));
+      if (hotelIds.size > 1) return res.status(400).json({ error: `One hotel per stay — the stay in ${where} has ${hotelIds.size} hotels` });
     }
     const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 500) : "";
 
@@ -5433,12 +5549,26 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
     // waits longer. A fare not read by then goes out without rules; its read
     // carries on and lands in the cache under rulesKey, where the
     // requestor's "See fare rules" (GET …/rules) finds it.
+    // Hotels the same: every LIVE rate goes out with its cancellation policy
+    // (free-cancellation day included), read under the same cap.
     const { cachedFareRules, withinMs } = await import("../services/cstepFareRules.js");
+    const { cachedHotelRules } = hotels.length ? await import("../services/cstepHotelRules.js") : { cachedHotelRules: null };
     const rulesKeys = options.map((_o, i) => (refs[i] ? `${doc._id}|${raw[i]?.sig}` : undefined));
     await Promise.all(
       options.map(async (o, i) => {
-        const ref = refs[i] ? unsealRef(refs[i]) : null;
-        if (!ref || !rulesKeys[i]) return;
+        if (!refs[i] || !rulesKeys[i]) return;
+        if (isHotel(o)) {
+          const ref = unsealHotelRef(refs[i]);
+          if (!ref || !cachedHotelRules) return;
+          const rules = await withinMs(cachedHotelRules(rulesKeys[i]!, ref, { refundable: o.refundable }), SEND_RULES_MS());
+          if (rules) {
+            o.fareRules = rules;
+            if (rules.freeCancelUntil) o.freeCancelUntil = rules.freeCancelUntil;
+          }
+          return;
+        }
+        const ref = unsealRef(refs[i]);
+        if (!ref) return;
         const rules = await withinMs(cachedFareRules(rulesKeys[i]!, ref, { refundable: o.refundable }), SEND_RULES_MS());
         if (rules) o.fareRules = rules;
       }),
@@ -5465,19 +5595,33 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
     await doc.save();
 
     const labels = fareOptionLabels(options);
-    const summary = (["ONWARD", "RETURN"] as const)
+    const flightSummary = (["ONWARD", "RETURN"] as const)
       .filter((d) => counts[d])
       .map((d) => {
         const picks = options
           .map((o, i) => ({ o, i }))
-          .filter(({ o }) => o.direction === d)
+          .filter(({ o }) => !isHotel(o) && o.direction === d)
           .map(({ o, i }) => {
             const tags = [labels.get(i)?.toLowerCase(), o.source === "MANUAL" ? "added by Desk" : "", fareTermsLine(o)].filter(Boolean);
             return `${o.flightNo}${tags.length ? ` (${tags.join(", ")})` : ""}`;
           });
         return `${d === "ONWARD" ? "Onward" : "Return"}: ${picks.join(", ")}`;
-      })
-      .join(" | ");
+      });
+    const hotelSummary = [...stays.values()].map((rates) => {
+      const first = rates[0];
+      const picks = rates.map((o) => {
+        const i = options.indexOf(o);
+        const tags = [labels.get(i)?.toLowerCase(), o.source === "MANUAL" ? "added by Desk" : "", hotelTermsLine(o)].filter(Boolean);
+        return `${o.roomType}${tags.length ? ` (${tags.join(", ")})` : ""}`;
+      });
+      return `Hotel, ${first.city} ${first.checkIn} to ${first.checkOut}: ${first.hotelName} — ${picks.join(", ")}`;
+    });
+    const summary = [...flightSummary, ...hotelSummary].join(" | ");
+    const sentWhat = hotels.length
+      ? flights.length
+        ? `${flights.length} flight and ${hotels.length} hotel option(s)`
+        : `${hotels.length} hotel option(s)`
+      : `${options.length} flight option(s)`;
     const entry = await CstepApproval.create({
       workspaceId: req.workspaceObjectId,
       entityType: "REQUEST",
@@ -5486,10 +5630,14 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
       actor: new mongoose.Types.ObjectId(uid),
       action: "SEND_FLIGHT_OPTIONS",
       ...adminOverrideMark(req),
-      comment: `Sent ${options.length} flight option(s) — live fares, confirmed at booking. ${summary}${note ? ` | Note: ${note}` : ""}`,
+      comment: `Sent ${sentWhat} — live fares, confirmed at booking. ${summary}${note ? ` | Note: ${note}` : ""}`,
       at: new Date().toISOString(),
     });
-    await notifyCstep("FLIGHT_OPTIONS_SENT", doc, { logEntryId: entry._id, optionCount: options.length });
+    await notifyCstep("FLIGHT_OPTIONS_SENT", doc, {
+      logEntryId: entry._id,
+      optionCount: options.length,
+      ...(hotels.length ? { optionKinds: { flight: flights.length > 0, hotel: true } } : {}),
+    });
 
     res.json({ ok: true, request: publicRequest(doc.toObject()) });
   } catch (err: any) {
@@ -5509,6 +5657,13 @@ router.post("/requests/:id/flight-options/rules", async (req: any, res: any) => 
       return res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can perform this action" });
     }
     const o = req.body?.option;
+    if (o?.kind === "HOTEL") {
+      const href = verifiedHotelRef(o, String(doc._id));
+      if (!href) return res.status(400).json({ error: "The cancellation policy is read for search rates only — search again" });
+      const { cachedHotelRules } = await import("../services/cstepHotelRules.js");
+      const rules = await cachedHotelRules(`${doc._id}|${o.sig}`, href, { refundable: o.refundable });
+      return res.json({ ok: true, rules: { ...rules, wording: HOTEL_RULES_WORDING } });
+    }
     const ref = verifiedRef(o, String(doc._id));
     if (!ref) return res.status(400).json({ error: "Fare rules are read for search fares only — search again" });
     const { cachedFareRules } = await import("../services/cstepFareRules.js");
@@ -5533,6 +5688,29 @@ router.get("/requests/:id/flight-options/:optionId/rules", async (req: any, res:
     const fo: any = doc.flightOptions;
     const option = (fo?.options || []).find((x: any) => String(x._id) === String(req.params.optionId));
     if (!option) return res.status(404).json({ error: "Flight option not found" });
+    if (option.kind === "HOTEL") {
+      const sendH = (rules: any) => res.json({ ok: true, rules: { ...rules, wording: HOTEL_RULES_WORDING } });
+      const { cachedHotelRules } = await import("../services/cstepHotelRules.js");
+      const { unavailableHotelRules } = await import("../services/cstepHotelOptions.js");
+      if (option.fareRules?.status === "OK") return sendH(option.fareRules.toObject ? option.fareRules.toObject() : option.fareRules);
+      if (option.source === "MANUAL")
+        return res.json({
+          ok: true,
+          rules: { ...unavailableHotelRules(), note: "Added by the Travel Desk — the hotel's cancellation policy is confirmed at booking.", wording: MANUAL_HOTEL_RULES_WORDING },
+        });
+      const withRefsH: any = await CstepTravelRequest.findById(doc._id).select("+flightOptionSuppliers").lean();
+      const entryH = (withRefsH?.flightOptionSuppliers || []).find((s: any) => String(s.optionId) === String(option._id));
+      const href = entryH?.ref ? unsealHotelRef(entryH.ref) : null;
+      if (!href) return sendH(option.fareRules || unavailableHotelRules());
+      const rules = await cachedHotelRules(entryH.rulesKey || `${doc._id}|opt:${option._id}`, href, { refundable: option.refundable });
+      if (rules.status === "OK") {
+        await CstepTravelRequest.updateOne(
+          { _id: doc._id, "flightOptions.options._id": option._id },
+          { $set: { "flightOptions.options.$.fareRules": rules, ...(rules.freeCancelUntil ? { "flightOptions.options.$.freeCancelUntil": rules.freeCancelUntil } : {}) } },
+        );
+      }
+      return sendH(rules);
+    }
     const { cachedFareRules, unavailable } = await import("../services/cstepFareRules.js");
     const send = (rules: any) => res.json({ ok: true, rules: { ...rules, wording: FARE_RULES_WORDING } });
     if (option.fareRules?.status === "OK") return send(option.fareRules.toObject ? option.fareRules.toObject() : option.fareRules);
@@ -5598,18 +5776,29 @@ router.post("/requests/:id/flight-options/acknowledge", async (req: any, res: an
     const all: any[] = fo?.options || [];
     const picks: Record<"ONWARD" | "RETURN", any> = { ONWARD: undefined, RETURN: undefined };
     for (const d of ["ONWARD", "RETURN"] as const) {
-      const offered = all.filter((o) => o.direction === d);
+      const offered = all.filter((o) => o.kind !== "HOTEL" && o.direction === d);
       if (!offered.length) continue;
       const id = String(req.body?.[d === "ONWARD" ? "onwardOptionId" : "returnOptionId"] || "");
       const pick = offered.find((o) => String(o._id) === id);
       if (!pick) return res.status(400).json({ error: `Pick one ${d === "ONWARD" ? "onward" : "return"} flight` });
       picks[d] = pick;
     }
+    // Hotels: one rate per stay offered, in the same acknowledgement.
+    const hotelIds = new Set((Array.isArray(req.body?.hotelOptionIds) ? req.body.hotelOptionIds : []).map(String));
+    const hotelPicks: any[] = [];
+    const staysOffered = new Map<string, any[]>();
+    for (const o of all.filter((x) => x.kind === "HOTEL")) staysOffered.set(o.stayKey, [...(staysOffered.get(o.stayKey) || []), o]);
+    for (const rates of staysOffered.values()) {
+      const chosen = rates.filter((o) => hotelIds.has(String(o._id)));
+      if (chosen.length !== 1) return res.status(400).json({ error: `Pick one hotel rate for the stay in ${rates[0].city}` });
+      hotelPicks.push(chosen[0]);
+    }
 
     const uid = ownerId(req);
     fo.selection = {
       ...(picks.ONWARD ? { onwardOptionId: picks.ONWARD._id } : {}),
       ...(picks.RETURN ? { returnOptionId: picks.RETURN._id } : {}),
+      ...(hotelPicks.length ? { hotelOptionIds: hotelPicks.map((o) => o._id) } : {}),
       by: new mongoose.Types.ObjectId(uid),
       at: new Date(),
     };
@@ -5623,6 +5812,11 @@ router.post("/requests/:id/flight-options/acknowledge", async (req: any, res: an
     for (const pick of [picks.ONWARD, picks.RETURN].filter(Boolean)) {
       await prefillFlightLine(req, doc, pick, fo.sentBy);
     }
+    const usedHotelLines = new Set<string>();
+    for (const pick of hotelPicks) {
+      await prefillHotelLine(req, doc, pick, fo.sentBy, usedHotelLines);
+    }
+    const pickLines = [...[picks.ONWARD, picks.RETURN].filter(Boolean).map(pickLine), ...hotelPicks.map(hotelPickLine)];
 
     const entry = await CstepApproval.create({
       workspaceId: req.workspaceObjectId,
@@ -5631,12 +5825,13 @@ router.post("/requests/:id/flight-options/acknowledge", async (req: any, res: an
       stage: "TRAVELLER",
       actor: new mongoose.Types.ObjectId(uid),
       action: "ACKNOWLEDGE_FLIGHT_OPTIONS",
-      comment: [picks.ONWARD, picks.RETURN].filter(Boolean).map(pickLine).join(" | "),
+      comment: pickLines.join(" | "),
       at: new Date().toISOString(),
     });
     await notifyCstep("FLIGHT_OPTIONS_ACKNOWLEDGED", doc, {
       logEntryId: entry._id,
-      flightLines: [picks.ONWARD, picks.RETURN].filter(Boolean).map(pickLine),
+      flightLines: pickLines,
+      ...(hotelPicks.length ? { optionKinds: { flight: !!(picks.ONWARD || picks.RETURN), hotel: true } } : {}),
     });
 
     res.json({ ok: true, request: publicRequest(doc.toObject()) });
@@ -5700,6 +5895,57 @@ async function prefillFlightLine(req: any, doc: any, pick: any, sentBy: any): Pr
   await line.save();
 }
 
+/** Pre-fill a picked hotel rate onto an open HOTEL line (one not already
+ * filled by this acknowledgement), or add one. Every field stays editable. */
+async function prefillHotelLine(req: any, doc: any, pick: any, sentBy: any, used: Set<string>): Promise<void> {
+  const lines: any[] = await CstepArrangement.find({
+    workspaceId: req.workspaceObjectId,
+    requestId: doc._id,
+    arrangedType: "HOTEL",
+    status: "PENDING",
+    cancelled: { $ne: true },
+  }).sort({ createdAt: 1 });
+  let line = lines.find((l) => !used.has(String(l._id)) && l.paymentStatus !== "PAID");
+  if (!line) {
+    line = new CstepArrangement({
+      workspaceId: req.workspaceObjectId,
+      requestId: doc._id,
+      source: "ADDED",
+      arrangedType: "HOTEL",
+      addedByRole: "TRAVEL_DESK",
+      createdBy: sentBy || new mongoose.Types.ObjectId(ownerId(req)),
+    });
+  }
+  used.add(String(line._id));
+  line.hotelName = pick.hotelName;
+  line.ackOptionId = pick._id;
+  line.toLocation = line.toLocation || pick.city;
+  if (pick.checkIn) line.travelDate = pick.checkIn;
+  if (pick.checkOut) line.checkOutDate = pick.checkOut;
+  if (!line.details) {
+    const terms = hotelTermsLine(pick);
+    line.details = `${pick.hotelName} · ${pick.roomType} · ${pick.nights} night${pick.nights === 1 ? "" : "s"}${terms ? ` · ${terms}` : ""}`;
+  }
+  // The rate as acknowledged — room, board, refundability, policy — kept on
+  // the line for the booking and the record (replaced on every pre-fill).
+  const terms: any = {};
+  for (const k of ["roomType", "board", "refundable", "freeCancelUntil"] as const) if (pick[k] !== undefined && pick[k] !== null) terms[k] = pick[k];
+  if (pick.fareRules) terms.fareRules = pick.fareRules.toObject ? pick.fareRules.toObject() : pick.fareRules;
+  line.ackFareTerms = Object.keys(terms).length ? terms : undefined;
+  if (Number(pick.fare) > 0 && (pick.currency || "INR") === "INR") {
+    const amt = computeArrangementAmountFields({ amount: pick.fare, currency: "INR" });
+    if (amt.ok && amt.touched) {
+      line.currency = amt.fields.currency;
+      line.amount = amt.fields.amount;
+      line.exchangeRate = amt.fields.exchangeRate;
+      line.rateDate = amt.fields.rateDate;
+      line.rateSource = amt.fields.rateSource;
+      line.amountInr = amt.fields.amountInr;
+    }
+  }
+  await line.save();
+}
+
 /** At mark-arranged: each acknowledged pick vs the FLIGHT line booked that
  * way. Recorded on the case and in the audit trail; a material change gets
  * the requestor a soft notice. Never throws into mark-arranged. */
@@ -5707,11 +5953,10 @@ async function compareAcknowledgedFlights(req: any, doc: any): Promise<void> {
   try {
     const fo: any = doc.flightOptions;
     if (!fo || fo.status !== "ACKNOWLEDGED" || !fo.selection) return;
-    const picks = [fo.selection.onwardOptionId, fo.selection.returnOptionId]
-      .filter(Boolean)
-      .map((id: any) => (fo.options || []).find((o: any) => String(o._id) === String(id)))
-      .filter(Boolean);
-    if (!picks.length) return;
+    const optionById = (id: any) => (fo.options || []).find((o: any) => String(o._id) === String(id));
+    const picks = [fo.selection.onwardOptionId, fo.selection.returnOptionId].filter(Boolean).map(optionById).filter(Boolean);
+    const hotelPicks = (fo.selection.hotelOptionIds || []).map(optionById).filter(Boolean);
+    if (!picks.length && !hotelPicks.length) return;
     const booked: any[] = await CstepArrangement.find({
       workspaceId: req.workspaceObjectId,
       requestId: doc._id,
@@ -5729,10 +5974,36 @@ async function compareAcknowledgedFlights(req: any, doc: any): Promise<void> {
         sameWay[0];
       return compareBooking(pick, line);
     });
-    fo.comparison = comparisons.map((c) => ({ ...c, comparedAt: new Date() }));
+    // Hotels: each picked stay vs a booked HOTEL line — the one pre-filled
+    // from it, else the same hotel, else the next booked one (each used once).
+    const bookedHotels: any[] = hotelPicks.length
+      ? await CstepArrangement.find({
+          workspaceId: req.workspaceObjectId,
+          requestId: doc._id,
+          arrangedType: "HOTEL",
+          status: "ARRANGED",
+          cancelled: { $ne: true },
+        })
+          .sort({ createdAt: 1 })
+          .lean()
+      : [];
+    const usedLines = new Set<string>();
+    const hotelComparisons = hotelPicks.map((pick: any) => {
+      const free = bookedHotels.filter((l) => !usedLines.has(String(l._id)));
+      const line =
+        free.find((l) => String(l.ackOptionId || "") === String(pick._id)) ||
+        free.find((l) => l.hotelName && normHotelName(l.hotelName) === normHotelName(pick.hotelName)) ||
+        free[0];
+      if (line) usedLines.add(String(line._id));
+      return compareHotelBooking(pick, line);
+    });
+    const all: any[] = [...comparisons, ...hotelComparisons];
+    const lineOf = (c: any) => (c.kind === "HOTEL" ? hotelComparisonLine(c) : comparisonLine(c));
+    fo.comparison = all.map((c) => ({ ...c, comparedAt: new Date() }));
     await doc.save();
 
-    const deviates = comparisons.filter((c) => c.flightDeviates || c.fareDeviates);
+    const what = hotelComparisons.length ? (comparisons.length ? "flights and hotel" : "hotel") : "flights";
+    const deviates = all.filter((c) => c.flightDeviates || c.fareDeviates || c.hotelDeviates);
     const entry = await CstepApproval.create({
       workspaceId: req.workspaceObjectId,
       entityType: "REQUEST",
@@ -5741,13 +6012,17 @@ async function compareAcknowledgedFlights(req: any, doc: any): Promise<void> {
       actor: new mongoose.Types.ObjectId(ownerId(req)),
       action: "FLIGHT_BOOKING_COMPARED",
       comment: deviates.length
-        ? `DEVIATION from the acknowledged flights — ${comparisons.map(comparisonLine).join(" | ")}`
-        : `Booked as acknowledged — ${comparisons.map(comparisonLine).join(" | ")}`,
+        ? `DEVIATION from the acknowledged ${what} — ${all.map(lineOf).join(" | ")}`
+        : `Booked as acknowledged — ${all.map(lineOf).join(" | ")}`,
       at: new Date().toISOString(),
     });
-    const material = comparisons.filter((c) => c.material);
+    const material = all.filter((c) => c.material);
     if (material.length) {
-      await notifyCstep("FLIGHT_BOOKING_DEVIATION", doc, { logEntryId: entry._id, flightLines: material.map(comparisonLine) });
+      await notifyCstep("FLIGHT_BOOKING_DEVIATION", doc, {
+        logEntryId: entry._id,
+        flightLines: material.map(lineOf),
+        ...(material.some((c) => c.kind === "HOTEL") ? { optionKinds: { flight: material.some((c) => c.kind !== "HOTEL"), hotel: true } } : {}),
+      });
     }
   } catch (err: any) {
     console.error("[CSTEP flight-options compare]", err?.message);
