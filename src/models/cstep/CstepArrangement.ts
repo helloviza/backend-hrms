@@ -113,6 +113,15 @@ export interface ICstepArrangement extends Document {
   travelTime?: string; // "HH:MM"
   flightNo?: string; // FLIGHT lines — e.g. "6E-2341"; compared with an acknowledged option
   ackOptionId?: mongoose.Types.ObjectId; // the flight option this line was pre-filled from
+  /** That option's fare terms as acknowledged (type, refundable, baggage, rules) — the record of what was picked. */
+  ackFareTerms?: {
+    fareType?: string;
+    refundable?: boolean;
+    baggageCheckIn?: string;
+    baggageCabin?: string;
+    fareClass?: string;
+    fareRules?: unknown;
+  };
 
   // Amount + currency (additive, all optional — a row with no amount saves
   // fine). exchangeRate is INR per 1 unit of `currency` (always 1 for
@@ -202,6 +211,19 @@ const CstepArrangementSchema = new Schema<ICstepArrangement>(
     travelTime: { type: String },
     flightNo: { type: String, trim: true },
     ackOptionId: { type: Schema.Types.ObjectId },
+    ackFareTerms: {
+      type: new Schema(
+        {
+          fareType: { type: String },
+          refundable: { type: Boolean },
+          baggageCheckIn: { type: String },
+          baggageCabin: { type: String },
+          fareClass: { type: String },
+          fareRules: { type: Schema.Types.Mixed },
+        },
+        { _id: false },
+      ),
+    },
 
     currency: { type: String, trim: true, uppercase: true, default: "INR" },
     amount: { type: Number },

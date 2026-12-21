@@ -157,6 +157,10 @@ import {
   flightSearchDefaults,
   publicRequest,
   fareOptionLabels,
+  fareTermsLine,
+  unsealRef,
+  verifiedRef,
+  FARE_RULES_WORDING,
 } from "../services/cstepFlightOptions.js";
 import {
   adminPrompted,
@@ -5276,6 +5280,10 @@ router.patch("/requests/:id/arrangements/:lineId/missing-amount", async (req: an
  *   POST /requests/:id/flight-options/acknowledge  requestor — one pick per
  *        direction: OPTIONS_SENT -> ARRANGING, picks pre-filled onto the
  *        FLIGHT lines (still fully editable)
+ *   POST /requests/:id/flight-options/rules        Desk — one search
+ *        result's cancellation / change rules, read on demand and cached
+ *   GET  /requests/:id/flight-options/:optionId/rules  anyone who can read
+ *        the case — a sent option's rules (read at send; read now if not)
  *
  * mark-arranged then compares each pick with the FLIGHT line booked for
  * that direction (compareAcknowledgedFlights): recorded, flagged in the
@@ -5301,7 +5309,9 @@ async function seedArrangementsOnce(req: any, doc: any, uid: string): Promise<vo
 
 /** Per-user search budget — a search reaches the live suppliers. */
 const FLIGHT_SEARCH_WINDOW_MS = 10 * 60 * 1000;
-const FLIGHT_SEARCH_MAX = 30;
+const FLIGHT_SEARCH_MAX = Number(process.env.CSTEP_FLIGHT_SEARCH_MAX) || 30;
+/** The most a send waits for one fare's rules (all fares are read at once). */
+const SEND_RULES_MS = () => Number(process.env.CSTEP_SEND_RULES_TIMEOUT_MS) || 6000;
 const flightSearchLog = new Map<string, number[]>();
 function flightSearchAllowed(uid: string): boolean {
   const now = Date.now();
@@ -5398,11 +5408,13 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
     const raw: any[] = Array.isArray(req.body?.options) ? req.body.options : [];
     const options: any[] = [];
     const suppliers: Array<string | null> = [];
+    const refs: Array<string | undefined> = [];
     for (const o of raw) {
       const r = cleanSentOption(o, String(doc._id));
       if ("error" in r) return res.status(400).json({ error: r.error });
       options.push(r.option);
       suppliers.push(r.supplier);
+      refs.push(r.ref);
     }
     const counts = { ONWARD: 0, RETURN: 0 };
     for (const o of options) counts[o.direction as "ONWARD" | "RETURN"]++;
@@ -5413,6 +5425,24 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
       }
     }
     const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 500) : "";
+
+    // Each LIVE option goes out with its full cancellation / change rules —
+    // read now (or kept from the Desk's "See fare rules"), so the traveller
+    // sees complete rules on the few fares sent, without slowing any search.
+    // All fares at once, each given SEND_RULES_MS at most: the send never
+    // waits longer. A fare not read by then goes out without rules; its read
+    // carries on and lands in the cache under rulesKey, where the
+    // requestor's "See fare rules" (GET …/rules) finds it.
+    const { cachedFareRules, withinMs } = await import("../services/cstepFareRules.js");
+    const rulesKeys = options.map((_o, i) => (refs[i] ? `${doc._id}|${raw[i]?.sig}` : undefined));
+    await Promise.all(
+      options.map(async (o, i) => {
+        const ref = refs[i] ? unsealRef(refs[i]) : null;
+        if (!ref || !rulesKeys[i]) return;
+        const rules = await withinMs(cachedFareRules(rulesKeys[i]!, ref, { refundable: o.refundable }), SEND_RULES_MS());
+        if (rules) o.fareRules = rules;
+      }),
+    );
 
     const uid = ownerId(req);
     const prev: any = doc.flightOptions;
@@ -5429,7 +5459,7 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
     // The supplier behind each LIVE option — records only (select: false).
     const stored: any[] = (doc.flightOptions as any).options;
     doc.flightOptionSuppliers = stored
-      .map((o: any, i: number) => (suppliers[i] ? { optionId: o._id, supplier: suppliers[i] } : null))
+      .map((o: any, i: number) => (suppliers[i] ? { optionId: o._id, supplier: suppliers[i], ...(refs[i] ? { ref: refs[i], rulesKey: rulesKeys[i] } : {}) } : null))
       .filter(Boolean) as any;
     doc.status = "OPTIONS_SENT";
     await doc.save();
@@ -5442,7 +5472,7 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
           .map((o, i) => ({ o, i }))
           .filter(({ o }) => o.direction === d)
           .map(({ o, i }) => {
-            const tags = [labels.get(i)?.toLowerCase(), o.source === "MANUAL" ? "added by Desk" : ""].filter(Boolean);
+            const tags = [labels.get(i)?.toLowerCase(), o.source === "MANUAL" ? "added by Desk" : "", fareTermsLine(o)].filter(Boolean);
             return `${o.flightNo}${tags.length ? ` (${tags.join(", ")})` : ""}`;
           });
         return `${d === "ONWARD" ? "Onward" : "Return"}: ${picks.join(", ")}`;
@@ -5465,6 +5495,64 @@ router.post("/requests/:id/flight-options", async (req: any, res: any) => {
   } catch (err: any) {
     console.error("[CSTEP flight-options send]", err?.message);
     res.status(500).json({ error: err?.message || "Failed to send flight options" });
+  }
+});
+
+/** One search result's rules, for the Desk's "See fare rules": read from the
+ * result's sealed ref on first ask, then kept per fare. The answer never
+ * names the supplier. */
+router.post("/requests/:id/flight-options/rules", async (req: any, res: any) => {
+  try {
+    const doc = await loadRequest(req, req.params.id);
+    if (!doc) return res.status(404).json({ error: "Travel request not found" });
+    if (!(await callerCanArrangeForTraveller(req, doc.travelerProfileId))) {
+      return res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can perform this action" });
+    }
+    const o = req.body?.option;
+    const ref = verifiedRef(o, String(doc._id));
+    if (!ref) return res.status(400).json({ error: "Fare rules are read for search fares only — search again" });
+    const { cachedFareRules } = await import("../services/cstepFareRules.js");
+    const rules = await cachedFareRules(`${doc._id}|${o.sig}`, ref, { refundable: o.refundable });
+    res.json({ ok: true, rules: { ...rules, wording: FARE_RULES_WORDING } });
+  } catch (err: any) {
+    console.error("[CSTEP flight-options rules]", err?.message);
+    res.status(500).json({ error: "Could not read the fare rules" });
+  }
+});
+
+/** A sent option's rules: as read at send, else read now from the sealed ref
+ * kept on the case (and stored on the option). */
+router.get("/requests/:id/flight-options/:optionId/rules", async (req: any, res: any) => {
+  try {
+    const doc = await loadRequest(req, req.params.id);
+    if (!doc) return res.status(404).json({ error: "Travel request not found" });
+    const uid = ownerId(req);
+    if (String(doc.createdBy) !== uid && !(await callerCanViewTraveller(req, doc.travelerProfileId))) {
+      return res.status(403).json({ error: "Not authorized to view this travel request" });
+    }
+    const fo: any = doc.flightOptions;
+    const option = (fo?.options || []).find((x: any) => String(x._id) === String(req.params.optionId));
+    if (!option) return res.status(404).json({ error: "Flight option not found" });
+    const { cachedFareRules, unavailable } = await import("../services/cstepFareRules.js");
+    const send = (rules: any) => res.json({ ok: true, rules: { ...rules, wording: FARE_RULES_WORDING } });
+    if (option.fareRules?.status === "OK") return send(option.fareRules.toObject ? option.fareRules.toObject() : option.fareRules);
+    if (option.source === "MANUAL") return send({ ...unavailable(), note: "Added by the Travel Desk — the fare's rules are confirmed at booking." });
+    const withRefs: any = await CstepTravelRequest.findById(doc._id).select("+flightOptionSuppliers").lean();
+    const entry = (withRefs?.flightOptionSuppliers || []).find((s: any) => String(s.optionId) === String(option._id));
+    const ref = entry?.ref ? unsealRef(entry.ref) : null;
+    if (!ref) return send(option.fareRules || unavailable());
+    // The send's key: a read that outran the send is in the cache under it.
+    const rules = await cachedFareRules(entry.rulesKey || `${doc._id}|opt:${option._id}`, ref, { refundable: option.refundable });
+    if (rules.status === "OK") {
+      await CstepTravelRequest.updateOne(
+        { _id: doc._id, "flightOptions.options._id": option._id },
+        { $set: { "flightOptions.options.$.fareRules": rules } },
+      );
+    }
+    send(rules);
+  } catch (err: any) {
+    console.error("[CSTEP flight-options option rules]", err?.message);
+    res.status(500).json({ error: "Could not read the fare rules" });
   }
 });
 
@@ -5589,8 +5677,15 @@ async function prefillFlightLine(req: any, doc: any, pick: any, sentBy: any): Pr
   if (pick.date) line.travelDate = pick.date;
   if (pick.depTime) line.travelTime = pick.depTime;
   if (!line.details) {
-    line.details = [pick.airline, pick.flightNo, pick.depTime && pick.arrTime ? `${pick.depTime}–${pick.arrTime}` : pick.depTime].filter(Boolean).join(" ");
+    const terms = fareTermsLine(pick);
+    line.details = [pick.airline, pick.flightNo, pick.depTime && pick.arrTime ? `${pick.depTime}–${pick.arrTime}` : pick.depTime].filter(Boolean).join(" ") + (terms ? ` · ${terms}` : "");
   }
+  // The fare as acknowledged — type, refundability, baggage, rules — kept on
+  // the line for the booking and the record (replaced on every pre-fill).
+  const terms: any = {};
+  for (const k of ["fareType", "refundable", "baggageCheckIn", "baggageCabin", "fareClass"] as const) if (pick[k] !== undefined && pick[k] !== null) terms[k] = pick[k];
+  if (pick.fareRules) terms.fareRules = pick.fareRules.toObject ? pick.fareRules.toObject() : pick.fareRules;
+  line.ackFareTerms = Object.keys(terms).length ? terms : undefined;
   if (Number(pick.fare) > 0 && (pick.currency || "INR") === "INR") {
     const amt = computeArrangementAmountFields({ amount: pick.fare, currency: "INR" });
     if (amt.ok && amt.touched) {

@@ -26,6 +26,8 @@ process.env.FRONTEND_ORIGIN = "http://localhost:5173";
 process.env.S3_BUCKET ||= "qc-unused";
 process.env.GEMINI_API_KEY ||= "qc-unused";
 process.env.TBO_ENV = "mock";
+// More searches than one Desk user may run in 10 minutes (30 by default).
+process.env.CSTEP_FLIGHT_SEARCH_MAX = "500";
 
 vi.mock("../utils/mailer.js", () => ({ sendMail: vi.fn(async () => ({ ok: true })) }));
 vi.mock("../utils/s3Upload.js", () => ({
@@ -197,7 +199,7 @@ describe("send", () => {
     expect(e.comment).toContain("Sent 4 flight option(s) — live fares, confirmed at booking");
     expect(e.comment).toContain("QP-1402 (added by Desk)");
     // The mock's first flight comes at two fares — both sent, each labelled.
-    expect(e.comment).toContain("Onward: 6E-2341 (fare option 1), 6E-2341 (fare option 2)");
+    expect(e.comment).toContain("Onward: 6E-2341 (fare option 1, Saver · Non-refundable · Check-in 15 kg · Cabin 7 kg), 6E-2341 (fare option 2, Flexi · Refundable · Check-in 20 kg · Cabin 7 kg)");
     expect(e.comment).not.toMatch(SUPPLIER_NAME);
     expect(events()).toContain("FLIGHT_OPTIONS_SENT");
     // The traveller sees the acknowledge action, the Desk does not.
@@ -231,6 +233,135 @@ describe("send", () => {
     const res = await call("post", ACT.official, `/requests/${id}/flight-options`, { options: r.slice(0, 2) });
     expect(res.status).toBe(409);
     expect((await detail(id)).canSendFlightOptions).toBe(false);
+  });
+});
+
+describe("fare attributes + fare rules", () => {
+  it("search: every result carries its fare's terms; the two same-flight fares differ (Saver vs Flexi)", async () => {
+    const id = await approved();
+    const r = ok(await search(id, "ONWARD")).body.results;
+    const same = r.filter((o: any) => o.flightNo === "6E-2341");
+    expect(same.map((o: any) => [o.fareType, o.refundable, o.baggageCheckIn, o.baggageCabin])).toEqual([
+      ["Saver", false, "15 kg", "7 kg"],
+      ["Flexi", true, "20 kg", "7 kg"],
+    ]);
+    expect(r.every((o: any) => typeof o.refundable === "boolean" && o.baggageCheckIn)).toBe(true);
+    // No rules on the search itself — they are read on demand.
+    expect(r.some((o: any) => "fareRules" in o)).toBe(false);
+  });
+
+  it("See fare rules (Desk): read on first ask, kept per fare, never names the supplier; the traveller can't ask", async () => {
+    const { fareRuleFetchCount } = await import("../services/cstepFareRules.js");
+    const id = await approved();
+    const [saver, flexi] = ok(await search(id, "ONWARD")).body.results.filter((o: any) => o.flightNo === "6E-2341");
+    const before = fareRuleFetchCount();
+    const a = ok(await call("post", ACT.official, `/requests/${id}/flight-options/rules`, { option: flexi })).body.rules;
+    expect(a).toMatchObject({ status: "OK", wording: "Fare rules as of search · confirmed at booking" });
+    expect(a.cancellation).toEqual([
+      { window: "3 days and above before departure", charge: "₹1,500" },
+      { window: "up to 3 days before departure", charge: "₹3,000" },
+    ]);
+    expect(fareRuleFetchCount()).toBe(before + 1);
+    // Asked again: from the cache, no second supplier call.
+    const again = ok(await call("post", ACT.official, `/requests/${id}/flight-options/rules`, { option: flexi })).body.rules;
+    expect(again.cancellation).toEqual(a.cancellation);
+    expect(fareRuleFetchCount()).toBe(before + 1);
+    const s = ok(await call("post", ACT.official, `/requests/${id}/flight-options/rules`, { option: saver })).body.rules;
+    expect(s.cancellation).toEqual([{ window: "Any time before departure", charge: "Non-refundable" }]);
+    expect(visible(a) + visible(s)).not.toMatch(SUPPLIER_NAME);
+    expect((await call("post", ACT.traveller, `/requests/${id}/flight-options/rules`, { option: flexi })).status).toBe(403);
+    // An edited result is no longer a search fare.
+    expect((await call("post", ACT.official, `/requests/${id}/flight-options/rules`, { option: { ...flexi, refundable: false } })).status).toBe(400);
+  });
+
+  it("send: the attributes and the full rules are recorded on each LIVE option (rules read once — the Desk's earlier look counts)", async () => {
+    const { fareRuleFetchCount } = await import("../services/cstepFareRules.js");
+    const id = await approved();
+    const [saver, flexi] = ok(await search(id, "ONWARD")).body.results.filter((o: any) => o.flightNo === "6E-2341");
+    ok(await call("post", ACT.official, `/requests/${id}/flight-options/rules`, { option: flexi }));
+    const before = fareRuleFetchCount();
+    ok(await call("post", ACT.official, `/requests/${id}/flight-options`, { options: [saver, flexi] }));
+    expect(fareRuleFetchCount()).toBe(before + 1); // only the saver was new
+    const opts = (await detail(id, ACT.traveller)).request.flightOptions.options;
+    expect(opts.map((o: any) => [o.fareType, o.refundable, o.baggageCheckIn, o.fareRules?.status])).toEqual([
+      ["Saver", false, "15 kg", "OK"],
+      ["Flexi", true, "20 kg", "OK"],
+    ]);
+    expect(opts[1].fareRules).toMatchObject({ wording: "Fare rules as of search · confirmed at booking", change: [{ window: "3 days and above before departure", charge: "₹1,250" }, { window: "up to 3 days before departure", charge: "₹2,250" }] });
+    expect(typeof opts[1].fareRules.asOf).toBe("string");
+    expect(visible(opts)).not.toMatch(SUPPLIER_NAME);
+    // The sealed ref is kept server-side only, for a later read.
+    const raw: any = await col(mongoose.model("CstepTravelRequest").collection.name).findOne({ _id: new mongoose.Types.ObjectId(id) });
+    expect(raw.flightOptionSuppliers.every((s: any) => typeof s.ref === "string" && s.ref.length > 20)).toBe(true);
+  });
+
+  it("send never waits on a slow supplier: 4 fares, rules read in parallel, each capped — the late ones reach the traveller's GET from the cache", async () => {
+    const { fareRuleFetchCount } = await import("../services/cstepFareRules.js");
+    const id = await approved();
+    const r = ok(await search(id, "ONWARD")).body.results.slice(0, 4);
+    process.env.CSTEP_MOCK_FARE_RULES_DELAY_MS = "1500"; // every fare's rules take 1.5 s
+    process.env.CSTEP_SEND_RULES_TIMEOUT_MS = "300";
+    try {
+      const before = fareRuleFetchCount();
+      const t0 = Date.now();
+      ok(await call("post", ACT.official, `/requests/${id}/flight-options`, { options: r }));
+      const took = Date.now() - t0;
+      // In parallel and capped: one cap (300 ms) plus the send's own work —
+      // not 4 × 1.5 s, not even one 1.5 s read.
+      console.log(`[send timing] 4 fares, rules 1.5 s each, cap 300 ms -> send took ${took} ms`);
+      expect(took).toBeLessThan(1200);
+      expect(fareRuleFetchCount()).toBe(before + 4);
+      const opts = (await detail(id, ACT.traveller)).request.flightOptions.options;
+      expect(opts).toHaveLength(4);
+      expect(opts.every((o: any) => o.source === "LIVE" && typeof o.refundable === "boolean")).toBe(true);
+      expect(opts.some((o: any) => o.fareRules)).toBe(false); // went out without rules
+      // The reads finish after the send; the traveller's "See fare rules" finds them — no new supplier call.
+      await new Promise((res) => setTimeout(res, 1600));
+      const g = ok(await call("get", ACT.traveller, `/requests/${id}/flight-options/${opts[0]._id}/rules`)).body.rules;
+      expect(g.status).toBe("OK");
+      expect(fareRuleFetchCount()).toBe(before + 4);
+      expect((await detail(id)).request.flightOptions.options[0].fareRules.status).toBe("OK");
+    } finally {
+      delete process.env.CSTEP_MOCK_FARE_RULES_DELAY_MS;
+      delete process.env.CSTEP_SEND_RULES_TIMEOUT_MS;
+    }
+  });
+
+  it("a sent option's rules: GET for the traveller (stored), a typed option says it's confirmed at booking, a stranger gets 403", async () => {
+    const { id, options } = await sent();
+    const live = options.find((o: any) => o.source === "LIVE");
+    const manual = options.find((o: any) => o.source === "MANUAL");
+    const r = ok(await call("get", ACT.traveller, `/requests/${id}/flight-options/${live._id}/rules`)).body.rules;
+    expect(r).toMatchObject({ status: "OK", wording: "Fare rules as of search · confirmed at booking" });
+    const m = ok(await call("get", ACT.traveller, `/requests/${id}/flight-options/${manual._id}/rules`)).body.rules;
+    expect(m).toMatchObject({ status: "UNAVAILABLE" });
+    expect(m.note).toMatch(/Added by the Travel Desk/);
+    expect((await call("get", ACT.stranger, `/requests/${id}/flight-options/${live._id}/rules`)).status).toBe(403);
+  });
+
+  it("a sent option with no rules yet reads them on first ask, from the ref kept on the case, and stores them", async () => {
+    const { id, options } = await sent();
+    const live = options.find((o: any) => o.source === "LIVE");
+    const name = mongoose.model("CstepTravelRequest").collection.name;
+    await col(name).updateOne({ _id: new mongoose.Types.ObjectId(id), "flightOptions.options._id": new mongoose.Types.ObjectId(live._id) }, { $unset: { "flightOptions.options.$.fareRules": "" } });
+    const r = ok(await call("get", ACT.traveller, `/requests/${id}/flight-options/${live._id}/rules`)).body.rules;
+    expect(r.status).toBe("OK");
+    const stored = (await detail(id)).request.flightOptions.options.find((o: any) => o._id === live._id);
+    expect(stored.fareRules.status).toBe("OK");
+  });
+
+  it("acknowledge: the pick's terms go onto the FLIGHT line (details + ackFareTerms) and into the trail", async () => {
+    const { id, options } = await sent();
+    const flexi = options.find((o: any) => o.fareType === "Flexi");
+    const ret = options.find((o: any) => o.direction === "RETURN");
+    ok(await call("post", ACT.traveller, `/requests/${id}/flight-options/acknowledge`, { onwardOptionId: flexi._id, returnOptionId: ret._id }));
+    const d = await detail(id);
+    const on = d.arrangements.find((a: any) => a.arrangedType === "FLIGHT" && a.direction === "ONWARD");
+    expect(on.ackFareTerms).toMatchObject({ fareType: "Flexi", refundable: true, baggageCheckIn: "20 kg", baggageCabin: "7 kg", fareRules: { status: "OK" } });
+    expect(on.ackFareTerms.fareRules.cancellation.length).toBeGreaterThan(0);
+    const [e] = await trail(id, "ACKNOWLEDGE_FLIGHT_OPTIONS");
+    expect(e.comment).toContain("· Flexi · Refundable · Check-in 20 kg · Cabin 7 kg");
+    expect(visible(d)).not.toMatch(SUPPLIER_NAME);
   });
 });
 

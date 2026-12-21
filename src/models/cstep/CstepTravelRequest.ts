@@ -96,12 +96,33 @@ export interface ICstepFlightOption {
   fareLabel?: string;
   /** Retired 2026-12-21 (was always true); kept readable on older cases. */
   fareIndicative?: boolean;
+  /** What the search said about the fare (LIVE only; 2026-12-21). */
+  fareType?: string;
+  refundable?: boolean;
+  baggageCheckIn?: string;
+  baggageCabin?: string;
+  fareClass?: string;
+  /** Cancellation / change rules, read when the option was sent — as of search, confirmed at booking. */
+  fareRules?: ICstepFlightFareRules;
+}
+
+export interface ICstepFlightFareRules {
+  status: "OK" | "UNAVAILABLE";
+  asOf?: Date;
+  cancellation: Array<{ window: string; charge: string }>;
+  change: Array<{ window: string; charge: string }>;
+  note?: string;
+  wording?: string;
 }
 
 /** Which supplier a LIVE option came from — backend records only. */
 export interface ICstepFlightOptionSupplier {
   optionId: mongoose.Types.ObjectId;
   supplier: "TBO" | "BONTON";
+  /** The sealed search ref — to read the fare's rules later if they weren't read at send. */
+  ref?: string;
+  /** The rules-cache key the send used — a read that outran the send lands there. */
+  rulesKey?: string;
 }
 
 /** One direction's acknowledged-vs-booked comparison, written at mark-arranged. */
@@ -467,6 +488,19 @@ const CstepCabDetailsSchema = new Schema<ICstepCabDetails>(
   { _id: false },
 );
 
+const CstepFareRuleRowSchema = new Schema({ window: { type: String }, charge: { type: String } }, { _id: false });
+export const CstepFlightFareRulesSchema = new Schema<ICstepFlightFareRules>(
+  {
+    status: { type: String, enum: ["OK", "UNAVAILABLE"], required: true },
+    asOf: { type: Date },
+    cancellation: { type: [CstepFareRuleRowSchema], default: [] },
+    change: { type: [CstepFareRuleRowSchema], default: [] },
+    note: { type: String },
+    wording: { type: String },
+  },
+  { _id: false },
+);
+
 const CstepFlightOptionSchema = new Schema<ICstepFlightOption>({
   direction: { type: String, enum: ["ONWARD", "RETURN"], required: true },
   airline: { type: String, trim: true },
@@ -486,6 +520,12 @@ const CstepFlightOptionSchema = new Schema<ICstepFlightOption>({
   source: { type: String, enum: CSTEP_FLIGHT_OPTION_SOURCES, required: true },
   fareLabel: { type: String },
   fareIndicative: { type: Boolean },
+  fareType: { type: String, trim: true },
+  refundable: { type: Boolean },
+  baggageCheckIn: { type: String, trim: true },
+  baggageCabin: { type: String, trim: true },
+  fareClass: { type: String, trim: true },
+  fareRules: { type: CstepFlightFareRulesSchema },
 });
 
 const CstepFlightComparisonSchema = new Schema<ICstepFlightBookingComparison>(
@@ -716,7 +756,7 @@ const CstepTravelRequestSchema = new Schema<ICstepTravelRequest>(
     flightOptionSuppliers: {
       type: [
         new Schema(
-          { optionId: { type: Schema.Types.ObjectId, required: true }, supplier: { type: String, enum: ["TBO", "BONTON"], required: true } },
+          { optionId: { type: Schema.Types.ObjectId, required: true }, supplier: { type: String, enum: ["TBO", "BONTON"], required: true }, ref: { type: String }, rulesKey: { type: String } },
           { _id: false },
         ),
       ],

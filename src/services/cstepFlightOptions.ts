@@ -24,6 +24,13 @@
 //
 // Nothing here books or holds a fare: a search fare is the live fare when
 // searched, confirmed only at booking (LIVE_FARE_WORDING).
+//
+// Fare attributes (2026-12-21): every search result carries what the search
+// itself says about its fare — fare type / brand, refundable or not, check-in
+// and cabin baggage, booking class (fareAttributesOf) — signed with the rest,
+// so "Fare option 1 / 2" reads as Saver vs Flexi. The full cancellation /
+// change rules need one more supplier call per fare: fetched only on demand
+// (services/cstepFareRules.ts), from the sealed ref.
 import crypto from "crypto";
 import { env } from "../config/env.js";
 
@@ -38,6 +45,24 @@ const SUPPLIERS: readonly FlightSupplier[] = ["TBO", "BONTON"];
 
 /** The one wording for an option's fare, everywhere it is shown or stored. */
 export const LIVE_FARE_WORDING = "Live fare · confirmed at booking";
+/** The same for a fare's cancellation / change rules. */
+export const FARE_RULES_WORDING = "Fare rules as of search · confirmed at booking";
+
+/** One cancellation / change band, as shown: "4 hours to 3 days before departure" · "₹3,500". */
+export interface FareRuleRow {
+  window: string;
+  charge: string;
+}
+/** A fare's cancellation / change rules as any client sees them — never the supplier. */
+export interface FlightFareRules {
+  status: "OK" | "UNAVAILABLE";
+  /** When they were read (the search's rules, not the booking's). */
+  asOf: string;
+  cancellation: FareRuleRow[];
+  change: FareRuleRow[];
+  note?: string;
+  wording: string;
+}
 
 /** One flight as the Desk sees it in search results and as it is stored on the case. */
 export interface FlightOptionInput {
@@ -57,6 +82,15 @@ export interface FlightOptionInput {
   fare?: number;
   currency?: string;
   source: FlightOptionSource;
+  /** "Saver", "Flexi", "Corporate"… as the search names the fare. */
+  fareType?: string;
+  /** As the search states it; absent when it doesn't say. */
+  refundable?: boolean;
+  /** "15 kg", "1 piece", "None". */
+  baggageCheckIn?: string;
+  baggageCabin?: string;
+  /** Booking class (RBD), e.g. "T". Recorded, not shown. */
+  fareClass?: string;
 }
 
 export interface SignedFlightOption extends FlightOptionInput {
@@ -119,8 +153,74 @@ export function optionFromTboResult(r: AnyObj, direction: FlightDirection): Flig
     fare: Number.isFinite(fare) && fare > 0 ? Math.round(fare) : undefined,
     currency: String(r?.Fare?.Currency || "INR").toUpperCase(),
     source: "LIVE",
+    ...fareAttributesOf(r),
   };
   return opt.flightNo ? opt : null;
+}
+
+/* ── fare attributes (instant — on every search result) ──────────────── */
+
+const SUPPLIER_WORD = /\b(tbo|bonton)\b/i;
+const title = (s: string) => (/[a-z]/.test(s) ? s : s.toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase()));
+
+/** TBO ResultFareType codes → readable names. */
+const RESULT_FARE_TYPE: Record<string, string> = {
+  RegularFare: "Regular",
+  StudentFare: "Student",
+  ArmedForceFare: "Armed forces",
+  SeniorCitizenFare: "Senior citizen",
+  CorporateFare: "Corporate",
+};
+
+/** The fare's type / brand as the search names it: FareClassification.Type
+ * (TBO's fare family; Bonton's fare type is mapped there), else ResultFareType.
+ * TBO's "Publish" (its published-fare marker) reads "Regular". */
+export function fareTypeOf(r: AnyObj): string | undefined {
+  const raw = String(r?.FareClassification?.Type ?? "").trim() || String(r?.ResultFareType ?? "").trim();
+  if (!raw || SUPPLIER_WORD.test(raw)) return undefined;
+  if (RESULT_FARE_TYPE[raw]) return RESULT_FARE_TYPE[raw];
+  if (/^publish(ed)?(\s*fare)?$/i.test(raw)) return "Regular";
+  return title(raw.replace(/Fare$/, "").trim()).slice(0, 30) || undefined;
+}
+
+/** "15 Kg" / "15KG" / "15" → "15 kg"; "1 PC" → "1 piece"; "0 Kg" → "None". */
+export function bagText(v: unknown): string | undefined {
+  const s = String(v ?? "").trim();
+  if (!s) return undefined;
+  const kg = /^(\d+(?:\.\d+)?)\s*(kgs?|kilos?)?$/i.exec(s);
+  if (kg) return Number(kg[1]) === 0 ? "None" : `${Number(kg[1])} kg`;
+  const pc = /^(\d+)\s*(pcs?|pieces?|p)$/i.exec(s);
+  if (pc) return Number(pc[1]) === 0 ? "None" : `${pc[1]} piece${pc[1] === "1" ? "" : "s"}`;
+  return s.slice(0, 20);
+}
+
+/** What the search itself says about one result's fare — no extra call. */
+export function fareAttributesOf(r: AnyObj): Pick<FlightOptionInput, "fareType" | "refundable" | "baggageCheckIn" | "baggageCabin" | "fareClass"> {
+  const segs: AnyObj[] = Array.isArray(r?.Segments)
+    ? (r.Segments as any[]).flatMap((x: any) => (Array.isArray(x) ? x : [x])).filter(Boolean)
+    : [];
+  const first = segs[0] || {};
+  // TBO states IsRefundable on every result (the bundled mock: NonRefundable).
+  const refundable = typeof r?.IsRefundable === "boolean" ? r.IsRefundable : typeof r?.NonRefundable === "boolean" ? !r.NonRefundable : undefined;
+  const out: AnyObj = {
+    fareType: fareTypeOf(r),
+    refundable,
+    baggageCheckIn: bagText(first.Baggage),
+    baggageCabin: bagText(first.CabinBaggage),
+    fareClass: String(first?.Airline?.FareClass ?? "").trim().slice(0, 3) || undefined,
+  };
+  for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
+  return out;
+}
+
+/** "Flexi · Refundable · Check-in 20 kg · Cabin 7 kg" — the audit / pre-fill line. */
+export function fareTermsLine(o: AnyObj): string {
+  return [
+    o?.fareType,
+    o?.refundable === true ? "Refundable" : o?.refundable === false ? "Non-refundable" : "",
+    o?.baggageCheckIn ? `Check-in ${o.baggageCheckIn}` : "",
+    o?.baggageCabin ? `Cabin ${o.baggageCabin}` : "",
+  ].filter(Boolean).join(" · ");
 }
 
 /* ── signing ─────────────────────────────────────────────────────────── */
@@ -128,6 +228,7 @@ export function optionFromTboResult(r: AnyObj, direction: FlightDirection): Flig
 const SIGNED_FIELDS: Array<keyof FlightOptionInput> = [
   "direction", "airline", "airlineCode", "flightNo", "fromCode", "toCode", "fromCity", "toCity",
   "date", "depTime", "arrTime", "stops", "durationMin", "fare", "currency", "source",
+  "fareType", "refundable", "baggageCheckIn", "baggageCabin", "fareClass",
 ];
 
 function canonical(o: AnyObj): string {
@@ -137,44 +238,81 @@ function canonical(o: AnyObj): string {
 const secret = () => `cstep-flight-options:${env.JWT_SECRET}`;
 const sealKey = () => crypto.createHash("sha256").update(`cstep-flight-supplier:${env.JWT_SECRET}`).digest();
 
-/** The supplier, encrypted with a fresh IV — two results from one supplier look unrelated. */
-export function sealSupplier(s: FlightSupplier): string {
-  const iv = crypto.randomBytes(12);
-  const c = crypto.createCipheriv("aes-256-gcm", sealKey(), iv);
-  const ct = Buffer.concat([c.update(s, "utf8"), c.final()]);
-  return Buffer.concat([iv, c.getAuthTag(), ct]).toString("base64url");
+/** What a search result needs to fetch its fare rules later — server-only. */
+export interface FareRef {
+  supplier: FlightSupplier;
+  /** TBO's search session (FareRule needs it; it lives ~15 min). */
+  traceId?: string;
+  /** The result in that search (Bonton: "X2~<offer key>"). */
+  resultIndex?: string;
+  /** The short rules the search itself carried, if any (TBO MiniFareRules, flat). */
+  mini?: AnyObj[];
 }
 
-/** The sealed supplier back, or null if the ref was not sealed here. */
-export function unsealSupplier(ref: unknown): FlightSupplier | null {
+/** The fare's ref, encrypted with a fresh IV — two results from one supplier look unrelated. */
+export function sealRef(r: FareRef): string {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv("aes-256-gcm", sealKey(), iv);
+  const body = JSON.stringify({ s: r.supplier, t: r.traceId, ri: r.resultIndex, m: r.mini?.length ? r.mini : undefined });
+  const ct = Buffer.concat([c.update(body, "utf8"), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]).toString("base64url");
+}
+export const sealSupplier = (s: FlightSupplier) => sealRef({ supplier: s });
+
+/** The sealed ref back, or null if it was not sealed here. (A bare "TBO" /
+ * "BONTON" is a ref sealed before fare rules — the supplier alone.) */
+export function unsealRef(ref: unknown): FareRef | null {
   try {
     const buf = Buffer.from(String(ref || ""), "base64url");
     if (buf.length < 29) return null;
     const d = crypto.createDecipheriv("aes-256-gcm", sealKey(), buf.subarray(0, 12));
     d.setAuthTag(buf.subarray(12, 28));
     const s = Buffer.concat([d.update(buf.subarray(28)), d.final()]).toString("utf8");
-    return (SUPPLIERS as readonly string[]).includes(s) ? (s as FlightSupplier) : null;
+    if ((SUPPLIERS as readonly string[]).includes(s)) return { supplier: s as FlightSupplier };
+    const j = JSON.parse(s);
+    if (!(SUPPLIERS as readonly string[]).includes(j?.s)) return null;
+    return {
+      supplier: j.s,
+      ...(typeof j.t === "string" && j.t ? { traceId: j.t } : {}),
+      ...(typeof j.ri === "string" && j.ri ? { resultIndex: j.ri } : {}),
+      ...(Array.isArray(j.m) && j.m.length ? { mini: j.m } : {}),
+    };
   } catch {
     return null;
   }
+}
+export const unsealSupplier = (ref: unknown): FlightSupplier | null => unsealRef(ref)?.supplier ?? null;
+
+/** TBO's flat MiniFareRules, kept short enough to ride in a ref. */
+export function compactMiniRules(mini: unknown): AnyObj[] {
+  const flat = (Array.isArray(mini) ? mini : []).flat(2).filter((x: AnyObj) => x && typeof x === "object") as AnyObj[];
+  return flat
+    .filter((x) => /cancel|reissue|date\s*change|reschedul/i.test(String(x.Type ?? "")))
+    .slice(0, 12)
+    .map((x) => ({ JourneyPoints: x.JourneyPoints, Type: x.Type, From: x.From, To: x.To, Unit: x.Unit, Details: String(x.Details ?? "").slice(0, 80) }));
 }
 
 const mac = (o: AnyObj, caseId: string, supplier: string) =>
   crypto.createHmac("sha256", secret()).update(`${caseId}|${canonical(o)}|${supplier}`).digest("hex").slice(0, 32);
 
 /** Signed per case, so a result can't be replayed onto another case. */
-export function signOption(o: FlightOptionInput, caseId: string, supplier: FlightSupplier): SignedFlightOption {
-  return { ...o, ref: sealSupplier(supplier), sig: mac(o, caseId, supplier) };
+export function signOption(o: FlightOptionInput, caseId: string, supplier: FlightSupplier, from: Omit<FareRef, "supplier"> = {}): SignedFlightOption {
+  return { ...o, ref: sealRef({ supplier, ...from }), sig: mac(o, caseId, supplier) };
+}
+
+/** The ref of an untouched search result, or null (edited / typed / forged). */
+export function verifiedRef(o: AnyObj, caseId: string): FareRef | null {
+  if (!o || typeof o.sig !== "string" || o.source !== "LIVE") return null;
+  const ref = unsealRef(o.ref);
+  if (!ref) return null;
+  const a = Buffer.from(mac(o, caseId, ref.supplier));
+  const b = Buffer.from(o.sig);
+  return a.length === b.length && crypto.timingSafeEqual(a, b) ? ref : null;
 }
 
 /** The supplier of an untouched search result, or null (edited / typed / forged). */
 export function verifyOption(o: AnyObj, caseId: string): FlightSupplier | null {
-  if (!o || typeof o.sig !== "string" || o.source !== "LIVE") return null;
-  const supplier = unsealSupplier(o.ref);
-  if (!supplier) return null;
-  const a = Buffer.from(mac(o, caseId, supplier));
-  const b = Buffer.from(o.sig);
-  return a.length === b.length && crypto.timingSafeEqual(a, b) ? supplier : null;
+  return verifiedRef(o, caseId)?.supplier ?? null;
 }
 
 /* ── manual options ──────────────────────────────────────────────────── */
@@ -182,11 +320,11 @@ export function verifyOption(o: AnyObj, caseId: string): FlightSupplier | null {
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** Clean one option the Desk sent. Returns the stored shape, or an error. */
-export type StoredFlightOption = FlightOptionInput & { fareLabel: string };
+export type StoredFlightOption = FlightOptionInput & { fareLabel: string; fareRules?: FlightFareRules };
 export function cleanSentOption(
   o: AnyObj,
   caseId: string,
-): { ok: true; option: StoredFlightOption; supplier: FlightSupplier | null } | { ok: false; error: string } {
+): { ok: true; option: StoredFlightOption; supplier: FlightSupplier | null; ref?: string } | { ok: false; error: string } {
   const direction = o?.direction === "RETURN" ? "RETURN" : o?.direction === "ONWARD" ? "ONWARD" : null;
   if (!direction) return { ok: false, error: "Each option needs a direction (ONWARD or RETURN)" };
   const str = (v: unknown, max = 80) => (typeof v === "string" ? v.trim().slice(0, max) : "") || undefined;
@@ -200,7 +338,8 @@ export function cleanSentOption(
   }
   const fare = o?.fare === undefined || o?.fare === null || o?.fare === "" ? undefined : Number(o.fare);
   if (fare !== undefined && (!Number.isFinite(fare) || fare < 0)) return { ok: false, error: `Flight ${flightNo}: the fare must be a positive number` };
-  const supplier = verifyOption(o, caseId);
+  const ref = verifiedRef(o, caseId);
+  const supplier = ref?.supplier ?? null;
   const fromSearch = !!supplier;
   const option: StoredFlightOption = {
     direction,
@@ -222,8 +361,19 @@ export function cleanSentOption(
     // hand-typed flight is the Desk's own entry.
     source: fromSearch ? "LIVE" : "MANUAL",
     fareLabel: LIVE_FARE_WORDING,
+    // What the search said about the fare — only for an untouched (signed) result.
+    ...(fromSearch
+      ? {
+          fareType: str(o?.fareType, 30),
+          refundable: typeof o?.refundable === "boolean" ? o.refundable : undefined,
+          baggageCheckIn: str(o?.baggageCheckIn, 20),
+          baggageCabin: str(o?.baggageCabin, 20),
+          fareClass: str(o?.fareClass, 3),
+        }
+      : {}),
   };
-  return { ok: true, option, supplier };
+  for (const k of Object.keys(option) as Array<keyof StoredFlightOption>) if (option[k] === undefined) delete option[k];
+  return { ok: true, option, supplier, ...(fromSearch ? { ref: String(o.ref) } : {}) };
 }
 
 /* ── acknowledged vs booked ──────────────────────────────────────────── */
@@ -285,7 +435,8 @@ export function comparisonLine(c: BookingComparison): string {
 export function pickLine(o: AnyObj): string {
   const dir = o.direction === "RETURN" ? "Return" : "Onward";
   const times = o.depTime ? ` ${o.depTime}${o.arrTime ? `→${o.arrTime}` : ""}` : "";
-  return `${dir}: ${o.flightNo}${o.airline ? ` ${o.airline}` : ""}${o.date ? ` on ${o.date}` : ""}${times}${o.fare ? `, ${inr(o.fare)} (live fare, confirmed at booking)` : ""}`;
+  const terms = fareTermsLine(o);
+  return `${dir}: ${o.flightNo}${o.airline ? ` ${o.airline}` : ""}${o.date ? ` on ${o.date}` : ""}${times}${o.fare ? `, ${inr(o.fare)} (live fare, confirmed at booking)` : ""}${terms ? ` · ${terms}` : ""}`;
 }
 
 /* ── what a client gets ──────────────────────────────────────────────── */
@@ -301,7 +452,8 @@ export function publicFlightOptions(fo: AnyObj | null | undefined): AnyObj | nul
     ...fo,
     options: fo.options.map((o: AnyObj) => {
       const { fareIndicative: _drop, ...rest } = o || {};
-      return { ...rest, source: rest.source === "MANUAL" ? "MANUAL" : "LIVE", fareLabel: LIVE_FARE_WORDING };
+      const fareRules = rest.fareRules ? { ...rest.fareRules, wording: FARE_RULES_WORDING } : undefined;
+      return { ...rest, source: rest.source === "MANUAL" ? "MANUAL" : "LIVE", fareLabel: LIVE_FARE_WORDING, ...(fareRules ? { fareRules } : {}) };
     }),
   };
 }

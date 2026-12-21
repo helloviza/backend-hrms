@@ -11,7 +11,7 @@ import { flightRouteMargins } from "./sbtMargin.js";
 import { sellingFlightResults } from "./sbtQuote.js";
 import { addPgToSelling, bontonPgByResultIndex } from "./sbtFlightBalancer.js";
 import logger from "../utils/logger.js";
-import { optionFromTboResult, signOption, type FlightDirection, type FlightOptionInput, type SignedFlightOption } from "./cstepFlightOptions.js";
+import { compactMiniRules, optionFromTboResult, signOption, type FlightDirection, type FlightOptionInput, type SignedFlightOption } from "./cstepFlightOptions.js";
 
 /**
  * Mock only (TBO_ENV=mock): the bundled mock has one fare per flight; a real
@@ -20,10 +20,20 @@ import { optionFromTboResult, signOption, type FlightDirection, type FlightOptio
  */
 function withMockFareFamily(list: AnyObj[]): AnyObj[] {
   if (!list.length) return list;
-  const f = list[0];
+  // A real fare family differs in its terms, not only its price: the saver
+  // fare is non-refundable with less baggage, the flexi one refundable.
+  const f: AnyObj = { ...list[0], IsRefundable: false, FareClassification: { Type: "Saver" } };
   const up = (n: unknown) => (Number(n) > 0 ? Number(n) + 1200 : n);
-  const flexi = { ...f, ResultIndex: `${f.ResultIndex}-FLEXI`, Fare: { ...f.Fare, BaseFare: up(f.Fare?.BaseFare), PublishedFare: up(f.Fare?.PublishedFare), OfferedFare: up(f.Fare?.OfferedFare), TotalFare: up(f.Fare?.TotalFare) } };
-  return [...list, flexi];
+  const bags = (segs: any) => (Array.isArray(segs) ? segs.map((leg: any) => (Array.isArray(leg) ? leg.map((s: AnyObj) => ({ ...s, Baggage: "20 Kg" })) : { ...leg, Baggage: "20 Kg" })) : segs);
+  const flexi = {
+    ...f,
+    ResultIndex: `${f.ResultIndex}-FLEXI`,
+    IsRefundable: true,
+    FareClassification: { Type: "Flexi" },
+    Segments: bags(f.Segments),
+    Fare: { ...f.Fare, BaseFare: up(f.Fare?.BaseFare), PublishedFare: up(f.Fare?.PublishedFare), OfferedFare: up(f.Fare?.OfferedFare), TotalFare: up(f.Fare?.TotalFare) },
+  };
+  return [f, ...list.slice(1), flexi];
 }
 
 type AnyObj = Record<string, any>;
@@ -43,7 +53,7 @@ export interface CstepFlightSearchInput {
 }
 
 type SupplierStatus = "OK" | "OFF" | "ERROR" | "TIMEOUT";
-type SupplierRun = { list: AnyObj[]; status: SupplierStatus; message?: string };
+type SupplierRun = { list: AnyObj[]; status: SupplierStatus; message?: string; traceId?: string };
 
 export interface CstepFlightSearchResult {
   results: SignedFlightOption[];
@@ -83,12 +93,14 @@ export async function searchCstepFlights(req: AnyObj, caseId: string, input: Cst
   const cabinClass = Number(input.cabinClass) || 2;
   const base = { origin: input.origin, destination: input.destination, departDate: input.date };
 
-  const finish = (raw: Array<{ source: "TBO" | "BONTON"; list: AnyObj[] }>, suppliers: CstepFlightSearchResult["suppliers"]) => {
+  const finish = (raw: Array<{ source: "TBO" | "BONTON"; list: AnyObj[]; traceId?: string }>, suppliers: CstepFlightSearchResult["suppliers"]) => {
     const results: SignedFlightOption[] = [];
-    for (const { source, list } of raw) {
+    for (const { source, list, traceId } of raw) {
       for (const r of list.slice(0, RESULTS_CAP)) {
         const o = optionFromTboResult(r, input.direction);
-        if (o) results.push(signOption(o, caseId, source));
+        // Sealed with the result: what its fare rules are read from, on demand.
+        const from = { traceId, resultIndex: r?.ResultIndex ? String(r.ResultIndex) : undefined, mini: compactMiniRules(r?.MiniFareRules) };
+        if (o) results.push(signOption(o, caseId, source, from));
       }
     }
     results.sort(byDeparture);
@@ -109,7 +121,7 @@ export async function searchCstepFlights(req: AnyObj, caseId: string, input: Cst
     // exactly as a live TBO answer is.
     const net = withMockFareFamily(flatResults((mockFlightSearch as AnyObj)?.Response?.Results).map((r) => mockOnRoute(r, input)));
     const list = flatResults(sellingFlightResults(net, margins));
-    return finish([{ source: "TBO", list }], [{ source: "TBO", status: "OK", count: list.length }, { source: "BONTON", status: "OFF", count: 0 }]);
+    return finish([{ source: "TBO", list, traceId: String((mockFlightSearch as AnyObj)?.Response?.TraceId || "") || undefined }], [{ source: "TBO", status: "OK", count: list.length }, { source: "BONTON", status: "OFF", count: 0 }]);
   }
 
   const [tboOn, bontonOn] = await Promise.all([supplierOnFor("TBO", workspaceId), supplierOnFor("BONTON", workspaceId)]);
@@ -135,7 +147,7 @@ export async function searchCstepFlights(req: AnyObj, caseId: string, input: Cst
           return { list: [], status: "ERROR", message: message || "The supplier did not answer the search" };
         }
       }
-      return { list: flatResults(sellingFlightResults(raw, margins)), status: "OK" };
+      return { list: flatResults(sellingFlightResults(raw, margins)), status: "OK", traceId: resp?.TraceId ? String(resp.TraceId) : undefined };
     } catch (err: any) {
       const timedOut = err instanceof Timeout;
       if (!timedOut) logger.warn("[CSTEP flight options] TBO search failed", { error: err?.message });
@@ -168,7 +180,7 @@ export async function searchCstepFlights(req: AnyObj, caseId: string, input: Cst
   const [t, b] = await Promise.all([tbo(), bonton()]);
   return finish(
     [
-      { source: "TBO", list: t.list },
+      { source: "TBO", list: t.list, traceId: t.traceId },
       { source: "BONTON", list: b.list },
     ],
     [
