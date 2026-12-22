@@ -10,7 +10,7 @@
 //   GET /api/cstep/hotel-photos/:token/:n   → image bytes      (n = 0 is the thumbnail)
 import { Router } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
-import { CSTEP_HOTEL_PHOTOS_MAX, fetchHotelPhoto, hotelCodeOfToken, hotelPhotoUrls } from "../services/cstepHotelPhotos.js";
+import { fetchHotelPhoto, hotelCodeOfToken, servablePhotoCount } from "../services/cstepHotelPhotos.js";
 
 const router = Router();
 
@@ -27,9 +27,10 @@ router.get("/:token", limiter, async (req: any, res: any) => {
   const code = hotelCodeOfToken(req.params.token);
   if (!code) return res.status(404).json({ error: "Not found" });
   try {
-    const urls = await hotelPhotoUrls(code);
-    res.setHeader("Cache-Control", "private, max-age=600");
-    res.json({ ok: true, count: Math.min(urls.length, CSTEP_HOTEL_PHOTOS_MAX) });
+    const count = await servablePhotoCount(code);
+    // Short when nothing can be served yet: the supplier may let us back in.
+    res.setHeader("Cache-Control", count ? "private, max-age=600" : "no-store");
+    res.json({ ok: true, count });
   } catch {
     res.json({ ok: true, count: 0 });
   }

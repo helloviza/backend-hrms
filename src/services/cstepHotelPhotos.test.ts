@@ -176,3 +176,86 @@ describe("GET /api/cstep/hotel-photos", () => {
     expect(r.headers["cache-control"]).toBe("no-store");
   });
 });
+
+describe("a supplier CDN that refuses our server", () => {
+  const A = "https://cdn.supplier.test/a.jpg";
+  const B = "https://cdn.supplier.test/b.jpg";
+  const C = "https://other.cdn.test/c.jpg";
+
+  it("403: 404 to the page, the host is skipped (no second ask), the count drops, and the log says why", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    catalogue.set("H1", [A, B, C]);
+    upstream({ [A]: { status: 403, type: "text/html", body: Buffer.from("<html>Access Denied</html>") }, [B]: {}, [C]: {} });
+    const t = P.photoTokenFor("H1");
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}`)).body.count).toBe(3);
+
+    const r0 = await request(app).get(`/api/cstep/hotel-photos/${t}/0`);
+    expect(r0.status).toBe(404);
+    expect(r0.text).not.toMatch(/supplier|Access Denied/);
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/1`)).status).toBe(404); // same host: not asked
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/2`)).status).toBe(200); // another host still works
+    expect(fetched).toEqual([A, C]);
+
+    const c = await request(app).get(`/api/cstep/hotel-photos/${t}`);
+    expect(c.body).toEqual({ ok: true, count: 1 });
+    const logged = warn.mock.calls.map((a) => String(a[0])).join("\n");
+    expect(logged).toMatch(/\[cstep-photo\] upstream photo failed host=cdn\.supplier\.test status=403 type=text\/html/);
+    warn.mockRestore();
+  });
+
+  it("every photo refused → count 0, not cached, so the gallery says 'No photos'", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    catalogue.set("H1", [A, B]);
+    upstream({ [A]: { status: 403 }, [B]: { status: 403 } });
+    const t = P.photoTokenFor("H1");
+    await request(app).get(`/api/cstep/hotel-photos/${t}/0`);
+    const c = await request(app).get(`/api/cstep/hotel-photos/${t}`);
+    expect(c.body.count).toBe(0);
+    expect(c.headers["cache-control"]).toBe("no-store");
+    warn.mockRestore();
+  });
+
+  it("a 200 HTML page instead of the image is a CDN challenge → refused like a 403", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    catalogue.set("H1", [A, B]);
+    upstream({ [A]: { type: "text/html", body: Buffer.from("<html>challenge</html>") }, [B]: {} });
+    const t = P.photoTokenFor("H1");
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/0`)).status).toBe(404);
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/1`)).status).toBe(404);
+    expect(fetched).toEqual([A]);
+    warn.mockRestore();
+  });
+
+  it("a 500 or a network error is logged but doesn't skip the host; logs are throttled", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    catalogue.set("H1", [A, B]);
+    upstream({ [A]: { status: 500 }, [B]: {} });
+    const t = P.photoTokenFor("H1");
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/0`)).status).toBe(404);
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/0`)).status).toBe(404);
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/1`)).status).toBe(200);
+    expect(warn.mock.calls.filter((a) => /status=500/.test(String(a[0])))).toHaveLength(1);
+
+    globalThis.fetch = (async () => {
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    }) as any;
+    P._resetCstepHotelPhotoCache();
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/0`)).status).toBe(404);
+    expect(warn.mock.calls.map((a) => String(a[0])).join("\n")).toMatch(/error=ECONNRESET/);
+    warn.mockRestore();
+  });
+
+  it("after the refusal window the host is asked again", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.CSTEP_HOTEL_PHOTO_REFUSAL_MS = "1";
+    catalogue.set("H1", [A]);
+    upstream({ [A]: { status: 403 } });
+    const t = P.photoTokenFor("H1");
+    await request(app).get(`/api/cstep/hotel-photos/${t}/0`);
+    await new Promise((r) => setTimeout(r, 5));
+    upstream({ [A]: {} });
+    expect((await request(app).get(`/api/cstep/hotel-photos/${t}/0`)).status).toBe(200);
+    delete process.env.CSTEP_HOTEL_PHOTO_REFUSAL_MS;
+    warn.mockRestore();
+  });
+});

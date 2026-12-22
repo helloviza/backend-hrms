@@ -138,26 +138,95 @@ export interface HotelPhotoBytes {
   contentType: string;
 }
 
+// ── Upstream refusals ────────────────────────────────────────────────────────
+// The supplier's image host sits behind a CDN that can refuse a server (a
+// 401/403/429, or an HTML page in place of the image). A refusal is per host,
+// not per photo, so the host is skipped for a while: no point asking twelve
+// times per hotel, and the gallery count stops offering photos that can't load.
+// Every failure is logged (throttled) — a silent 404 hid this once already.
+const REFUSAL_MS = () => Number(process.env.CSTEP_HOTEL_PHOTO_REFUSAL_MS) || 10 * 60 * 1000;
+const LOG_EVERY_MS = 10 * 60 * 1000;
+const refusedHosts = new Map<string, number>();
+const lastLogged = new Map<string, number>();
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "?";
+  }
+}
+
+function isRefused(host: string): boolean {
+  const until = refusedHosts.get(host);
+  if (until === undefined) return false;
+  if (Date.now() < until) return true;
+  refusedHosts.delete(host);
+  return false;
+}
+
+/** Server log only (never sent to a client): which host, and why. */
+function logFailure(host: string, reason: string) {
+  const k = `${host} ${reason}`;
+  const now = Date.now();
+  if (now - (lastLogged.get(k) ?? 0) < LOG_EVERY_MS) return;
+  lastLogged.set(k, now);
+  if (lastLogged.size > 500) lastLogged.delete(lastLogged.keys().next().value as string);
+  console.warn(`[cstep-photo] upstream photo failed host=${host} ${reason}`);
+}
+
+function refuse(host: string, reason: string) {
+  refusedHosts.set(host, Date.now() + REFUSAL_MS());
+  logFailure(host, `${reason} — host skipped for ${Math.round(REFUSAL_MS() / 60000)} min`);
+}
+
+/** How many of the hotel's photos can be served now (hosts refusing us don't count). */
+export async function servablePhotoCount(hotelCode: string): Promise<number> {
+  const urls = await hotelPhotoUrls(hotelCode);
+  return Math.min(urls.filter((u) => !isRefused(hostOf(u))).length, CSTEP_HOTEL_PHOTOS_MAX);
+}
+
 /** Photo n of a hotel, fetched server-side; null when there is none or it isn't an image. */
 export async function fetchHotelPhoto(hotelCode: string, n: number): Promise<HotelPhotoBytes | null> {
   if (!Number.isInteger(n) || n < 0 || n >= CSTEP_HOTEL_PHOTOS_MAX) return null;
   const urls = await hotelPhotoUrls(hotelCode);
   const url = urls[n];
   if (!url) return null;
+  const host = hostOf(url);
+  if (isRefused(host)) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS());
   try {
     // No cookies, no auth, no referrer: the upstream learns nothing about the viewer.
     const r = await fetch(url, { signal: controller.signal, redirect: "follow", headers: { Accept: "image/*" }, referrerPolicy: "no-referrer" } as any);
-    if (!r.ok) return null;
     const type = String(r.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    if (!IMAGE_TYPES.has(type)) return null;
+    if (r.status === 401 || r.status === 403 || r.status === 429) {
+      refuse(host, `status=${r.status} type=${type || "-"}`);
+      return null;
+    }
+    if (!r.ok) {
+      logFailure(host, `status=${r.status}`);
+      return null;
+    }
+    if (!IMAGE_TYPES.has(type)) {
+      // An HTML page where a photo should be is a CDN challenge, not a bad photo.
+      if (type === "text/html") refuse(host, `status=${r.status} type=text/html`);
+      else logFailure(host, `type=${type || "-"} not an allowed image`);
+      return null;
+    }
     const declared = Number(r.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > MAX_BYTES) return null;
+    if (Number.isFinite(declared) && declared > MAX_BYTES) {
+      logFailure(host, `too large (${declared} bytes)`);
+      return null;
+    }
     const body = Buffer.from(await r.arrayBuffer());
-    if (!body.length || body.length > MAX_BYTES) return null;
+    if (!body.length || body.length > MAX_BYTES) {
+      logFailure(host, `bad size (${body.length} bytes)`);
+      return null;
+    }
     return { body, contentType: type === "image/jpg" ? "image/jpeg" : type };
-  } catch {
+  } catch (e: any) {
+    logFailure(host, controller.signal.aborted ? `timeout after ${FETCH_TIMEOUT_MS()} ms` : `error=${e?.cause?.code || e?.name || "fetch failed"}`);
     return null;
   } finally {
     clearTimeout(timer);
@@ -168,4 +237,6 @@ export async function fetchHotelPhoto(hotelCode: string, n: number): Promise<Hot
 export function _resetCstepHotelPhotoCache() {
   listCache.clear();
   inflight.clear();
+  refusedHosts.clear();
+  lastLogged.clear();
 }
