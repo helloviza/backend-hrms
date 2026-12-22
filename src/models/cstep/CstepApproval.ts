@@ -98,7 +98,10 @@ export type CstepApprovalAction =
   | "SEND_FLIGHT_OPTIONS"
   | "WITHDRAW_FLIGHT_OPTIONS"
   | "ACKNOWLEDGE_FLIGHT_OPTIONS"
-  | "FLIGHT_BOOKING_COMPARED";
+  | "FLIGHT_BOOKING_COMPARED"
+  // Item 6 — a personal deviation recorded / changed / cleared on a FLIGHT line
+  | "FARE_DEVIATION_RECORDED"
+  | "FARE_DEVIATION_CLEARED";
 
 export interface ICstepApproval extends Document {
   workspaceId: mongoose.Types.ObjectId;
@@ -179,6 +182,8 @@ const CstepApprovalSchema = new Schema<ICstepApproval>({
       "WITHDRAW_FLIGHT_OPTIONS",
       "ACKNOWLEDGE_FLIGHT_OPTIONS",
       "FLIGHT_BOOKING_COMPARED",
+      "FARE_DEVIATION_RECORDED",
+      "FARE_DEVIATION_CLEARED",
     ],
     required: true,
   },

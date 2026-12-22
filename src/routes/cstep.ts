@@ -164,6 +164,21 @@ import {
   HOTEL_RULES_WORDING,
   MANUAL_HOTEL_RULES_WORDING,
 } from "../services/cstepFlightOptions.js";
+// Item 6 (2026-12-22) — the personal fare-deviation box on FLIGHT lines.
+import {
+  actualFareOf,
+  approvedBenchmarkFor,
+  approvedBenchmarks,
+  deviationAuditLine,
+  excessOf,
+  fareDeviationSummary,
+  legLabel,
+  inr as inrDev,
+  MAX_BENCHMARK_FARE_INR,
+  NATURE_LABEL,
+  refreshDeviation,
+  treatmentLine,
+} from "../services/cstepFareDeviation.js";
 // Hotel options (2026-12-21) — the hotel half of the same loop. The search
 // (services/cstepHotelSearch.ts) and its policy reads load SBT modules, so
 // they are imported lazily, like the flight search.
@@ -2620,7 +2635,9 @@ router.get("/requests/:id", async (req: any, res: any) => {
     // The Desk's search pre-fill: the request's route, its start defaulting
     // to the traveller's base (workLocation) when the request has no From.
     let flightSearch: ReturnType<typeof flightSearchDefaults> | undefined;
-    if (canSendFlightOptions) {
+    // Item 6 — the Desk records personal fare deviations on FLIGHT lines.
+    const canRecordFareDeviation = !isClaim && deskAuthority && FARE_DEVIATION_STATUSES.has(doc.status);
+    if (canSendFlightOptions || canRecordFareDeviation) {
       const tp: any = await TravellerProfile.findOne({ _id: doc.travelerProfileId, workspaceId: req.workspaceObjectId }).select("workLocation").lean();
       flightSearch = flightSearchDefaults(doc, tp?.workLocation);
     }
@@ -2685,6 +2702,11 @@ router.get("/requests/:id", async (req: any, res: any) => {
       canHandleChanges,
       canSendFlightOptions,
       ...(flightSearch ? { flightSearchDefaults: flightSearch } : {}),
+      canRecordFareDeviation,
+      // The acknowledged fare per direction (the APPROVED benchmark) — Desk only.
+      ...(canRecordFareDeviation ? { fareDeviationApproved: approvedBenchmarks(doc) } : {}),
+      // Recorded personal deviations — read-only for everyone who sees the case's bookings.
+      fareDeviationSummary: fareDeviationSummary(arrangements),
       ...(canSendFlightOptions ? { travelOptionKinds, hotelSearchDefaults: hotelSearchDefaults(doc) } : {}),
       canWithdrawFlightOptions,
       canAcknowledgeFlightOptions,
@@ -4916,6 +4938,8 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
       line.rateSource = amountResult.fields.rateSource;
       line.amountInr = amountResult.fields.amountInr;
     }
+    // Item 6 — a personal deviation reads the booked fare: re-compute its excess.
+    const deviationNote = amountResult.touched ? refreshDeviation(line) : null;
 
     await line.save();
 
@@ -4949,7 +4973,8 @@ router.patch("/requests/:id/arrangements/:lineId", async (req: any, res: any) =>
           ? line.vendorId
             ? ` | Vendor: ${line.vendorCode} ${line.vendorName}`
             : " | Vendor: cleared"
-          : ""),
+          : "") +
+        (deviationNote || ""),
       at: new Date().toISOString(),
     });
 
@@ -5285,6 +5310,7 @@ router.patch("/requests/:id/arrangements/:lineId/missing-amount", async (req: an
     line.rateDate = amountResult.fields.rateDate;
     line.rateSource = amountResult.fields.rateSource;
     line.amountInr = amountResult.fields.amountInr;
+    const deviationNote = refreshDeviation(line);
     await line.save();
 
     await CstepApproval.create({
@@ -5297,7 +5323,8 @@ router.patch("/requests/:id/arrangements/:lineId/missing-amount", async (req: an
       comment:
         `${line.arrangedType} — ${line.vendorCode} ${line.vendorName}: missing amount set` +
         ` | Amount: ${line.amount} ${line.currency}${line.currency !== "INR" ? ` (₹${line.amountInr})` : ""}` +
-        ` | ${line.paymentStatus === "PAID" ? "already paid" : "unpaid"}`,
+        ` | ${line.paymentStatus === "PAID" ? "already paid" : "unpaid"}` +
+        (deviationNote || ""),
       at: new Date().toISOString(),
     });
 
@@ -5305,6 +5332,198 @@ router.patch("/requests/:id/arrangements/:lineId/missing-amount", async (req: an
   } catch (err: any) {
     console.error("[CSTEP requests arrangements missing-amount PATCH]", err?.message);
     res.status(500).json({ error: err?.message || "Failed to set the amount" });
+  }
+});
+
+/* ─────────────────────────────────────────────────────────────────────
+ * Item 6 (2026-12-22) — the personal fare-deviation box, FLIGHT lines only.
+ *
+ *   PUT    /requests/:id/arrangements/:lineId/fare-deviation   Desk — mark
+ *          the leg a personal deviation, or change it: the approved
+ *          official fare (APPROVED / SEARCHED / MANUAL), the nature
+ *          (COMPANY_PAID / TRAVELLER_PAID), the official route and a note.
+ *          The actual fare is the line's own booked amount, never typed.
+ *   DELETE /requests/:id/arrangements/:lineId/fare-deviation   Desk — unmark.
+ *
+ * Both are JSON only (no upload). Recorded and audited; nothing is deducted
+ * and no settlement total changes — Finance applies the recovery / cap.
+ * The Desk may record it from ARRANGING until the settlement is finalized
+ * (the booking-document window), so a deviation found late still reaches
+ * Finance.
+ * ───────────────────────────────────────────────────────────────────── */
+const FARE_DEVIATION_STATUSES = new Set(["ARRANGING", "ARRANGED", "REPORT_PENDING", "REPORT_UNDER_APPROVAL", "REPORT_SUBMITTED"]);
+
+async function loadDeviationLine(req: any, res: any): Promise<{ doc: any; line: any } | null> {
+  const doc = await loadRequest(req, req.params.id);
+  if (!doc) {
+    res.status(404).json({ error: "Travel request not found" });
+    return null;
+  }
+  if (!(await callerCanArrangeForTraveller(req, doc.travelerProfileId))) {
+    res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can record a fare deviation" });
+    return null;
+  }
+  if (isClaimFormType(doc.formType) || !FARE_DEVIATION_STATUSES.has(doc.status)) {
+    res.status(409).json({ error: "A fare deviation is recorded on a trip being arranged or travelled, before its settlement is finalized" });
+    return null;
+  }
+  if (!mongoose.Types.ObjectId.isValid(req.params.lineId)) {
+    res.status(400).json({ error: "Invalid arrangement line id" });
+    return null;
+  }
+  const line = await CstepArrangement.findOne({ _id: req.params.lineId, workspaceId: req.workspaceObjectId, requestId: doc._id });
+  if (!line) {
+    res.status(404).json({ error: "Arrangement line not found" });
+    return null;
+  }
+  if (line.arrangedType !== "FLIGHT") {
+    res.status(409).json({ error: "A fare deviation is recorded on a flight" });
+    return null;
+  }
+  if (line.cancelled) {
+    res.status(409).json({ error: "This booking is cancelled — there is no fare to compare" });
+    return null;
+  }
+  return { doc, line };
+}
+
+const routeText = (v: unknown): string | undefined => {
+  const t = cleanStr(v);
+  return t ? t.slice(0, 80) : undefined;
+};
+
+router.put("/requests/:id/arrangements/:lineId/fare-deviation", async (req: any, res: any) => {
+  try {
+    const found = await loadDeviationLine(req, res);
+    if (!found) return;
+    const { doc, line } = found;
+    const body = req.body || {};
+
+    const nature = body.nature === "TRAVELLER_PAID" ? "TRAVELLER_PAID" : body.nature === "COMPANY_PAID" ? "COMPANY_PAID" : null;
+    if (!nature) return res.status(400).json({ error: "Say whether CSTEP paid this fare or the traveller did" });
+    const source = body.benchmarkSource;
+    let officialFrom = routeText(body.officialFrom);
+    let officialTo = routeText(body.officialTo);
+    let officialDate = cleanStr(body.officialDate);
+    if (officialDate && !isValidDateStr(officialDate)) return res.status(400).json({ error: "The official travel date is invalid" });
+    const note = cleanStr(body.note)?.slice(0, 500);
+
+    let benchmarkFareInr: number;
+    let benchmarkFlight: string | undefined;
+    let benchmarkOptionId: mongoose.Types.ObjectId | undefined;
+    const prevDev: any = line.fareDeviation;
+    if (body.keepBenchmark === true && prevDev && prevDev.benchmarkSource === source && source !== "APPROVED") {
+      // An edit of the nature / note only: the recorded benchmark stays as it
+      // was found (a searched fare keeps its source; it can't be re-signed).
+      benchmarkFareInr = Number(prevDev.benchmarkFareInr);
+      benchmarkFlight = prevDev.benchmarkFlight;
+      officialFrom = prevDev.officialFrom;
+      officialTo = prevDev.officialTo;
+      officialDate = prevDev.officialDate;
+    } else if (source === "APPROVED") {
+      // Read from the case — never the fare the browser sent.
+      const ack = approvedBenchmarkFor(doc, line.direction);
+      if (!ack) return res.status(409).json({ error: "There is no acknowledged fare for this direction — search the official route or enter the fare" });
+      benchmarkFareInr = ack.fareInr;
+      benchmarkFlight = ack.flight;
+      benchmarkOptionId = new mongoose.Types.ObjectId(ack.optionId);
+      officialFrom = officialFrom || ack.from;
+      officialTo = officialTo || ack.to;
+      officialDate = officialDate || ack.date;
+    } else if (source === "SEARCHED") {
+      // An untouched result of this case's search: margined, signed. An
+      // edited fare fails the signature — enter it by hand instead.
+      const o = body.option;
+      if (!o || o.kind === "HOTEL" || !verifiedRef(o, String(doc._id))) {
+        return res.status(400).json({ error: "That search result can't be verified — search again, or enter the fare by hand" });
+      }
+      const fare = Number(o.fare);
+      if (!(fare > 0) || String(o.currency || "INR").toUpperCase() !== "INR") {
+        return res.status(400).json({ error: "That search result has no rupee fare — enter the fare by hand" });
+      }
+      benchmarkFareInr = Math.round(fare * 100) / 100;
+      benchmarkFlight = [o.flightNo, o.airline].filter(Boolean).join(" ").slice(0, 80) || undefined;
+      officialFrom = routeText(o.fromCode) || officialFrom;
+      officialTo = routeText(o.toCode) || officialTo;
+      officialDate = isValidDateStr(o.date) ? o.date : officialDate;
+    } else if (source === "MANUAL") {
+      const fare = Number(body.benchmarkFareInr);
+      if (!Number.isFinite(fare) || fare <= 0) return res.status(400).json({ error: "Enter the approved official fare (above zero)" });
+      if (fare > MAX_BENCHMARK_FARE_INR) return res.status(400).json({ error: `Enter a fare up to ${inrDev(MAX_BENCHMARK_FARE_INR)}` });
+      benchmarkFareInr = Math.round(fare * 100) / 100;
+      benchmarkFlight = routeText(body.benchmarkFlight);
+    } else {
+      return res.status(400).json({ error: "benchmarkSource must be APPROVED, SEARCHED or MANUAL" });
+    }
+
+    const actualFareInr = actualFareOf(line);
+    const uid = new mongoose.Types.ObjectId(ownerId(req));
+    const prev: any = line.fareDeviation ? (line.fareDeviation as any).toObject?.() || line.fareDeviation : null;
+    const now = new Date();
+    line.fareDeviation = {
+      nature,
+      officialFrom,
+      officialTo,
+      officialDate,
+      benchmarkFareInr,
+      benchmarkSource: source,
+      benchmarkFlight,
+      benchmarkOptionId,
+      actualFareInr,
+      excessInr: excessOf(actualFareInr, benchmarkFareInr),
+      note,
+      // Who first marked it stays; an edit records who changed it.
+      markedBy: prev?.markedBy || uid,
+      markedAt: prev?.markedAt || now,
+      ...(prev ? { updatedBy: uid, updatedAt: now } : {}),
+    } as any;
+    await line.save();
+
+    await CstepApproval.create({
+      workspaceId: req.workspaceObjectId,
+      entityType: "REQUEST",
+      entityId: doc._id,
+      stage: "OFFICIAL",
+      actor: uid,
+      action: "FARE_DEVIATION_RECORDED",
+      ...adminOverrideMark(req),
+      comment: deviationAuditLine(line, line.fareDeviation, !!prev),
+      at: now.toISOString(),
+    });
+
+    res.json({ ok: true, line: line.toObject() });
+  } catch (err: any) {
+    console.error("[CSTEP fare-deviation PUT]", err?.message);
+    res.status(500).json({ error: "Failed to record the fare deviation" });
+  }
+});
+
+router.delete("/requests/:id/arrangements/:lineId/fare-deviation", async (req: any, res: any) => {
+  try {
+    const found = await loadDeviationLine(req, res);
+    if (!found) return;
+    const { doc, line } = found;
+    const prev: any = line.fareDeviation;
+    if (!prev) return res.status(409).json({ error: "This flight isn't marked a personal deviation" });
+    line.fareDeviation = undefined;
+    await line.save();
+    await CstepApproval.create({
+      workspaceId: req.workspaceObjectId,
+      entityType: "REQUEST",
+      entityId: doc._id,
+      stage: "OFFICIAL",
+      actor: new mongoose.Types.ObjectId(ownerId(req)),
+      action: "FARE_DEVIATION_CLEARED",
+      ...adminOverrideMark(req),
+      comment:
+        `Personal deviation removed — ${legLabel(line)}: was actual ${inrDev(prev.actualFareInr)} vs approved ${inrDev(prev.benchmarkFareInr)}` +
+        ` · ${NATURE_LABEL[prev.nature as "COMPANY_PAID" | "TRAVELLER_PAID"] || prev.nature} · ${treatmentLine(prev)}`,
+      at: new Date().toISOString(),
+    });
+    res.json({ ok: true, line: line.toObject() });
+  } catch (err: any) {
+    console.error("[CSTEP fare-deviation DELETE]", err?.message);
+    res.status(500).json({ error: "Failed to remove the fare deviation" });
   }
 });
 
@@ -5377,10 +5596,17 @@ router.post("/requests/:id/flight-options/search", async (req: any, res: any) =>
       return res.status(403).json({ error: "Only this traveller's Travel Desk or a CSTEP Admin can perform this action" });
     }
     if (isClaimFormType(doc.formType)) return res.status(409).json({ error: "A claim has no flights to arrange" });
-    if (!FLIGHT_OPTION_STATUSES.has(doc.status)) {
-      return res.status(409).json({ error: "Flight options are searched on an approved request, before its flights are booked" });
-    }
     const body = req.body || {};
+    // Item 6 — the same search prices the official route as a fare-deviation
+    // benchmark, through to the settlement (same margin, same signature).
+    const benchmark = body.purpose === "BENCHMARK";
+    if (benchmark ? !FARE_DEVIATION_STATUSES.has(doc.status) : !FLIGHT_OPTION_STATUSES.has(doc.status)) {
+      return res.status(409).json({
+        error: benchmark
+          ? "The official route is searched on a trip being arranged or travelled, before its settlement is finalized"
+          : "Flight options are searched on an approved request, before its flights are booked",
+      });
+    }
     const direction = body.direction === "RETURN" ? "RETURN" : body.direction === "ONWARD" ? "ONWARD" : null;
     const origin = String(body.origin || "").trim().toUpperCase();
     const destination = String(body.destination || "").trim().toUpperCase();

@@ -93,6 +93,40 @@ export function arrangementAmountGap(line: { amountInr?: number | null; amount?:
   return "has no amount";
 }
 
+/** Item 6 — where the approved official fare came from. APPROVED: the
+ * traveller's acknowledged option for that direction; SEARCHED: a live fare
+ * the Desk picked from the official-route search (signed, margined);
+ * MANUAL: typed / overridden by the Desk. */
+export const CSTEP_BENCHMARK_SOURCES = ["APPROVED", "SEARCHED", "MANUAL"] as const;
+export type CstepBenchmarkSource = (typeof CSTEP_BENCHMARK_SOURCES)[number];
+/** COMPANY_PAID: CSTEP paid the deviated fare — the excess is recoverable
+ * from the employee. TRAVELLER_PAID: the traveller paid and claims it — the
+ * reimbursement is capped at the approved fare, the excess is theirs. */
+export const CSTEP_DEVIATION_NATURES = ["COMPANY_PAID", "TRAVELLER_PAID"] as const;
+export type CstepDeviationNature = (typeof CSTEP_DEVIATION_NATURES)[number];
+
+export interface ICstepFareDeviation {
+  nature: CstepDeviationNature;
+  /** The official (approved) route this leg was benchmarked on. */
+  officialFrom?: string;
+  officialTo?: string;
+  officialDate?: string; // "YYYY-MM-DD" — the day the benchmark fare is for
+  benchmarkFareInr: number;
+  benchmarkSource: CstepBenchmarkSource;
+  /** What the benchmark was: the acknowledged / searched flight ("6E-2341 IndiGo"). */
+  benchmarkFlight?: string;
+  benchmarkOptionId?: mongoose.Types.ObjectId; // APPROVED — the acknowledged option
+  /** The line's booked INR fare when last computed (it is re-read on every amount change). */
+  actualFareInr?: number;
+  /** max(0, actual − benchmark); 0 when the deviation cost the same or less. */
+  excessInr: number;
+  note?: string;
+  markedBy: mongoose.Types.ObjectId; // ref User
+  markedAt: Date;
+  updatedBy?: mongoose.Types.ObjectId;
+  updatedAt?: Date;
+}
+
 export interface ICstepArrangement extends Document {
   workspaceId: mongoose.Types.ObjectId;
   requestId: mongoose.Types.ObjectId; // ref CstepTravelRequest
@@ -197,6 +231,11 @@ export interface ICstepArrangement extends Document {
   creditAgainstPaid?: boolean;
   arrangedBy?: mongoose.Types.ObjectId; // ref User — who last marked it ARRANGED
   arrangedAt?: Date;
+  /** Item 6 (2026-12-22) — a FLIGHT leg the traveller flew off the official
+   * route for personal reasons: the approved official fare (benchmark) vs
+   * this line's booked fare, and the excess. Recorded only — nothing is
+   * deducted; Finance applies the recovery / cap. See services/cstepFareDeviation.ts. */
+  fareDeviation?: ICstepFareDeviation;
 
   createdAt: Date;
   updatedAt: Date;
@@ -276,6 +315,28 @@ const CstepArrangementSchema = new Schema<ICstepArrangement>(
     creditAgainstPaid: { type: Boolean },
     arrangedBy: { type: Schema.Types.ObjectId, ref: "User" },
     arrangedAt: { type: Date },
+    fareDeviation: {
+      type: new Schema(
+        {
+          nature: { type: String, enum: CSTEP_DEVIATION_NATURES, required: true },
+          officialFrom: { type: String, trim: true },
+          officialTo: { type: String, trim: true },
+          officialDate: { type: String },
+          benchmarkFareInr: { type: Number, required: true },
+          benchmarkSource: { type: String, enum: CSTEP_BENCHMARK_SOURCES, required: true },
+          benchmarkFlight: { type: String, trim: true },
+          benchmarkOptionId: { type: Schema.Types.ObjectId },
+          actualFareInr: { type: Number },
+          excessInr: { type: Number, required: true, default: 0 },
+          note: { type: String, trim: true },
+          markedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+          markedAt: { type: Date, required: true },
+          updatedBy: { type: Schema.Types.ObjectId, ref: "User" },
+          updatedAt: { type: Date },
+        },
+        { _id: false },
+      ),
+    },
   },
   { timestamps: true },
 );
