@@ -442,7 +442,7 @@ async function loadManualBookingsForCustomer(
         "itinerary.tripType itinerary.legs " +
         "lineItems invoiceId",
     )
-    .populate("invoiceId", "invoiceNo invoiceDate status")
+    .populate("invoiceId", "invoiceNo invoiceDate status clientDetails.billToKind")
     .sort({ bookingDate: -1 })
     .limit(Math.min(2000, Math.max(1, opts.limit ?? 2000)))
     .lean();
@@ -454,11 +454,22 @@ async function loadManualBookingsForCustomer(
   // check (which may match on it), so nothing derived from it — the Traveler
   // ID lookup below — reaches the partner either.
   const partner = await partnerBookingIds(visible);
-  const filtered = visible.map((b) =>
-    partner.has(String(b._id))
-      ? { ...b, passengers: (b.passengers || []).map((p: any) => ({ ...p, email: "" })) }
-      : b,
-  );
+  const filtered = visible
+    .map((b) =>
+      partner.has(String(b._id))
+        ? { ...b, passengers: (b.passengers || []).map((p: any) => ({ ...p, email: "" })) }
+        : b,
+    )
+    // An invoice made out to a person (traveller billing) is not the company's:
+    // its status only (decision D4) — no number or date.
+    .map((b) => {
+      const inv = b.invoiceId;
+      if (!inv || typeof inv !== "object") return b;
+      const { clientDetails, ...rest } = inv;
+      return clientDetails?.billToKind === "INDIVIDUAL"
+        ? { ...b, invoiceId: { _id: inv._id, status: inv.status } }
+        : { ...b, invoiceId: rest };
+    });
 
   // Business Name — same value for every row (the caller's own tenant), no
   // cross-tenant lookup: Customer.findById(customerId), the id this whole

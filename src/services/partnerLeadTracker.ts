@@ -212,7 +212,15 @@ export function trackerRow(c: AnyObj, bookings: AnyObj[]) {
 /** One case as the partner's Student Cases lists it: the tracker row + its outcome. */
 export function partnerCaseRow(c: AnyObj, bookings: AnyObj[]) {
   const row = trackerRow(c, bookings);
-  return { ...row, outcome: outcomeOf(row.currentStep.state) };
+  // Status only (traveller billing, decision D4): whether a live invoice covers
+  // any of the case's bookings — never its amount, number, party or PDF. An
+  // invoice that stops being live puts its bookings back to CONFIRMED with
+  // invoiceId null, so this clears with it. Not on the student's own tracker.
+  const invoiced = bookings.some((b) => {
+    const s = str(b.status).toUpperCase();
+    return s !== "CANCELLED" && (s === "INVOICED" || !!b.invoiceId);
+  });
+  return { ...row, outcome: outcomeOf(row.currentStep.state), invoiced };
 }
 
 export function trackerCounts(rows: Array<{ bucket: Bucket; outcome: Outcome }>) {

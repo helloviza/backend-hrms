@@ -252,7 +252,10 @@ describe("caller-supplied workspaceId narrows but cannot widen", () => {
     // BOTH clauses present as separate $and entries — this is the specific
     // regression guard. Two sibling `filter.workspaceId = …` assignments would
     // leave only the caller-controlled one, erasing the gate.
-    expect(and.length).toBe(2);
+    // Third entry: the person gate (traveller billing — a tenant never sees an
+    // invoice made out to a person, routes/invoices.ts invoicePersonGate).
+    expect(and.length).toBe(3);
+    expect(and).toContainEqual({ "clientDetails.billToKind": { $ne: "INDIVIDUAL" } });
     expect(gateOf(filter).$or.map((a: any) => String(a.workspaceId)).sort())
       .toEqual([String(CWS_A), String(CUST_A)].sort());
 

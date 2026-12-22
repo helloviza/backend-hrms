@@ -459,6 +459,8 @@ const BLOCKS: Block[] = [
     },
     // Same arms as /insight, with the month starting on the IST calendar.
     run: async (r, c) => {
+      // invoiceReadScope carries the person gate: a tenant viewer never counts an
+      // invoice made out to a traveller as its own (traveller billing).
       const scoped = await invoiceReadScope(r);
       const [raised, paid, outstandingAgg] = await Promise.all([
         Invoice.countDocuments(scoped({ generatedAt: { $gte: c.monthStart }, status: { $ne: "CANCELLED" } })),

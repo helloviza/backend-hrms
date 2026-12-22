@@ -21,6 +21,13 @@ export interface TriggerContext {
   ownerId?: mongoose.Types.ObjectId | string | null
   variables: Record<string, string>
   eventDate?: Date
+  /**
+   * Replaces the automation row's titleTemplate for this one task (rendered
+   * with the same variables). The rows live per workspace in the DB, so a
+   * default-template change would not reach existing ones. Used for an invoice
+   * made out to a traveller: "Send invoice {{invoiceNo}} to traveller".
+   */
+  titleOverride?: string
 }
 
 function renderTemplate(template: string, variables: Record<string, string>): string {
@@ -123,7 +130,7 @@ export async function runTaskAutomation(
       return { task: null, outcome: 'open_task_exists' }
     }
 
-    const title = renderTemplate(automation.titleTemplate, context.variables)
+    const title = renderTemplate(context.titleOverride || automation.titleTemplate, context.variables)
     const description = automation.descriptionTemplate
       ? renderTemplate(automation.descriptionTemplate, context.variables)
       : undefined

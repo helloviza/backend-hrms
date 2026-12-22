@@ -12,7 +12,9 @@
 // THE RULES (PRD v1.1 — final):
 //   counted invoice   status SENT | PAYMENT_DECLARED | PAID, not isDemo, not D2C
 //                     (D2C = HOUSE customer, or the invoice is a
-//                     VisaApplication.d2cInvoiceId). DRAFT / CANCELLED = 0.
+//                     VisaApplication.d2cInvoiceId), not made out to a person
+//                     (clientDetails.billToKind INDIVIDUAL — traveller billing:
+//                     the traveller paid, not the company). DRAFT / CANCELLED = 0.
 //   earn base         (grandTotal − totalGST)
 //                     − Σ (cn.grandTotal − cn.totalGST) over ISSUED CNs of the invoice,
 //                     floored at 0. Invoice level only.
@@ -353,7 +355,7 @@ export async function planAccount(
   const invoices: any[] = keyToCustomer.size
     ? await Invoice.collection
         .find({ workspaceId: { $in: idForms(keyToCustomer.keys()) } as any },
-          { projection: { invoiceNo: 1, workspaceId: 1, status: 1, isDemo: 1, grandTotal: 1, totalGST: 1, invoiceDate: 1, createdAt: 1 } })
+          { projection: { invoiceNo: 1, workspaceId: 1, status: 1, isDemo: 1, grandTotal: 1, totalGST: 1, invoiceDate: 1, createdAt: 1, "clientDetails.billToKind": 1 } })
         .toArray()
     : [];
   const invoiceIds = invoices.map((i) => i._id);
@@ -414,7 +416,8 @@ export async function planAccount(
     const id = String(inv._id);
     const customerId = keyToCustomer.get(String(inv.workspaceId)) ?? null;
     const { gross, credited, base } = earnBaseOf(inv, cnsByInvoice.get(id) ?? []);
-    const counted = isCountedStatus(inv.status) && inv.isDemo !== true && !d2c.has(id) && !!customerId;
+    const counted = isCountedStatus(inv.status) && inv.isDemo !== true && !d2c.has(id) && !!customerId
+      && inv.clientDetails?.billToKind !== "INDIVIDUAL";
     if (counted) cumulative += base;
     states.push({
       invoiceId: id, invoiceNo: inv.invoiceNo ?? null, customerId, status: String(inv.status),
@@ -736,6 +739,7 @@ export async function touchNow(ref: { invoiceId?: unknown; creditNoteId?: unknow
 export async function customersMissingAccounts(): Promise<string[]> {
   const wsIds = await Invoice.collection.distinct("workspaceId", {
     status: { $in: [...COUNTED_STATUSES] }, isDemo: { $ne: true },
+    "clientDetails.billToKind": { $ne: "INDIVIDUAL" },
   });
   const wsRows: any[] = await CustomerWorkspace.collection
     .find({ _id: { $in: wsIds.filter((w: any) => isOid(w)).map((w: any) => new mongoose.Types.ObjectId(String(w))) } },

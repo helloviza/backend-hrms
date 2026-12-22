@@ -246,6 +246,15 @@ export interface CustomerWorkspaceDocument extends Document {
     lastResetMonth: string;
   };
 
+  /**
+   * Who Manual Booking invoices are made out to by default (traveller billing,
+   * docs/audits/traveller-billing-audit.md §7). Absent = COMPANY = as before.
+   * TRAVELLER: a booking needs a bill-to on it (ManualBooking.billTo, set by
+   * staff) before it can be invoiced. Saved only by PUT
+   * /api/superadmin/workspaces/:id/billing-mode.
+   */
+  billingMode?: "COMPANY" | "TRAVELLER";
+
   /** SBT invoicing settings (spec §3.7, D-10: staff only). */
   sbtBilling?: {
     /** A Personal (Razorpay) booking may be invoiced to the company. Default OFF. */
@@ -492,6 +501,9 @@ const CustomerWorkspaceSchema = new Schema<CustomerWorkspaceDocument>(
       currentMonthSpend: { type: Number, default: 0 },
       lastResetMonth: { type: String, default: '' },
     },
+
+    // Traveller billing (see the interface). No default: absent = COMPANY.
+    billingMode: { type: String, enum: ["COMPANY", "TRAVELLER"] },
 
     // SBT invoicing settings (staff only). No defaults: absent = OFF.
     sbtBilling: {

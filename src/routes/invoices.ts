@@ -66,8 +66,20 @@ function ownWorkspaceInvoiceClause(req: any): Record<string, any> {
   const ids = [...new Set([req.workspaceObjectId, req.workspace?.customerId].map((v) => String(v ?? "")))]
     .filter((v) => /^[a-f0-9]{24}$/i.test(v))
     .map((v) => new mongoose.Types.ObjectId(v));
-  return ids.length ? { workspaceId: { $in: ids } } : { _id: { $in: [] } };
+  return ids.length ? { workspaceId: { $in: ids }, ...NOT_BILLED_TO_PERSON } : { _id: { $in: [] } };
 }
+
+/**
+ * Traveller billing (docs/audits/traveller-billing-audit.md §3, decision D2):
+ * an invoice made out to a PERSON (clientDetails.billToKind INDIVIDUAL — a
+ * traveller billed on a partner's booking, or SBT "My name") keeps the
+ * company's workspaceId, so the partner's revenue share counts it, but it is
+ * not the company's dues and carries the person's details. Every company-facing
+ * read (portal list, PDF, declare-payment, credit notes, My Space overview)
+ * leaves it out. `$ne` also matches the field being absent, i.e. every
+ * existing invoice.
+ */
+export const NOT_BILLED_TO_PERSON = { "clientDetails.billToKind": { $ne: "INDIVIDUAL" } } as const;
 
 // GET /api/invoices/workspace/mine
 workspaceRouter.get("/mine", async (req: any, res: any) => {
@@ -253,7 +265,10 @@ import InvoiceNumberReservation from "../models/InvoiceNumberReservation.js";
 import { UserPermission } from "../models/UserPermission.js";
 import { storeInvoicePdf, presignArchivedInvoicePdf } from "../utils/invoicePdfStore.js";
 import { reservedIndexAvailable, RESERVED_INDEX_UNAVAILABLE_MESSAGE } from "../bootstrap/ensureInvoiceReissueIndexes.js";
-import { hasMixedBillTo, MIXED_BILL_TO, MIXED_BILL_TO_MESSAGE } from "../services/invoiceBillTo.js";
+import {
+  hasMixedBillTo, MIXED_BILL_TO, MIXED_BILL_TO_MESSAGE,
+  needsTravellerBillTo, TRAVELLER_BILL_TO_REQUIRED, TRAVELLER_BILL_TO_REQUIRED_MESSAGE,
+} from "../services/invoiceBillTo.js";
 
 
 /** Today's IST calendar date as YYYY-MM-DD, for the "settled today" stat.
@@ -387,7 +402,7 @@ async function invoiceOwnGate(req: any): Promise<Record<string, any> | null> {
  * invoices). Pushes onto `$and`; never reassigns it.
  */
 export async function invoiceReadScope(req: any): Promise<(base?: Record<string, any>) => Record<string, any>> {
-  const gates = [invoiceTenantClause(req), await invoiceOwnGate(req)].filter(Boolean) as Record<string, any>[];
+  const gates = [invoiceTenantClause(req), invoicePersonGate(req), await invoiceOwnGate(req)].filter(Boolean) as Record<string, any>[];
   return (base: Record<string, any> = {}) =>
     gates.length ? { ...base, $and: [...(base.$and ?? []), ...gates] } : base;
 }
@@ -404,8 +419,21 @@ export async function invoiceReadScope(req: any): Promise<(base?: Record<string,
 function invoiceInTenantScope(req: any, invoice: any): boolean {
   const gate = invoiceTenantClause(req);
   if (!gate) return true;
+  // Made out to a person (traveller billing): never the tenant's (NOT_BILLED_TO_PERSON).
+  if (invoice?.clientDetails?.billToKind === "INDIVIDUAL") return false;
   const allowed = (gate.$or ?? []).map((c: any) => String(c.workspaceId));
   return allowed.includes(String(invoice?.workspaceId ?? ""));
+}
+
+/**
+ * Traveller billing: a caller confined to one tenant (invoiceTenantClause not
+ * null) never sees an invoice made out to a person, even on its own
+ * workspace. Null — no restriction — for Super Admin and Plumtrips staff, who
+ * see and work them like any other. Kept apart from invoiceTenantClause, which
+ * is also matched against bookings and reservations.
+ */
+export function invoicePersonGate(req: any): Record<string, any> | null {
+  return invoiceTenantClause(req) ? { ...NOT_BILLED_TO_PERSON } : null;
 }
 
 /**
@@ -480,6 +508,8 @@ async function buildInvoiceReadFilter(req: any): Promise<Record<string, any>> {
   const gate = invoiceTenantClause(req);
   // Append, never reassign — reassigning $and is how the gate gets dropped.
   if (gate) filter.$and = [...(filter.$and ?? []), gate];
+  const person = invoicePersonGate(req);
+  if (person) filter.$and = [...(filter.$and ?? []), person];
   const own = await invoiceOwnGate(req);
   if (own) filter.$and = [...(filter.$and ?? []), own];
 
@@ -1025,16 +1055,23 @@ router.post("/bulk-generate", requirePermission("invoices", "WRITE"), async (req
     );
     const remainingIds = bookingIds.filter((id) => !generatedBookingIds.has(String(id)));
 
-    let failed: { bookingId: string; bookingRef: string; error: string }[] = [];
+    let failed: { bookingId: string; bookingRef: string; error: string; code?: string }[] = [];
     if (remainingIds.length) {
       const demoClause = isDemoUser ? { isDemo: true } : { isDemo: { $ne: true } };
       const skipped = await ManualBooking.find({
         _id: { $in: remainingIds.map((id) => new mongoose.Types.ObjectId(id)) },
         ...demoClause,
-      }).select("_id bookingRef status invoiceId").lean();
+      }).select("_id bookingRef status invoiceId workspaceId billTo").lean();
       const byId = new Map(skipped.map((b: any) => [String(b._id), b]));
+      // Traveller billing: the skipped booking's workspace mode (one read per client).
+      const skippedCustomerIds = [...new Set(skipped.map((b: any) => String(b.workspaceId)))];
+      const modeRows: any[] = skippedCustomerIds.length
+        ? await CustomerWorkspace.find({ customerId: { $in: skippedCustomerIds } }).select("customerId billingMode").lean()
+        : [];
+      const wsByCustomer = new Map(modeRows.map((w: any) => [String(w.customerId), w]));
       failed = remainingIds.map((id) => {
         const b: any = byId.get(String(id));
+        const noBillTo = !!b && needsTravellerBillTo(wsByCustomer.get(String(b.workspaceId)), b);
         const error = !b
           ? "Booking not found"
           : b.invoiceId
@@ -1043,8 +1080,13 @@ router.post("/bulk-generate", requirePermission("invoices", "WRITE"), async (req
           ? "Status is already INVOICED"
           : b.status === "CANCELLED"
           ? "Booking is CANCELLED"
+          : noBillTo
+          ? "Bill-to not set: this client's invoices are made out to the traveller"
           : "Generation skipped";
-        return { bookingId: String(id), bookingRef: b?.bookingRef ?? "", error };
+        return {
+          bookingId: String(id), bookingRef: b?.bookingRef ?? "", error,
+          ...(noBillTo && !b.invoiceId && !["INVOICED", "CANCELLED"].includes(b.status) ? { code: TRAVELLER_BILL_TO_REQUIRED } : {}),
+        };
       });
     }
 
@@ -1326,6 +1368,20 @@ router.post("/:id/add-bookings", requirePermission("invoices", "WRITE"), async (
       return res.status(400).json({
         error: `${alreadyInvoiced.length} booking(s) are already invoiced`,
         refs: alreadyInvoiced.map((b: any) => b.bookingRef),
+      });
+    }
+
+    // Traveller billing: in a TRAVELLER-mode workspace a booking needs a bill-to
+    // set by staff before it is invoiced (same rule as generate).
+    const addWs: any = await CustomerWorkspace.findOne({ customerId: String((newBookings as any[])[0].workspaceId) })
+      .select("billingMode").lean();
+    const missingBillTo = (newBookings as any[]).filter((b) => needsTravellerBillTo(addWs, b));
+    if (missingBillTo.length) {
+      return res.status(400).json({
+        error: TRAVELLER_BILL_TO_REQUIRED,
+        code: TRAVELLER_BILL_TO_REQUIRED,
+        message: TRAVELLER_BILL_TO_REQUIRED_MESSAGE,
+        refs: missingBillTo.map((b: any) => b.bookingRef),
       });
     }
 

@@ -121,7 +121,7 @@ async function creditContext(req: Request, customerId: string, ids: unknown[]): 
   // Only this company's invoices — a booking whose invoiceId points elsewhere
   // reads as "invoice missing" (earns 0, no invoice number), never as another's.
   const rows = (await Invoice.find({ _id: { $in: valid.map((id) => new mongoose.Types.ObjectId(id)) }, workspaceId: { $in: company } })
-    .select("invoiceNo invoiceDate status lineItems.bookingRef lineItems.rowType lineItems.description lineItems.amount")
+    .select("invoiceNo invoiceDate status lineItems.bookingRef lineItems.rowType lineItems.description lineItems.amount clientDetails.billToKind")
     .lean()) as AnyObj[];
   const own = rows.map((r) => r._id);
   const [creditNotes, totals] = await Promise.all([issuedCreditNotesFor(own, company), combinedLineTotals(rows, customerId)]);
@@ -317,7 +317,13 @@ async function loadPartnerBookings(
     const { partnerShare: _snap, _hasCost: _cost, ...safe } = b;
     const doc = {
       ...safe,
-      invoiceId: fullInv ? { invoiceNo: fullInv.invoiceNo, invoiceDate: fullInv.invoiceDate, status: fullInv.status } : null,
+      // Made out to the traveller (traveller billing): it still earns the
+      // partner its share, but the partner sees its status only (decision D4).
+      invoiceId: !fullInv
+        ? null
+        : fullInv.clientDetails?.billToKind === "INDIVIDUAL"
+          ? { status: fullInv.status }
+          : { invoiceNo: fullInv.invoiceNo, invoiceDate: fullInv.invoiceDate, status: fullInv.status },
       _wsName: wsName,
       _travelerId: tidMap[String(b.passengers?.[0]?.email || "").toLowerCase()] || "",
     };

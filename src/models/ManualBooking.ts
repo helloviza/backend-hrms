@@ -427,6 +427,21 @@ export interface IManualBooking extends Document {
     toName?: string;
     prospectCompanyName?: string;
   }>;
+  /**
+   * Bill-to changes made by staff (PUT/DELETE /api/admin/manual-bookings/:id/bill-to,
+   * services/manualBookingBillTo.ts). Append-only; absent until the first change.
+   */
+  billToHistory?: Array<{
+    at: Date;
+    by: Schema.Types.ObjectId;
+    byName?: string;
+    action: "SET" | "CLEAR";
+    fromKind?: string | null;
+    fromName?: string | null;
+    toKind?: string | null;
+    toName?: string | null;
+    toState?: string | null;
+  }>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -765,6 +780,26 @@ const ManualBookingSchema = new Schema<IManualBooking>(
         ),
       ],
       default: undefined, // absent until the first move
+    },
+    // See IManualBooking.billToHistory.
+    billToHistory: {
+      type: [
+        new Schema(
+          {
+            at: { type: Date, required: true },
+            by: { type: Schema.Types.ObjectId, ref: "User", required: true },
+            byName: { type: String },
+            action: { type: String, enum: ["SET", "CLEAR"], required: true },
+            fromKind: { type: String },
+            fromName: { type: String },
+            toKind: { type: String },
+            toName: { type: String },
+            toState: { type: String },
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined, // absent until the first change
     },
   },
   { timestamps: true },

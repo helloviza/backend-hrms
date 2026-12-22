@@ -347,6 +347,18 @@ describe("reconcileAccount — exclusions", () => {
     expect(r.cumulativeInr).toBe(0);
   });
 
+  it("an invoice made out to a person (traveller billing) counts for nothing — points or the ₹20L", async () => {
+    const c = await customer(); const ws = await workspace(c);
+    const company = await invoice(ws, "PAID", { taxable: 100_000 });
+    const person = await invoice(ws, "PAID", { taxable: 5_000_000 });
+    await setInvoice(person, { "clientDetails.billToKind": "INDIVIDUAL" });
+    const a = await accountOf(c);
+    const r: any = await L.reconcileAccount(a._id);
+    expect(r.cumulativeInr).toBe(100_000);
+    expect(await holding(a._id, person)).toEqual({ ON_THE_WAY: 0, LOCKED: 0, READY: 0 });
+    expect((await holding(a._id, company)).ON_THE_WAY + (await holding(a._id, company)).LOCKED + (await holding(a._id, company)).READY).toBeGreaterThan(0);
+  });
+
   it("the HOUSE customer never gets an account; a touch on a HOUSE invoice creates nothing", async () => {
     const inv = await invoice(HOUSE, "PAID");
     expect(await L.ensureAccountForCustomer(String(HOUSE_CUST))).toBeNull();

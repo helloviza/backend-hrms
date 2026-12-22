@@ -63,6 +63,8 @@ import { countedBookingMatch, countedStatusClause, countsInMetrics } from "../ut
 import { cancelLinksAfterBookingCancelled } from "../services/paymentRequests.js";
 import { itemKeyOf } from "../services/requestItems.js";
 import { clientLockFor, pricingLockFor, sbtStaffBooked } from "../services/manualBookingClientLock.js";
+import { BillToError, billToLockFor, billToPrefill, billingModeForCustomer, clearBookingBillTo, setBookingBillTo } from "../services/manualBookingBillTo.js";
+import { requirePlatformStaff } from "../middleware/requirePlatformAdmin.js";
 
 /** Who cancelled a booking's payment links (services/paymentRequests.ts). */
 const paymentLinkActor = (req: any) => ({ id: String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? ""), email: req.user?.email });
@@ -659,6 +661,18 @@ const WITHHELD_PRICING_FIELDS = [
   "basePrice",   // rendered as "Base Profit" in the admin table
   "diff",        // quoted − actual, i.e. the margin by subtraction
 ] as const;
+
+/**
+ * Traveller billing: a bill-to set by Plumtrips staff (source STAFF — a
+ * traveller's name and address) and its change history are staff-only. A
+ * client caller keeps a bill-to its own booker chose at SBT checkout.
+ */
+export function stripStaffBillTo<T extends Record<string, any>>(b: T): T {
+  const out: any = { ...b };
+  delete out.billToHistory;
+  if (out.billTo?.source === "STAFF") delete out.billTo;
+  return out;
+}
 
 export function canSeeBookingInternals(req: any): boolean {
   const ctx = bookingAccessBaseContext(req);
@@ -1275,7 +1289,7 @@ router.get("/", requirePermission("manualBookings", "READ"), async (req: any, re
       };
       // Cost/margin stripped for anyone outside HOUSE — see the mask's own
       // doc comment. Done last so it also covers anything spread in above.
-      return seeInternals ? row : maskBookingInternals(row);
+      return seeInternals ? row : stripStaffBillTo(maskBookingInternals(row));
     });
 
     res.json({
@@ -2385,9 +2399,21 @@ router.get("/:id", requirePermission("manualBookings", "READ"), async (req: any,
     const clientLock = await clientLockFor(booking, canSeeBookingInternals(req));
     // Price inputs: their own lock (invoice / payment link / SBT price), not the client's.
     const pricingLock = await pricingLockFor(booking);
+    // Bill-to panel (traveller billing): staff only — the lock, the client's
+    // billing mode and the traveller prefill (the partner case's contact).
+    const staff = canSeeBookingInternals(req);
+    const rawCustomerId = ws?._id ?? booking.workspaceId;
+    const billToExtras = staff
+      ? {
+          billToLock: await billToLockFor(booking),
+          billingMode: await billingModeForCustomer(rawCustomerId),
+          billToPrefill: await billToPrefill({ ...booking, workspaceId: rawCustomerId }),
+        }
+      : {};
+    const shown = staff ? booking : stripStaffBillTo(booking);
     res.json({
       ok: true,
-      booking: { ...booking, invoicePendingDays: invoicePendingDays(booking), clientName, clientLock, pricingLock },
+      booking: { ...shown, invoicePendingDays: invoicePendingDays(booking), clientName, clientLock, pricingLock, ...billToExtras },
       ...(partnerCase ? { partnerLead: true } : {}),
     });
   } catch (err: any) {
@@ -2689,8 +2715,41 @@ router.post("/:id/move-client", requirePermission("manualBookings", "WRITE"), as
   }
 });
 
+// PUT / DELETE /api/admin/manual-bookings/:id/bill-to — who the booking is
+// invoiced to (traveller billing, services/manualBookingBillTo.ts). Plumtrips
+// staff only: a client company (incl. a partner's own leader) never sets or
+// clears a traveller's billing identity.
+async function billToRoute(req: any, res: any, clear: boolean) {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: "Booking not found" });
+    const booking: any = await ManualBooking.findById(req.params.id)
+      .select("workspaceId createdBy assignPerson assignmentStatus status bookingRef isActive")
+      .lean();
+    if (!booking || booking.isActive === false) return res.status(404).json({ error: "Booking not found" });
+    if (!canAccessBooking(await bookingAccessContextFromReq(req), booking, "WRITE")) {
+      return res.status(403).json({ success: false, message: "Not found" });
+    }
+    const actor = {
+      id: String(req.user?._id ?? req.user?.id ?? req.user?.sub ?? ""),
+      name: personName(req.user) || String(req.user?.email || ""),
+    };
+    if (clear) {
+      await clearBookingBillTo(String(booking._id), actor);
+      return res.json({ ok: true, bookingId: String(booking._id), billTo: null });
+    }
+    const billTo = await setBookingBillTo(String(booking._id), req.body, actor);
+    res.json({ ok: true, bookingId: String(booking._id), billTo });
+  } catch (err: any) {
+    if (err instanceof BillToError) return res.status(err.status).json({ error: err.message, code: err.code, ...err.extra });
+    console.error("[ManualBookings bill-to]", err?.message);
+    res.status(500).json({ error: err?.message || "Failed to save the bill-to" });
+  }
+}
+router.put("/:id/bill-to", requirePlatformStaff, requirePermission("manualBookings", "WRITE"), (req: any, res: any) => billToRoute(req, res, false));
+router.delete("/:id/bill-to", requirePlatformStaff, requirePermission("manualBookings", "WRITE"), (req: any, res: any) => billToRoute(req, res, true));
+
 // POST /api/admin/manual-bookings/:id/cancel
-router.post("/:id/cancel", requirePermission("manualBookings", "FULL"), async (req: any, res: any) => {
+router.post("/:id/cancel",requirePermission("manualBookings", "FULL"), async (req: any, res: any) => {
   try {
     const VALID_REASONS = ["DUPLICATE_ENTRY", "WRONG_CUSTOMER", "CUSTOMER_CANCELLED", "WRONG_DETAILS", "OTHER"];
     const { reason, reasonNote } = req.body || {};

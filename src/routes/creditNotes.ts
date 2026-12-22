@@ -18,7 +18,7 @@ import { triggerTaskAutomation } from "../services/taskAutomation.js";
 import { loyaltyTouch } from "../services/loyalty.js";
 import { istDateString, todayIST } from "../utils/dateIST.js";
 import { cleanSac } from "../utils/sacCodes.js";
-import { invoiceTenantClause } from "./invoices.js";
+import { invoiceTenantClause, NOT_BILLED_TO_PERSON } from "./invoices.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.js";
 import {
   billingOwnUserId, ownInvoiceClause, invoiceOwnedBy, invoiceLineOwners, notYourLineMessage,
@@ -35,7 +35,8 @@ import {
 function withCreditNoteTenantScope(req: any, base: Record<string, any> = {}): Record<string, any> {
   const gate = invoiceTenantClause(req);
   if (!gate) return base;
-  return { ...base, $and: [...(base.$and ?? []), gate] };
+  // A tenant never sees a credit note on an invoice made out to a person.
+  return { ...base, $and: [...(base.$and ?? []), gate, { ...NOT_BILLED_TO_PERSON }] };
 }
 
 /* ── Scope OWN (Plumtrips staff, utils/billingOwnScope.ts) ─────────────
@@ -461,6 +462,23 @@ export const workspaceRouter = express.Router();
 workspaceRouter.use(requireAuth);
 workspaceRouter.use(requireWorkspace);
 
+/**
+ * Traveller billing (routes/invoices.ts NOT_BILLED_TO_PERSON): a credit note
+ * on an invoice made out to a PERSON is not the company's either. The ids of
+ * this company's person-billed invoices, so the workspace routes can leave
+ * their credit notes out.
+ */
+async function personBilledInvoiceIds(req: any): Promise<mongoose.Types.ObjectId[]> {
+  const ids = [...new Set([req.workspaceObjectId, req.workspace?.customerId].map((v) => String(v ?? "")))]
+    .filter((v) => mongoose.Types.ObjectId.isValid(v))
+    .map((v) => new mongoose.Types.ObjectId(v));
+  if (!ids.length) return [];
+  return (await Invoice.distinct("_id", {
+    workspaceId: { $in: ids },
+    "clientDetails.billToKind": "INDIVIDUAL",
+  })) as mongoose.Types.ObjectId[];
+}
+
 // GET /api/credit-notes/workspace/mine
 workspaceRouter.get("/mine", async (req: any, res: any) => {
   try {
@@ -471,6 +489,8 @@ workspaceRouter.get("/mine", async (req: any, res: any) => {
       workspaceId: req.workspaceObjectId,
       ...demoClause(req),
     };
+    const personBilled = await personBilledInvoiceIds(req);
+    if (personBilled.length) filter.originalInvoiceId = { $nin: personBilled };
 
     if (req.query.status) filter.status = req.query.status;
 
@@ -504,9 +524,12 @@ workspaceRouter.get("/mine", async (req: any, res: any) => {
 // POST /api/credit-notes/workspace/:id/pdf
 workspaceRouter.post("/:id/pdf", async (req: any, res: any) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) return res.status(404).json({ error: "Credit note not found" });
+    const personBilled = await personBilledInvoiceIds(req);
     const cn = await CreditNote.findOne({
       _id: new mongoose.Types.ObjectId(req.params.id),
       workspaceId: req.workspaceObjectId,
+      ...(personBilled.length ? { originalInvoiceId: { $nin: personBilled } } : {}),
     }).lean();
     if (!cn) return res.status(404).json({ error: "Credit note not found" });
 

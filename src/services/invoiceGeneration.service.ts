@@ -36,7 +36,10 @@ import { snapshotPartnerShareSafe } from "./partnerRevenue.js";
 import { partnerBookingIds } from "./partnerLeadBooking.js";
 import InvoiceNumberReservation from "../models/InvoiceNumberReservation.js";
 import { consumeReservation, releaseReservation, reuseRefusal, ReissueError } from "./invoiceReissue.js";
-import { hasMixedBillTo, sharedBillTo, applyBillToClient, MIXED_BILL_TO, MIXED_BILL_TO_MESSAGE } from "./invoiceBillTo.js";
+import {
+  hasMixedBillTo, sharedBillTo, applyBillToClient, MIXED_BILL_TO, MIXED_BILL_TO_MESSAGE,
+  needsTravellerBillTo, TRAVELLER_BILL_TO_REQUIRED, TRAVELLER_BILL_TO_REQUIRED_MESSAGE,
+} from "./invoiceBillTo.js";
 
 /* ── Error type so route wrappers can reproduce the exact HTTP responses ── */
 
@@ -595,6 +598,11 @@ async function createOneInvoice(
       invoiceNo: invoice.invoiceNo,
       customerName: ctx.clientDetails.companyName || "",
     },
+    // Made out to a person (traveller billing / SBT "My name"): it goes to
+    // them, not to the client company.
+    ...(ctx.clientDetails?.billToKind === "INDIVIDUAL"
+      ? { titleOverride: "Send invoice {{invoiceNo}} to traveller" }
+      : {}),
   }).catch(() => {});
 
   return completeInvoice;
@@ -743,6 +751,27 @@ export async function createInvoiceFromBookings(
     }
   }
 
+  // Read-only, and needed by the traveller-billing guard below; nothing has
+  // been written yet.
+  const { invoiceWorkspaceId, workspace } = await resolveInvoiceWorkspace(wsId);
+
+  // Traveller billing (CustomerWorkspace.billingMode TRAVELLER): a booking with
+  // no bill-to set by staff is never invoiced to the company by default.
+  // COMBINED refuses the batch; SEPARATE skips it (the route reports it).
+  // Workspaces without the mode (every existing client) never reach this.
+  const missingBillTo = (b: any) => needsTravellerBillTo(workspace as any, b);
+  if (opts.format === "COMBINED") {
+    const missing = (bookings as any[]).filter(missingBillTo);
+    if (missing.length) {
+      throw new InvoiceGenerationError(400, {
+        error: TRAVELLER_BILL_TO_REQUIRED,
+        code: TRAVELLER_BILL_TO_REQUIRED,
+        message: TRAVELLER_BILL_TO_REQUIRED_MESSAGE,
+        refs: missing.map((b: any) => b.bookingRef),
+      });
+    }
+  }
+
   const customer = await Customer.findById(wsId).lean();
 
   if (!opts.invoiceLayout && opts.invoiceLayoutFromClientDefault) {
@@ -760,8 +789,6 @@ export async function createInvoiceFromBookings(
       throw new InvoiceGenerationError(400, { error: "ALL_INCLUSIVE_NEEDS_SEPARATE_LINES", message: "The All-inclusive layout is built from Separate line items." });
     }
   }
-
-  const { invoiceWorkspaceId, workspace } = await resolveInvoiceWorkspace(wsId);
 
   const companySettings = await getCompanySettings();
 
@@ -811,7 +838,7 @@ export async function createInvoiceFromBookings(
     ? [...(bookings as any[])].sort((a, b) => Number(String(b._id) === reuse.bookingId) - Number(String(a._id) === reuse.bookingId))
     : (bookings as any[]);
   for (const booking of ordered) {
-    if (booking.invoiceId || booking.status === "INVOICED" || booking.status === "CANCELLED" || partnerNotConfirmed(booking)) {
+    if (booking.invoiceId || booking.status === "INVOICED" || booking.status === "CANCELLED" || partnerNotConfirmed(booking) || missingBillTo(booking)) {
       continue;
     }
     const takesReserved = !!reuse?.bookingId && String(booking._id) === reuse.bookingId;

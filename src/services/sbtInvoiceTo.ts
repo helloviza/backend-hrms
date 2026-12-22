@@ -111,6 +111,49 @@ const refuse = (status: number, code: string, error: string): InvoiceToRefusal =
 const text = (v: unknown, max = 200) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
 /**
+ * A person as the bill-to ("My name" at SBT checkout; "Traveller" on a Manual
+ * Booking, services/manualBookingBillTo.ts): name and address line required;
+ * the state is required unless a GSTIN is given, in which case it is derived
+ * from the GSTIN and the sent state is ignored. Pure — no switch, no lookup.
+ */
+export function validatePersonBillTo(
+  input: unknown,
+  source: BillTo["source"],
+): { ok: true; billTo: BillTo } | InvoiceToRefusal {
+  const inv = (input && typeof input === "object" ? input : {}) as AnyObj;
+  const legalName = text(inv.name, 120);
+  if (legalName.length < 2) return refuse(400, "INVOICE_TO_INVALID", "Enter the name to invoice");
+  const addr = (inv.address && typeof inv.address === "object" ? inv.address : {}) as AnyObj;
+  const address = {
+    line1: text(addr.line1), line2: text(addr.line2), city: text(addr.city, 80), pincode: text(addr.pincode, 12), country: "India",
+  };
+  if (!address.line1) return refuse(400, "INVOICE_TO_INVALID", "Enter the address to invoice");
+  const gstinRaw = normalizeGstin(inv.gstin);
+  let state = text(inv.state, 60);
+  let stateCode = "";
+  let gstin: string | null = null;
+  if (gstinRaw) {
+    const bad = validateRegisteredGstin(gstinRaw);
+    if (bad) return refuse(400, "INVOICE_TO_INVALID", bad);
+    const st = stateFromGstin(gstinRaw);
+    if (!st) return refuse(400, "INVOICE_TO_INVALID", `GSTIN "${gstinRaw}" does not start with a current GST state code`);
+    gstin = gstinRaw;
+    state = st.state; // derived and locked
+    stateCode = st.stateCode;
+  } else {
+    stateCode = stateCodeForName(state);
+    if (!state || !stateCode) return refuse(400, "INVOICE_TO_INVALID", "Choose the state to invoice (it sets the GST)");
+  }
+  return {
+    ok: true,
+    billTo: {
+      kind: "INDIVIDUAL", registrationId: null, gstin, stateCode, state, legalName, address,
+      email: text(inv.email, 160) || null, source, at: new Date(),
+    },
+  };
+}
+
+/**
  * The bill-to snapshot for this checkout, or a refusal. `{ ok: true }` with no
  * billTo = nothing to store (switch off, or no choice sent).
  */
@@ -128,36 +171,7 @@ export async function resolveCheckoutBillTo(
     if (mode === "official") {
       return refuse(400, "INVOICE_TO_NOT_ALLOWED", "A company-paid (Official) booking is always invoiced to the company.");
     }
-    const legalName = text(inv.name, 120);
-    if (legalName.length < 2) return refuse(400, "INVOICE_TO_INVALID", "Enter the name to invoice");
-    const addr = (inv.address && typeof inv.address === "object" ? inv.address : {}) as AnyObj;
-    const address = {
-      line1: text(addr.line1), line2: text(addr.line2), city: text(addr.city, 80), pincode: text(addr.pincode, 12), country: "India",
-    };
-    if (!address.line1) return refuse(400, "INVOICE_TO_INVALID", "Enter the address to invoice");
-    const gstinRaw = normalizeGstin(inv.gstin);
-    let state = text(inv.state, 60);
-    let stateCode = "";
-    let gstin: string | null = null;
-    if (gstinRaw) {
-      const bad = validateRegisteredGstin(gstinRaw);
-      if (bad) return refuse(400, "INVOICE_TO_INVALID", bad);
-      const st = stateFromGstin(gstinRaw);
-      if (!st) return refuse(400, "INVOICE_TO_INVALID", `GSTIN "${gstinRaw}" does not start with a current GST state code`);
-      gstin = gstinRaw;
-      state = st.state; // derived and locked
-      stateCode = st.stateCode;
-    } else {
-      stateCode = stateCodeForName(state);
-      if (!state || !stateCode) return refuse(400, "INVOICE_TO_INVALID", "Choose the state to invoice (it sets the GST)");
-    }
-    return {
-      ok: true,
-      billTo: {
-        kind: "INDIVIDUAL", registrationId: null, gstin, stateCode, state, legalName, address,
-        email: text(inv.email, 160) || null, source: "SBT_CHECKOUT", at: new Date(),
-      },
-    };
+    return validatePersonBillTo(inv, "SBT_CHECKOUT");
   }
 
   if (kind === "COMPANY") {

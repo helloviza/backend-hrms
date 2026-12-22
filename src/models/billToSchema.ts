@@ -18,7 +18,11 @@
 import { Schema } from "mongoose";
 
 export type BillToKind = "COMPANY" | "INDIVIDUAL";
-export type BillToSource = "SBT_CHECKOUT";
+/** SBT_CHECKOUT = the booker's choice at SBT checkout. STAFF = set on the
+ *  Manual Booking by Plumtrips staff (traveller billing, services/manualBookingBillTo.ts).
+ *  A STAFF COMPANY bill-to with no registrationId means "the company, exactly
+ *  as before" (services/invoiceBillTo.ts isCompanyDefaultBillTo). */
+export type BillToSource = "SBT_CHECKOUT" | "STAFF";
 
 export interface BillTo {
   kind: BillToKind;
@@ -49,7 +53,7 @@ export const BillToSchema = new Schema<BillTo>(
       default: undefined,
     },
     email: { type: String },
-    source: { type: String, enum: ["SBT_CHECKOUT"], required: true },
+    source: { type: String, enum: ["SBT_CHECKOUT", "STAFF"], required: true },
     at: { type: Date },
   },
   { _id: false },

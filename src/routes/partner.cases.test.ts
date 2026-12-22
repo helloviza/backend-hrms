@@ -260,6 +260,25 @@ describe("steps, current step and counts", () => {
     ]);
   });
 
+  it("Invoiced (traveller billing, D4): status only — a flag, never the invoice's number, amount or party", async () => {
+    expect([...(await byNumber()).values()].every((c: any) => c.invoiced === false)).toBe(true);
+    const invId = oid();
+    await col("invoices").insertOne({ _id: invId, invoiceNo: "INV-SECRET-77", grandTotal: 98765, status: "SENT", clientDetails: { companyName: "Riya Sen", billToKind: "INDIVIDUAL" } } as any);
+    await col("manualbookings").updateOne({ sourceBookingId: C.done._id, status: "CONFIRMED" }, { $set: { status: "INVOICED", invoiceId: invId } });
+    // A cancelled booking still pointing at an invoice doesn't make its case Invoiced.
+    await col("manualbookings").updateOne({ sourceBookingId: C.allCancelled._id }, { $set: { invoiceId: invId } });
+    const res = await get("");
+    const m = new Map(res.body.cases.map((c: any) => [c.caseNumber, c]));
+    expect(of(m, "done").invoiced).toBe(true);
+    expect(of(m, "allCancelled").invoiced).toBe(false);
+    expect(of(m, "pending").invoiced).toBe(false);
+    expectPartnerSafe(res.body);
+    const text = JSON.stringify(res.body);
+    for (const bad of ["INV-SECRET-77", "98765", "invoiceNo", "invoiceId", "grandTotal", "billToKind"]) expect(text).not.toContain(bad);
+    const one = await get(`/${C.done.meta.partnerLead.caseNumber}`);
+    expect(one.body.case.invoiced).toBe(true);
+  });
+
   it("the counts are server-side and sum to Registered", async () => {
     const { counts } = (await get("")).body;
     expect(counts).toEqual({ registered: 7, pendingAction: 2, inProgress: 2, actioned: 3, bookingDone: 1, bookingDropped: 2 });

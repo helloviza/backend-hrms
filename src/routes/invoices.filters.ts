@@ -83,6 +83,13 @@ export async function buildInvoiceQueryFilter(query: Record<string, any>): Promi
   const statusF = enumFilter(query.status, INVOICE_STATUSES);
   if (statusF !== undefined) filter.status = statusF;
 
+  // Who the invoice is made out to (traveller billing). TRAVELLER = a person
+  // (clientDetails.billToKind INDIVIDUAL); COMPANY = everything else, incl.
+  // every invoice from before the field existed. Anything else is ignored.
+  const billedTo = String(query.billedTo ?? "").toUpperCase();
+  if (billedTo === "TRAVELLER") andClauses.push({ "clientDetails.billToKind": "INDIVIDUAL" });
+  else if (billedTo === "COMPANY") andClauses.push({ "clientDetails.billToKind": { $ne: "INDIVIDUAL" } });
+
   // GST type — exact match, 5 enum values, useful for filing season.
   const supplyF = enumFilter(query.supplyType, SUPPLY_TYPES);
   if (supplyF !== undefined) filter.supplyType = supplyF;

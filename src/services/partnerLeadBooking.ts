@@ -174,6 +174,6 @@ export async function bookingsOfCases(customerId: string, caseIds: any[]): Promi
     sourceBookingId: { $in: caseIds.map((id) => new mongoose.Types.ObjectId(String(id))) },
     isActive: { $ne: false },
   })
-    .select("_id sourceBookingId type status subStatus attachments.type isActive updatedAt bookingRef")
+    .select("_id sourceBookingId type status subStatus attachments.type isActive updatedAt bookingRef invoiceId")
     .lean();
 }

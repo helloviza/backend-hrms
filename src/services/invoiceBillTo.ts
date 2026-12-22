@@ -26,10 +26,27 @@ export const MIXED_BILL_TO = "MIXED_BILL_TO";
 export const MIXED_BILL_TO_MESSAGE =
   "These bookings are invoiced to different parties (a company GSTIN, a person, or the company default). Invoice them separately — one invoice per bill-to.";
 
+/**
+ * Staff chose "bill the company" on a booking (traveller billing, source STAFF,
+ * kind COMPANY, no registration): the booking is invoiced EXACTLY as a booking
+ * with no bill-to — same grouping key, no client-block overlay. It only records
+ * the decision, so a TRAVELLER-mode workspace's guard lets it through.
+ */
+export function isCompanyDefaultBillTo(t: AnyObj | null | undefined): boolean {
+  return !!t && typeof t === "object" && t.kind === "COMPANY" && t.source === "STAFF" && !t.registrationId;
+}
+
+/** A bill-to that changes the invoice's party (anything but none / the company default). */
+function effectiveBillTo(b: AnyObj | null | undefined): AnyObj | null {
+  const t = b?.billTo;
+  if (!t || typeof t !== "object" || !t.kind || isCompanyDefaultBillTo(t)) return null;
+  return t;
+}
+
 /** Bookings with equal keys can share one invoice. "" = no bill-to (the company, as before). */
 export function billToKey(b: AnyObj | null | undefined): string {
-  const t = b?.billTo;
-  if (!t || typeof t !== "object" || !t.kind) return "";
+  const t = effectiveBillTo(b);
+  if (!t) return "";
   return [t.kind, t.registrationId || "", String(t.gstin || "").toUpperCase(), t.state || "", String(t.legalName || "").trim().toLowerCase()].join("|");
 }
 
@@ -39,8 +56,21 @@ export function hasMixedBillTo(bookings: AnyObj[]): boolean {
 
 /** The bill-to every booking in the batch shares (call after hasMixedBillTo). */
 export function sharedBillTo(bookings: AnyObj[]): AnyObj | null {
-  const t = bookings[0]?.billTo;
-  return t && typeof t === "object" && t.kind ? t : null;
+  return effectiveBillTo(bookings[0]);
+}
+
+/* ── Traveller billing (CustomerWorkspace.billingMode) ──────────────── */
+
+export const TRAVELLER_BILL_TO_REQUIRED = "TRAVELLER_BILL_TO_REQUIRED";
+export const TRAVELLER_BILL_TO_REQUIRED_MESSAGE =
+  "This client's invoices are made out to the traveller. Set who to bill on each booking (Bill to: Traveller or Company) before invoicing it.";
+
+/** In a TRAVELLER-mode workspace a booking can be invoiced only once staff set
+ *  its bill-to (a traveller, or the company explicitly). Absent mode = COMPANY = never. */
+export function needsTravellerBillTo(workspace: AnyObj | null | undefined, booking: AnyObj): boolean {
+  if (workspace?.billingMode !== "TRAVELLER") return false;
+  const t = booking?.billTo;
+  return !(t && typeof t === "object" && t.kind);
 }
 
 /** Replace the context's client block with the snapshot's party. The state

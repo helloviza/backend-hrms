@@ -722,6 +722,55 @@ router.put("/workspaces/:workspaceId/features", async (req: any, res) => {
 
 /* ── PUT /workspaces/:workspaceId/official-booking ─────────────── */
 
+/* ── PUT /workspaces/:workspaceId/billing-mode ───────────────────── */
+//
+// Traveller billing (docs/audits/traveller-billing-audit.md §7): who Manual
+// Booking invoices are made out to — COMPANY (the default, = absent) or
+// TRAVELLER (each booking then needs a bill-to set by staff before it can be
+// invoiced). Workspace Manager only. One WorkspaceFeatureAudit row per change,
+// feature "billingModeTraveller" (from/to = was/is TRAVELLER; from null = the
+// field was absent). Existing invoices are never touched.
+router.put("/workspaces/:workspaceId/billing-mode", async (req: any, res) => {
+  try {
+    const mode = String(req.body?.billingMode ?? "").toUpperCase();
+    if (mode !== "COMPANY" && mode !== "TRAVELLER") {
+      return res.status(400).json({ error: "billingMode must be COMPANY or TRAVELLER" });
+    }
+    if (!mongoose.isValidObjectId(req.params.workspaceId)) return res.status(404).json({ error: "Workspace not found" });
+    const before: any = await CustomerWorkspace.findById(req.params.workspaceId).select("billingMode").lean();
+    if (!before) return res.status(404).json({ error: "Workspace not found" });
+    const from = before.billingMode === "TRAVELLER" ? true : before.billingMode === "COMPANY" ? false : null;
+    const to = mode === "TRAVELLER";
+    if ((before.billingMode ?? "COMPANY") === mode && before.billingMode !== undefined) {
+      return res.json({ success: true, billingMode: mode, unchanged: true });
+    }
+    await CustomerWorkspace.updateOne({ _id: before._id }, { $set: { billingMode: mode } });
+
+    const actorId = String(req.user?._id || req.user?.sub || "");
+    try {
+      await WorkspaceFeatureAudit.create({
+        workspaceId: before._id,
+        feature: "billingModeTraveller",
+        from,
+        to,
+        actorId: mongoose.isValidObjectId(actorId) ? actorId : undefined,
+        actorEmail: req.user?.email || undefined,
+      });
+    } catch (auditErr: any) {
+      logger.error("Workspace billing-mode audit write failed (mode saved)", {
+        workspaceId: req.params.workspaceId, billingMode: mode, err: auditErr?.message,
+      });
+    }
+    logger.info("SUPERADMIN set workspace billing mode", {
+      workspaceId: req.params.workspaceId, billingMode: mode, changedBy: req.user?._id,
+    });
+    res.json({ success: true, billingMode: mode });
+  } catch (err: any) {
+    logger.error("PUT /workspaces/:workspaceId/billing-mode failed");
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.put("/workspaces/:workspaceId/official-booking", async (req: any, res) => {
   try {
     const { enabled, monthlyLimit } = req.body as { enabled?: boolean; monthlyLimit?: number };

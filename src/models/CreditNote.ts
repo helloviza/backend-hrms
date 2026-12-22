@@ -225,6 +225,10 @@ const CreditNoteSchema = new Schema<ICreditNote>(
       contactPerson: String,
       email: String,
       state: String,
+      // Copied with the invoice's client block (routes/creditNotes.ts). INDIVIDUAL =
+      // the invoice was made out to a person: hidden from the client company's
+      // reads, like the invoice (routes/invoices.ts NOT_BILLED_TO_PERSON).
+      billToKind: { type: String, enum: ["COMPANY", "INDIVIDUAL"] },
     },
 
     status: {
