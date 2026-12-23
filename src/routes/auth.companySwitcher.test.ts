@@ -670,8 +670,11 @@ describe("POST /password/admin-set", () => {
   it("HOUSE SuperAdmin, person of two companies, no confirm: returns the companies and changes nothing", async () => {
     const before: any = await col("users").findOne({ _id: U.dual });
     const r = await saSet({ email: EMAIL.dual }); // no targetWorkspaceId: any company
-    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    // 409, never 2xx: a client that only checks the status must not read
+    // "confirm needed" as success (a stale tab did, 2026-12-23).
+    expect(r.status, JSON.stringify(r.body)).toBe(409);
     expect(r.body).toMatchObject({ ok: false, confirmationRequired: true, code: "MULTI_COMPANY_CONFIRM_REQUIRED", userId: String(U.dual) });
+    expect(typeof r.body.error).toBe("string"); // the api client's error message
     expect(r.body.companies).toEqual([
       { workspaceId: String(WS_A), companyName: "Acme" },
       { workspaceId: String(WS_B), companyName: "Beta" },
@@ -679,7 +682,10 @@ describe("POST /password/admin-set", () => {
     expect(((await col("users").findOne({ _id: U.dual })) as any).passwordHash).toBe(before.passwordHash);
     expect(await col("workspaceauditlogs").countDocuments({ event: "ADMIN_PASSWORD_RESET" })).toBe(0);
     // confirmMultiCompany must be literally true.
-    expect((await saSet({ email: EMAIL.dual, confirmMultiCompany: "true" })).body.confirmationRequired).toBe(true);
+    const loose = await saSet({ email: EMAIL.dual, confirmMultiCompany: "true" });
+    expect(loose.status).toBe(409);
+    expect(loose.body.code).toBe("MULTI_COMPANY_CONFIRM_REQUIRED");
+    expect(((await col("users").findOne({ _id: U.dual })) as any).passwordHash).toBe(before.passwordHash);
   });
 
   it("HOUSE SuperAdmin with confirmMultiCompany: sets it and audits every company it opens", async () => {
@@ -702,7 +708,9 @@ describe("POST /password/admin-set", () => {
     expect(r.body.companies).toBeUndefined();
     expect((await saSet({ userId: String(U.solo) })).body.ok).toBe(true);
     // targetWorkspaceId still narrows: a person of B is found from B (second membership), not from C.
-    expect((await saSet({ userId: String(U.dual), targetWorkspaceId: String(WS_B) })).body.confirmationRequired).toBe(true);
+    const viaB = await saSet({ userId: String(U.dual), targetWorkspaceId: String(WS_B) });
+    expect(viaB.status).toBe(409);
+    expect(viaB.body.confirmationRequired).toBe(true);
     expect((await saSet({ userId: String(U.solo), targetWorkspaceId: String(WS_B) })).status).toBe(404);
     expect((await saSet({ userId: String(U.solo), targetWorkspaceId: String(WS_C) })).status).toBe(404); // C not ACTIVE
   });

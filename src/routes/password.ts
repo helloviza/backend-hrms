@@ -144,8 +144,10 @@ router.post("/change", requireAuth, async (req: any, res, next) => {
 /* HOUSE SuperAdmin (SUPERADMIN role + a HOUSE account, 2026-12-23): may set  */
 /* ANY user's password, found by userId or email in any company;               */
 /* targetWorkspaceId is optional and, when given, only narrows the lookup.    */
-/* For a person of several companies the first call returns the companies     */
-/* (confirmationRequired) and changes nothing; the call repeated with         */
+/* For a person of several companies the first call answers 409               */
+/* MULTI_COMPANY_CONFIRM_REQUIRED with the companies and changes nothing (it  */
+/* was a 200 until 2026-12-23, which stale clients took as success); the call */
+/* repeated with                                                              */
 /* confirmMultiCompany: true sets it.                                         */
 /*                                                                            */
 /* Any other SuperAdmin keeps the old rule: explicit targetWorkspaceId, a     */
@@ -279,11 +281,18 @@ router.post("/admin-set", requireAuth, requireWorkspace, async (req: any, res, n
     if (companies.length > 1) {
       if (!actorIsHouseSuperAdmin) return res.status(409).json(MULTI_COMPANY_SELF_SERVICE_ONLY);
       if (confirmMultiCompany !== true) {
-        return res.json({
+        // 409, never 2xx: nothing was set, and a client that only checks the
+        // status (a stale tab, a script) must not read this as success — a
+        // pre-release tab did exactly that with the old 200 reply (2026-12-23).
+        // The body still carries confirmationRequired + companies for the
+        // confirm dialog; lib/api.ts throwApiError keeps code and companies.
+        const message = `This person signs in to ${companies.length} companies. The new password will apply to all of them.`;
+        return res.status(409).json({
           ok: false,
+          error: message,
           confirmationRequired: true,
           code: "MULTI_COMPANY_CONFIRM_REQUIRED",
-          message: `This person signs in to ${companies.length} companies. The new password will apply to all of them.`,
+          message,
           userId: String(user._id),
           email: user.email,
           companies,
