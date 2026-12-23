@@ -2,6 +2,7 @@ import { getTBOToken, getTokenAcquiredAt, clearTBOToken } from "./tbo.auth.servi
 import { assertSupplierWriteAllowed } from "./houseSbt.js";
 import { recordFlightSearch } from "./sbtSessionAge.js";
 import { logTBOCall } from "../utils/tboFileLogger.js";
+import { noteBookingDispatched } from "./tboBookingDispatch.js";
 import { writeFile, mkdir } from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -153,10 +154,40 @@ const FLIGHT_BOOKING_BASE = process.env.TBO_FLIGHT_BOOKING_BASE_URL || FLIGHT_BA
 
 const TIMEOUT = Number(process.env.TBO_HTTP_TIMEOUT_MS || 300_000);
 
+/**
+ * Calls that create or change a booking. post() never sends one of these a
+ * second time on its own: a repeat Ticket can book twice. And for a failed
+ * Ticket, TBO has already ended the TraceId, so a repeat only comes back
+ * "Your session (TraceId) is expired" (ErrorCode 5) and hides the real reason.
+ * Incidents: 2026-12-17 and 2026-12-23, where IndiGo said "Request rejected. Try again in N
+ * seconds" (ErrorCode 2) and the token-refresh resend reported ErrorCode 5.
+ */
+export const TBO_BOOKING_METHODS: ReadonlySet<string> = new Set([
+  "Book", "Ticket", "SendChangeRequest", "ReleasePNRRequest", "TicketReIssue",
+]);
+
+/**
+ * Is this TBO reply a genuine login (TokenId) problem, worth a new token?
+ *   ErrorCode 6: invalid / expired TokenId.
+ *   ErrorCode 2 is TBO's general "failed" code: an airline refusing a booking,
+ *   "Invalid Request Id", "Booking failed", and only sometimes "Invalid
+ *   TokenId" or rejected credentials. It counts only when its message says so.
+ */
+export function isTboLoginError(json: unknown): boolean {
+  const err = (json as any)?.Response?.Error;
+  const code = err?.ErrorCode;
+  if (code === 6) return true;
+  if (code !== 2) return false;
+  const msg = String(err?.ErrorMessage || "");
+  return /invalid\s*(token|credential)|token\s*(id)?\s*(is\s*)?(invalid|expired)|credentials?\s*(are\s*)?(invalid|rejected|incorrect)/i.test(msg);
+}
+
 async function post(path: string, body: object, _retried = false, base = FLIGHT_BASE, timeoutMs = TIMEOUT): Promise<unknown> {
   const method = path.replace(/^\//, ""); // "/FareQuote" → "FareQuote"
   const traceId = (body as any)?.TraceId || undefined;
 
+  // The booking call goes out now: fulfilment may treat its TraceId as used (services/tboBookingDispatch.ts).
+  if (TBO_BOOKING_METHODS.has(method)) noteBookingDispatched();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const start = Date.now();
@@ -182,12 +213,18 @@ async function post(path: string, body: object, _retried = false, base = FLIGHT_
     // Fire-and-forget file log — never awaited to avoid slowing the flow
     logTBOCall({ method, traceId, request: body, response: json, durationMs });
 
-    // ErrorCode 6 = invalid/expired token; ErrorCode 2 = InvalidCredentials (session rejected)
-    // Both trigger a fresh token fetch and a single retry.
-    const errCode = (json as any)?.Response?.Error?.ErrorCode;
-    if ((errCode === 6 || errCode === 2) && !_retried) {
-      console.warn(`[TBO] ErrorCode ${errCode} on ${method} — clearing token and retrying`);
+    // A genuine login error (isTboLoginError) on a read call (Search,
+    // FareQuote, SSR, …): new token, one resend. A booking call is never
+    // resent (TBO_BOOKING_METHODS): its reply goes back as it is. After a
+    // login error the token is still cleared, so the next call logs in again.
+    if (isTboLoginError(json) && !_retried) {
+      const errCode = (json as any)?.Response?.Error?.ErrorCode;
       clearTBOToken();
+      if (TBO_BOOKING_METHODS.has(method)) {
+        console.warn(`[TBO] login error (ErrorCode ${errCode}) on ${method} — token cleared, booking call NOT resent`);
+        return json;
+      }
+      console.warn(`[TBO] login error (ErrorCode ${errCode}) on ${method} — clearing token and retrying`);
       const freshToken = await getTBOToken({ forceRefresh: true });
       const retryBody = { ...body, TokenId: freshToken };
       return post(path, retryBody, true, base, timeoutMs);

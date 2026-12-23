@@ -1641,7 +1641,9 @@ router.post("/ticket-lcc", requireAuth, requireSBT, requireFlightAccess, ...sbtB
         const obError = obResult?.Response?.Error?.ErrorMessage
           ?? obResult?.Response?.Response?.Error?.ErrorMessage ?? "OB ticketing failed";
         sbtLogger.error('[TICKET-LCC] OB leg failed', { error: obError });
-        return res.json(stripFlightBookingFares(obResult));
+        // After a seat / meal retry the first TBO error is the real reason
+        // (the retry mostly gets only "TraceId expired"): services/sbtFulfil.ts reasonOf.
+        return res.json({ ...stripFlightBookingFares(obResult), ...(obSsrStripped && obErr ? { firstTboError: obErr } : {}) });
       }
       sbtLogger.info('[TICKET-LCC] OB leg success');
 
@@ -1912,7 +1914,9 @@ router.post("/ticket-lcc", requireAuth, requireSBT, requireFlightAccess, ...sbtB
       return sendBookingResponse(req, res, { ...result, BookingDetails: bookingDetails, ssrStripped: onewaySsrStripped });
     }
 
-    res.json(stripFlightBookingFares(result));
+    // After a seat / meal retry the first TBO error is the real reason (the
+    // retry mostly gets only "TraceId expired"): services/sbtFulfil.ts reasonOf.
+    res.json({ ...stripFlightBookingFares(result), ...(onewaySsrStripped && onewayErr ? { firstTboError: onewayErr } : {}) });
   } catch (err: any) {
     if (isTBOTimeoutError(err)) {
       sbtLogger.warn("TBO TicketLCC timeout — starting polling recovery", { traceId: req.body?.TraceId });

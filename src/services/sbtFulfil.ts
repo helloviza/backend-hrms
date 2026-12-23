@@ -21,6 +21,7 @@ import type { Request, Response } from "express";
 import mongoose from "mongoose";
 import SBTPayment from "../models/SBTPayment.js";
 import CustomerWorkspace from "../models/CustomerWorkspace.js";
+import User from "../models/User.js";
 import { sbtLogger } from "../utils/logger.js";
 import { sendMail } from "../utils/mailer.js";
 import { DESK_EMAIL } from "./actorNames.js";
@@ -48,8 +49,9 @@ import { billingModeOfWorkspace } from "./sbtWalletMode.js";
 import { hasPricedAddOns, legFlightOfSave, ownLegAddOns, type LegFlight } from "./sbtLegAddOns.js";
 import SBTBooking from "../models/SBTBooking.js";
 import SBTHotelBooking from "../models/SBTHotelBooking.js";
-import { flightLegsExpired, hotelQuoteExpired, FLIGHT_SESSION_EXPIRED, HOTEL_SESSION_EXPIRED } from "./sbtSessionAge.js";
+import { flightLegsExpired, hotelQuoteExpired, markFlightTraceSpent, FLIGHT_SESSION_EXPIRED, HOTEL_SESSION_EXPIRED } from "./sbtSessionAge.js";
 import { isBontonResultIndex } from "./bonton/bontonShape.js";
+import { trackBookingDispatch } from "./tboBookingDispatch.js";
 import { supplierOnFor, supplierOnForRequest } from "./flightSuppliers/settings.js";
 import { fulfilBontonLeg } from "./bonton/bontonFulfil.js";
 import { bontonCheckoutRefusal, bontonFloatRefusal } from "./bonton/bontonCheckout.js";
@@ -145,6 +147,55 @@ function ticketFacts(body: AnyObj) {
   };
 }
 
+const escapeHtml = (v: unknown) =>
+  String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+/** Passenger / guest names on a checkout's stored request, each once:
+ *  flights (FLIGHT_MULTI: every leg's), hotels (each room's guests). */
+export function travellerNamesOf(fulfilment: AnyObj | null | undefined): string[] {
+  const req = (fulfilment?.request || {}) as AnyObj;
+  const people: AnyObj[] = [];
+  if (Array.isArray(req.legs)) for (const l of req.legs) people.push(...((l?.request?.Passengers || []) as AnyObj[]));
+  if (Array.isArray(req.Passengers)) people.push(...req.Passengers);
+  if (Array.isArray(req.HotelRoomsDetails)) {
+    for (const room of req.HotelRoomsDetails) people.push(...((room?.Guests || room?.HotelPassenger || []) as AnyObj[]));
+  }
+  if (Array.isArray(req.Guests)) people.push(...req.Guests);
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const p of people) {
+    const name = [p?.Title, p?.FirstName, p?.LastName].map((x) => String(x || "").trim()).filter(Boolean).join(" ");
+    if (name && !seen.has(name.toLowerCase())) { seen.add(name.toLowerCase()); names.push(name); }
+  }
+  return names;
+}
+
+/** The ops email footer: names first, each id in brackets for search. A
+ *  failed lookup leaves the id alone; it never stops the alert. */
+async function opsFooter(row: AnyObj): Promise<string> {
+  let company = "";
+  let userName = "";
+  let userEmail = String(row.actor?.email || row.actor?.officialEmail || "");
+  try {
+    const [ws, user] = await Promise.all([
+      mongoose.isValidObjectId(row.workspaceId) ? CustomerWorkspace.findById(row.workspaceId).select("companyName").lean() : null,
+      mongoose.isValidObjectId(row.userId) ? User.findById(row.userId).select("name email").lean() : null,
+    ]);
+    company = String((ws as AnyObj | null)?.companyName || "");
+    userName = String((user as AnyObj | null)?.name || "");
+    userEmail ||= String((user as AnyObj | null)?.email || "");
+  } catch (err: any) {
+    sbtLogger.warn("[sbt-fulfil] ops alert names not read", { paymentRowId: String(row._id), err: err?.message });
+  }
+  const named = (name: string, id: unknown) => `${name ? `${escapeHtml(name)} ` : ""}[${escapeHtml(id)}]`;
+  const travellers = travellerNamesOf(row.fulfilment);
+  return `Checkout ${escapeHtml(row._id)} · ${escapeHtml(row.product)} · ${escapeHtml(row.mode)} · ₹${escapeHtml(row.amount)}`
+    + `${row.razorpayPaymentId ? ` · payment ${escapeHtml(row.razorpayPaymentId)}` : ""}`
+    + `<br/>Company: ${named(company, row.workspaceId)}`
+    + `<br/>Booked by: ${userName ? escapeHtml(userName) + " " : ""}${userEmail ? `&lt;${escapeHtml(userEmail)}&gt; ` : ""}[${escapeHtml(row.userId)}]`
+    + (travellers.length ? `<br/>Travellers: ${travellers.map(escapeHtml).join(", ")}` : "");
+}
+
 export async function alertOps(row: AnyObj, subject: string, lines: string[]) {
   // A TEST booking emails nobody (services/houseSbt.ts) — logged only.
   if (row?.isTest === true) {
@@ -158,8 +209,7 @@ export async function alertOps(row: AnyObj, subject: string, lines: string[]) {
       subject: `[SBT] ${subject}`,
       kind: "NOTIFICATIONS",
       html: `<p>${lines.map((l) => String(l).replace(/[<>&]/g, "")).join("<br/>")}</p>
-        <p style="color:#64748b;font-size:12px">Checkout ${String(row._id)} · ${row.product} · ${row.mode} · ₹${row.amount}
-        · workspace ${row.workspaceId} · user ${row.userId}${row.razorpayPaymentId ? ` · payment ${row.razorpayPaymentId}` : ""}</p>`,
+        <p style="color:#64748b;font-size:12px">${await opsFooter(row)}</p>`,
     });
     await SBTPayment.updateOne({ _id: row._id }, { $set: { opsAlertedAt: new Date() } });
   } catch (err: any) {
@@ -328,9 +378,24 @@ function classifyHttp(status: number, body: AnyObj): "FARE_CHANGED" | "UNCERTAIN
   return null;
 }
 
-const reasonOf = (body: AnyObj, status: number) =>
-  String(body?.error || body?.message || body?.Response?.Error?.ErrorMessage
-    || body?.Response?.Response?.Error?.ErrorMessage || `HTTP ${status}`).slice(0, 300);
+/** Why a handler failed. After ticket-lcc's seat / meal retries, the FIRST TBO
+ *  error leads (body.firstTboError): a retry on the same TraceId mostly gets
+ *  only "Your session (TraceId) is expired", which hides the real reason. */
+const reasonOf = (body: AnyObj, status: number) => {
+  const last = String(body?.error || body?.message || body?.Response?.Error?.ErrorMessage
+    || body?.Response?.Response?.Error?.ErrorMessage || `HTTP ${status}`);
+  const first = String(body?.firstTboError || "").trim();
+  return (first && first !== last ? `${first} (retried without seat / meal: ${last})` : last).slice(0, 300);
+};
+
+/** After a failed / unknown Ticket or Book: the next checkout on this leg's
+ *  TraceId is refused before money moves (services/sbtSessionAge.ts). Only
+ *  when a booking call was actually sent (services/tboBookingDispatch.ts): a
+ *  failure before dispatch (validation such as missing GST, or a crash) cannot
+ *  have booked, so the TraceId stays usable for a corrected retry. */
+const spendTrace = async (request: AnyObj, dispatched: boolean) => {
+  if (dispatched) await markFlightTraceSpent([request?.TraceId, request?.returnTraceId]);
+};
 
 /** One flight leg: Bonton fare → Bonton (services/bonton/bontonFulfil.ts);
  *  LCC → ticket-lcc; GDS → Book then Ticket. */
@@ -345,10 +410,10 @@ async function fulfilFlightLeg(row: AnyObj, request: AnyObj, isLCC: boolean, leg
   }
   if (viaBonton) return fulfilBontonLeg(row, request, legIndex);
   if (isLCC) {
-    const r = await invokeHandler("flightTicketLcc", await fakeRequest(row, request));
+    const { value: r, dispatched } = await trackBookingDispatch(async () => invokeHandler("flightTicketLcc", await fakeRequest(row, request)));
     const k = classifyHttp(r.status, r.body);
     if (k === "FARE_CHANGED") return { outcome: "FAILED", code: "FARE_CHANGED", reason: "Fare changed at ticketing" };
-    if (k === "UNCERTAIN") return { outcome: "UNCERTAIN", reason: reasonOf(r.body, r.status) };
+    if (k === "UNCERTAIN") { await spendTrace(request, dispatched); return { outcome: "UNCERTAIN", reason: reasonOf(r.body, r.status) }; }
     const facts = ticketFacts(r.body);
     if (r.status < 400 && facts.bookingId) {
       return {
@@ -362,30 +427,35 @@ async function fulfilFlightLeg(row: AnyObj, request: AnyObj, isLCC: boolean, leg
         },
       };
     }
+    await spendTrace(request, dispatched);
     return { outcome: "FAILED", code: "SUPPLIER_FAILED", reason: reasonOf(r.body, r.status) };
   }
 
   // GDS: Book (PNR held, nothing charged), then Ticket.
   const gdsBody = { ...request };
-  const b = await invokeHandler("flightBook", await fakeRequest(row, gdsBody));
+  const { value: b, dispatched: bookSent } = await trackBookingDispatch(async () => invokeHandler("flightBook", await fakeRequest(row, gdsBody)));
   const bk = classifyHttp(b.status, b.body);
-  if (bk === "UNCERTAIN") return { outcome: "UNCERTAIN", reason: reasonOf(b.body, b.status) };
+  if (bk === "UNCERTAIN") { await spendTrace(request, bookSent); return { outcome: "UNCERTAIN", reason: reasonOf(b.body, b.status) }; }
   const pnr = String(b.body?.PNR || b.body?.Response?.Response?.PNR || "");
   const bookingId = firstId(b.body?.BookingId, b.body?.Response?.Response?.BookingId);
-  if (b.status >= 400 || !bookingId) return { outcome: "FAILED", code: "SUPPLIER_FAILED", reason: reasonOf(b.body, b.status) };
+  if (b.status >= 400 || !bookingId) {
+    await spendTrace(request, bookSent);
+    return { outcome: "FAILED", code: "SUPPLIER_FAILED", reason: reasonOf(b.body, b.status) };
+  }
   const held = { pnr, bookingId, traceId: String(request.TraceId || "") };
   if (b.body?.isPriceChanged === true) return { outcome: "FAILED", code: "FARE_CHANGED", reason: "Fare changed at booking", heldPnr: held };
 
-  const t = await invokeHandler("flightTicket", await fakeRequest(row, {
+  const { value: t, dispatched: ticketSent } = await trackBookingDispatch(async () => invokeHandler("flightTicket", await fakeRequest(row, {
     TraceId: request.TraceId, PNR: pnr, BookingId: bookingId, caseLabel: b.body?.caseLabel || "",
-  }));
+  })));
   const tk = classifyHttp(t.status, t.body);
   if (tk === "FARE_CHANGED") return { outcome: "FAILED", code: "FARE_CHANGED", reason: "Fare changed at ticketing", heldPnr: held };
-  if (tk === "UNCERTAIN") return { outcome: "UNCERTAIN", reason: reasonOf(t.body, t.status) };
+  if (tk === "UNCERTAIN") { await spendTrace(request, bookSent || ticketSent); return { outcome: "UNCERTAIN", reason: reasonOf(t.body, t.status) }; }
   if (t.status < 400 && (t.body?.Response?.ResponseStatus === 1 || t.body?.recoveredFromTimeout === true)) {
     const facts = ticketFacts(t.body);
     return { outcome: "SUCCESS", facts: { ...facts, pnr: facts.pnr || pnr, bookingId: facts.bookingId || bookingId }, raw: t.body };
   }
+  await spendTrace(request, bookSent || ticketSent); // Book used the TraceId; the held PNR is released.
   return { outcome: "FAILED", code: "SUPPLIER_FAILED", reason: reasonOf(t.body, t.status), heldPnr: held };
 }
 

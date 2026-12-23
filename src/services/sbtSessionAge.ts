@@ -45,7 +45,7 @@ const dbReady = () => mongoose.connection.readyState === 1;
 /** Record that a search started a session at `searchedAt`. Best effort: a
  *  failure is logged, and the session then counts as expired at checkout. */
 export async function recordSupplierSearch(
-  product: Product | "HOTEL_CODE", keys: unknown[], searchedAt: Date, extra: { international?: boolean } = {},
+  product: Product | "HOTEL_CODE" | "FLIGHT_SPENT", keys: unknown[], searchedAt: Date, extra: { international?: boolean } = {},
 ): Promise<void> {
   const unique = [...new Set(keys.filter(Boolean).map(String))];
   if (!unique.length || !dbReady()) return;
@@ -161,8 +161,35 @@ export async function hotelBookingCodeOpen(bookingCode: unknown, now = Date.now(
   return !sessionExpired(await searchedAtOf("HOTEL", bookingCode), HOTEL_SESSION_TTL_MS, now);
 }
 
+/**
+ * A failed Ticket / Book ends its TraceId at TBO: a second try on it only
+ * comes back "Your session (TraceId) is expired" (incidents 2026-12-12,
+ * -17, -23). Recorded so the next checkout on it is refused before any money
+ * moves ("search again"), not charged and refunded again. Best effort.
+ */
+export async function markFlightTraceSpent(traceIds: unknown[]): Promise<void> {
+  await recordSupplierSearch("FLIGHT_SPENT", traceIds, new Date());
+}
+
+/** Has a failed Ticket / Book ended any of these TraceIds since the latest
+ *  Search that returned it? (Same rule as searchedAtOf: the latest Search wins.) */
+export async function flightTraceSpent(traceIds: unknown[]): Promise<boolean> {
+  const keys = [...new Set(traceIds.filter(Boolean).map(String))];
+  if (!keys.length || !dbReady()) return false;
+  const spent = (await SBTSupplierSearch.find({ product: "FLIGHT_SPENT", keys: { $in: keys } })
+    .select("keys searchedAt").lean()) as Array<{ keys: string[]; searchedAt: Date }>;
+  for (const key of keys) {
+    const at = spent.filter((s) => s.keys.includes(key)).map((s) => new Date(s.searchedAt).getTime());
+    if (!at.length) continue;
+    const searched = await searchedAtOf("FLIGHT", key);
+    if (!searched || Math.max(...at) >= searched.getTime()) return true;
+  }
+  return false;
+}
+
 /** Checkout, flights: every leg's quote must still be inside its TraceId's
- *  session. Each leg carries its own TraceId (a round trip has two). A leg
+ *  session, and no failed Ticket / Book may have ended it (markFlightTraceSpent).
+ *  Each leg carries its own TraceId (a round trip has two). A leg
  *  from another supplier (Bonton) carries its own search time and its own
  *  session length (ttlMs); it is never looked up by TBO TraceId. */
 export async function flightLegsExpired(
@@ -172,6 +199,7 @@ export async function flightLegsExpired(
   if (!legs.length) return true;
   for (const leg of legs) {
     const own = typeof leg.ttlMs === "number" && leg.ttlMs > 0;
+    if (!own && await flightTraceSpent(leg.traceIds || [])) return true;
     const at = leg.searchedAt || (own ? null : await searchedAtOfAny("FLIGHT", leg.traceIds || []));
     if (sessionExpired(at, own ? leg.ttlMs! : FLIGHT_SESSION_TTL_MS, now)) return true;
   }
