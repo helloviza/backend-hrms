@@ -212,8 +212,8 @@ describe("GET /manual — OWN-scope email matching (mirrors attachment routes, n
   });
 });
 
-describe("GET /manual — response shape (exactly the 40 columns, never cost/margin/PII)", () => {
-  it("returns only sNo + the 40 customer-safe fields", async () => {
+describe("GET /manual — response shape (exactly the 41 columns, never cost/margin/PII)", () => {
+  it("returns only sNo + the 41 customer-safe fields", async () => {
     findMock.mockReturnValue(makeFindChain([manualBookingDoc()]));
     const app = makeApp({ roles: ["WORKSPACE_LEADER"], email: LEADER_EMAIL });
     const res = await request(app).get("/manual");
@@ -265,6 +265,8 @@ describe("GET /manual — response shape (exactly the 40 columns, never cost/mar
         "tripType",
         "route",
         "legs",
+        // Source (customer-facing label only) — appended 1
+        "sourceLabel",
       ].sort(),
     );
   });
@@ -325,7 +327,7 @@ describe("GET /manual — response shape (exactly the 40 columns, never cost/mar
 });
 
 describe("GET /manual/export — same security guarantees as the JSON list", () => {
-  it("csv header is exactly the 40 columns, in order, original 11 stable then the 26 + 3 appended", async () => {
+  it("csv header is exactly the 41 columns, in order, original 11 stable then the 26 + 3 + 1 appended", async () => {
     findMock.mockReturnValue(makeFindChain([manualBookingDoc()]));
     const app = makeApp({ roles: ["WORKSPACE_LEADER"], email: LEADER_EMAIL });
     const res = await request(app).get("/manual/export?format=csv");
@@ -339,7 +341,7 @@ describe("GET /manual/export — same security guarantees as the JSON list", () 
         "Flight / Train No", "Airline", "Train Class", "Hotel Name", "Room Type", "Nights", "Rooms",
         "Service Description", "Supplier PNR / Booking ID", "Line Items",
         "Pickup Location", "Drop Location", "Vehicle Type", "Visa Country", "Visa Type",
-        "Trip Type", "Route (all legs)", "Legs",
+        "Trip Type", "Route (all legs)", "Legs", "Source",
       ].join(","),
     );
   });
@@ -388,8 +390,8 @@ describe("GET /manual/export — same security guarantees as the JSON list", () 
     const lines = csv.text.trim().split("\n");
     expect(lines).toHaveLength(3); // header + 2 bookings, never a row per leg
     // csvRow only quotes cells containing , " or newline — none of these do.
-    expect(lines[1]).toMatch(/,ROUND_TRIP,DEL→BOM→DEL,1\. DEL→BOM AI 302 Air India 15\/10\/2026 \| 2\. BOM→DEL AI 303 Air India 20\/10\/2026\s*$/);
-    expect(lines[2]).toMatch(/,,,\s*$/);
+    expect(lines[1]).toMatch(/,ROUND_TRIP,DEL→BOM→DEL,1\. DEL→BOM AI 302 Air India 15\/10\/2026 \| 2\. BOM→DEL AI 303 Air India 20\/10\/2026,Concierge\s*$/);
+    expect(lines[2]).toMatch(/,,,Concierge\s*$/);
   });
 
   it("xlsx export never leaks cost/margin/Partner(supplierName)/PII — Supplier PNR IS present (approved column)", async () => {
@@ -408,5 +410,62 @@ describe("GET /manual/export — same security guarantees as the JSON list", () 
     // Supplier PNR's positive presence is verified via the CSV export test
     // above and the JSON list test — .xlsx cell strings are DEFLATE-compressed
     // inside the zip container, so a raw latin1 buffer scan can't see them.
+  });
+});
+
+// Source column — customer-facing label only. "Self Booking" = booked online
+// in SBT by the client themself (source SBT / SBT_AUTO AND sbtLink.bookerKind
+// CLIENT); everything else is "Concierge". The raw source enum and bookerKind
+// never reach the payload or the export.
+describe("GET /manual — Source label (Self Booking vs Concierge, never the raw enum)", () => {
+  const RAW = ["MANUAL", "ADMIN_QUEUE", "SBT_AUTO", "HOUSE_STAFF", "CLIENT", "bookerKind", "sbtLink", "sourceBookingId"];
+  const docs = () => [
+    manualBookingDoc({ _id: "mb0000000000000000000011", bookingRef: "MB-SRC-0001", source: "SBT_AUTO", sbtLink: { bookerKind: "CLIENT", bookingId: "sbt000000000000000000001" }, sourceBookingId: "sbt000000000000000000001" }),
+    manualBookingDoc({ _id: "mb0000000000000000000012", bookingRef: "MB-SRC-0002", source: "SBT_AUTO", sbtLink: { bookerKind: "HOUSE_STAFF", bookingId: "sbt000000000000000000002" }, sourceBookingId: "sbt000000000000000000002" }),
+    manualBookingDoc({ _id: "mb0000000000000000000013", bookingRef: "MB-SRC-0003", source: "MANUAL" }),
+    manualBookingDoc({ _id: "mb0000000000000000000014", bookingRef: "MB-SRC-0004", source: "ADMIN_QUEUE", sourceBookingId: "req000000000000000000001" }),
+    manualBookingDoc({ _id: "mb0000000000000000000015", bookingRef: "MB-SRC-0005", source: "SBT", sbtLink: { bookerKind: "CLIENT" } }),
+    manualBookingDoc({ _id: "mb0000000000000000000016", bookingRef: "MB-SRC-0006", source: "SBT_AUTO" }), // no bookerKind recorded
+  ];
+  const EXPECTED: Record<string, string> = {
+    "MB-SRC-0001": "Self Booking",
+    "MB-SRC-0002": "Concierge",
+    "MB-SRC-0003": "Concierge",
+    "MB-SRC-0004": "Concierge",
+    "MB-SRC-0005": "Self Booking",
+    "MB-SRC-0006": "Concierge",
+  };
+
+  it("SBT_AUTO + CLIENT → Self Booking; MANUAL, ADMIN_QUEUE, SBT_AUTO + HOUSE_STAFF (or no bookerKind) → Concierge", async () => {
+    findMock.mockReturnValue(makeFindChain(docs()));
+    const app = makeApp({ roles: ["WORKSPACE_LEADER"], email: LEADER_EMAIL });
+    const res = await request(app).get("/manual");
+    expect(res.status).toBe(200);
+    expect(res.body.bookings).toHaveLength(6);
+    for (const b of res.body.bookings) expect(b.sourceLabel).toBe(EXPECTED[b.refNo]);
+  });
+
+  it("the JSON payload carries only the label — no raw source enum, bookerKind or sbtLink", async () => {
+    findMock.mockReturnValue(makeFindChain(docs()));
+    const app = makeApp({ roles: ["WORKSPACE_LEADER"], email: LEADER_EMAIL });
+    const res = await request(app).get("/manual");
+    for (const b of res.body.bookings) {
+      expect(b).not.toHaveProperty("source");
+      expect(b).not.toHaveProperty("sbtLink");
+      expect(b).not.toHaveProperty("sourceBookingId");
+    }
+    const raw = JSON.stringify(res.body);
+    for (const forbidden of RAW) expect(raw).not.toContain(forbidden);
+  });
+
+  it("the CSV export ends each row with the label, and carries no raw enum", async () => {
+    findMock.mockReturnValue(makeFindChain(docs()));
+    const app = makeApp({ roles: ["WORKSPACE_LEADER"], email: LEADER_EMAIL });
+    const res = await request(app).get("/manual/export?format=csv");
+    const lines = res.text.trim().split("\n");
+    expect(lines[0].trim().endsWith(",Source")).toBe(true);
+    const labels = lines.slice(1).map((l) => l.trim().split(",").pop());
+    expect(labels).toEqual(["Self Booking", "Concierge", "Concierge", "Concierge", "Self Booking", "Concierge"]);
+    for (const forbidden of RAW) expect(res.text).not.toContain(forbidden);
   });
 });

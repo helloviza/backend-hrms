@@ -487,6 +487,35 @@ describe("partner endpoints — /api/my-bookings/revenue", () => {
       for (const k of FORBIDDEN) expect(keysDeep(res.body).has(k)).toBe(false);
     });
 
+    it("bookings + export: Source label (Self Booking / Concierge) per row; the raw source enum and bookerKind never ship", async () => {
+      const self = await makeBooking(CUST_P);
+      const staff = await makeBooking(CUST_P);
+      const manual = await makeBooking(CUST_P);
+      await col("manualbookings").updateOne({ _id: self._id }, { $set: { source: "SBT_AUTO", sbtLink: { bookerKind: "CLIENT" } } });
+      await col("manualbookings").updateOne({ _id: staff._id }, { $set: { source: "SBT_AUTO", sbtLink: { bookerKind: "HOUSE_STAFF" } } });
+
+      const res = await get("/bookings");
+      expect(res.status).toBe(200);
+      const byRef = new Map(res.body.bookings.map((r: any) => [r.refNo, r]));
+      expect((byRef.get((self as any).bookingRef) as any).sourceLabel).toBe("Self Booking");
+      expect((byRef.get((staff as any).bookingRef) as any).sourceLabel).toBe("Concierge");
+      expect((byRef.get((manual as any).bookingRef) as any).sourceLabel).toBe("Concierge");
+      const keys = keysDeep(res.body);
+      for (const k of ["source", "sbtLink", "bookerKind"]) expect(keys.has(k)).toBe(false);
+      const raw = JSON.stringify(res.body);
+      for (const v of ["SBT_AUTO", "HOUSE_STAFF", "\"MANUAL\""]) expect(raw).not.toContain(v);
+
+      const csv = await request(app).get("/api/my-bookings/revenue/bookings/export?format=csv").set("x-test-user", WL).set("x-test-ws", String(WS_P));
+      expect(csv.status).toBe(200);
+      const lines = csv.text.trim().split("\n");
+      expect(lines[0].trim().endsWith(",Source")).toBe(true);
+      const refCol = lines[0].split(",").indexOf("Ref No.");
+      const label = new Map(lines.slice(1).map((l) => { const c = l.trim().split(","); return [c[refCol], c[c.length - 1]]; }));
+      expect(label.get((self as any).bookingRef)).toBe("Self Booking");
+      expect(label.get((staff as any).bookingRef)).toBe("Concierge");
+      expect(csv.text).not.toContain("SBT_AUTO");
+    });
+
     it('a credit on a real COMBINED-format line ("MB-1, MB-2", unequal totals) reduces each booking by its weight', async () => {
       const x = await makeBooking(CUST_P); // 11180 total, share 200
       const y = await makeBooking(CUST_P, { actual: 20_000, quoted: 22_360 }); // 22360 total, share 400

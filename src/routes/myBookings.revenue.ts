@@ -245,7 +245,7 @@ router.get("/stats", async (req: Request, res: Response) => {
 
 // Partner Bookings — shared by the JSON list and the export. Each item is the
 // enriched booking customerBookingFields / customerBookingRow expect (the same
-// 40 customer-safe fields as /my-bookings/manual) plus revenueEarned:
+// 41 customer-safe fields as /my-bookings/manual) plus revenueEarned:
 //   a number  — the snapshot share net of credit notes
 //   "PENDING" — not invoiced yet
 //   null      — no cost price (it can't earn), or invoiced while the
@@ -273,6 +273,9 @@ async function loadPartnerBookings(
         bookingDate: 1, bookingRef: 1, reqDate: 1, sector: 1, type: 1, travelDate: 1, returnDate: 1,
         status: 1, subStatus: 1, priceBenefits: 1, invoiceRaisedDate: 1, bookingWeek: 1, bookingMonth: 1,
         supplierPNR: 1, invoiceId: 1,
+        // Read only to work out the customer-facing Source label
+        // (customerSourceLabel); the raw enum is never sent on.
+        source: 1, "sbtLink.bookerKind": 1,
         "pricing.grandTotal": 1, "pricing.totalWithGST": 1, "pricing.quotedPrice": 1,
         "passengers.name": 1, "passengers.email": 1,
         "itinerary.origin": 1, "itinerary.destination": 1, "itinerary.hotelName": 1, "itinerary.flightNo": 1,
@@ -347,7 +350,7 @@ router.get("/bookings", async (req: Request, res: Response) => {
 });
 
 /* ── export ─────────────────────────────────────────────────────────────
- * Mirrors GET /my-bookings/manual/export: the same 40 customer-safe columns
+ * Mirrors GET /my-bookings/manual/export: the same 41 customer-safe columns
  * (CUSTOMER_BOOKING_COLUMNS / customerBookingRow), with "Revenue Earned"
  * inserted right after "Grand Total". Same 2000-row ceiling as that export's
  * loader. The cell is the amount, "Pending", or blank (no cost / not a

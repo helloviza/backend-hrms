@@ -472,7 +472,7 @@ async function loadManualBookingsForCustomer(
       "workspaceId bookingDate bookingRef reqDate sector type travelDate returnDate " +
         "status subStatus priceBenefits invoiceRaisedDate bookingWeek bookingMonth supplierPNR " +
         "pricing.grandTotal pricing.totalWithGST pricing.quotedPrice " +
-        "passengers.name passengers.email source sourceBookingId " +
+        "passengers.name passengers.email source sourceBookingId sbtLink.bookerKind " +
         "itinerary.origin itinerary.destination itinerary.hotelName itinerary.flightNo itinerary.airline " +
         "itinerary.trainClass itinerary.roomType itinerary.nights itinerary.roomCount itinerary.description " +
         "itinerary.pickupLocation itinerary.dropLocation itinerary.vehicleType itinerary.visaCountry itinerary.visaType " +
@@ -594,9 +594,28 @@ export const CUSTOMER_BOOKING_COLUMNS = [
   "Trip Type",
   "Route (all legs)",
   "Legs",
+  // How the booking was made — the customer-facing label only (see
+  // customerSourceLabel below), never the raw source enum. Appended at the
+  // END so every earlier column keeps its position.
+  "Source",
 ];
 
-/** The 40 customer-safe fields, keyed — shared by the JSON list and the export row builder. */
+/** Customer-facing origin of a booking. Two buckets only:
+ *  - "Self Booking" — booked online in SBT by the client themself: source
+ *    SBT / SBT_AUTO AND sbtLink.bookerKind CLIENT (services/sbtManualLink.ts).
+ *  - "Concierge" — everything else: MANUAL, ADMIN_QUEUE, and SBT / SBT_AUTO
+ *    rows Plumtrips staff booked on the client's behalf (bookerKind
+ *    HOUSE_STAFF) or with no bookerKind recorded.
+ *  The raw enum never reaches the payload — only this label. No mobile
+ *  channel exists, so there is no "Mobile App" label. */
+export type CustomerSourceLabel = "Self Booking" | "Concierge";
+export function customerSourceLabel(b: any): CustomerSourceLabel {
+  const source = String(b?.source ?? "").toUpperCase();
+  const bookerKind = String(b?.sbtLink?.bookerKind ?? "").toUpperCase();
+  return (source === "SBT" || source === "SBT_AUTO") && bookerKind === "CLIENT" ? "Self Booking" : "Concierge";
+}
+
+/** The 41 customer-safe fields, keyed — shared by the JSON list and the export row builder. */
 export function customerBookingFields(b: any) {
   const paxName = (b.passengers || [])
     .map((p: any) => String(p?.name ?? "").trim())
@@ -650,6 +669,7 @@ export function customerBookingFields(b: any) {
     tripType: bookingTripType(b),
     route: bookingLegRoute(b),
     legs: bookingLegDetail(b),
+    sourceLabel: customerSourceLabel(b),
   };
 }
 
@@ -696,10 +716,11 @@ export function customerBookingRow(b: any, srNo: number): (string | number)[] {
     f.tripType,
     f.route,
     f.legs,
+    f.sourceLabel,
   ];
 }
 
-// GET /api/my-bookings/manual — the 40-column table, JSON.
+// GET /api/my-bookings/manual — the 41-column table, JSON.
 router.get("/manual", async (req: Request, res: Response) => {
   try {
     const docs = await loadManualBookingsForCustomer(req, {
@@ -718,7 +739,7 @@ router.get("/manual", async (req: Request, res: Response) => {
   }
 });
 
-// GET /api/my-bookings/manual/export?format=xlsx|csv — same 40 columns, full history (no limit).
+// GET /api/my-bookings/manual/export?format=xlsx|csv — same 41 columns, full history (no limit).
 router.get("/manual/export", async (req: Request, res: Response) => {
   try {
     const docs = await loadManualBookingsForCustomer(req, {
@@ -749,6 +770,7 @@ router.get("/manual/export", async (req: Request, res: Response) => {
       16, 22, 14, 14, 28, 28, 16, 14, 18, 12, 22, // Ref No...Booking Month
       16, 16, 12, 22, 14, 8, 8, 30, 22, 40, 20, 20, 16, 16, 16, // detail block
       12, 24, 60, // Trip Type / Route (all legs) / Legs
+      14, // Source
     ];
     colWidths.forEach((width, i) => { sheet.getColumn(i + 1).width = width; });
     sheet.getColumn(11).numFmt = "#,##0.00"; // Grand Total
