@@ -38,6 +38,7 @@ import { toCanonical } from "../utils/phone.js";
 import { LeaderRoleError, setWorkspaceLeader } from "../services/workspaceLeaderRole.js";
 import { actorName as actorNameOf, personName } from "../services/actorNames.js";
 import { linkLoginToUnlinkedProfileSafe } from "../services/travellerProfileLink.js";
+import { isHouseSuperAdmin, signInCompaniesOf, MULTI_COMPANY_SELF_SERVICE_ONLY } from "../services/signInCompanies.js";
 import { clearMembershipCache, MEMBERSHIP_REVOKED_BODY } from "../middleware/requireWorkspace.js";
 import {
   isActiveWorkspaceLeader,
@@ -900,6 +901,31 @@ export async function findWorkspaceLogin(params: { email: string; customerId: st
   return User.findOne({ $and: [{ $or: or }, { $or: scope }] }).select("_id").lean().exec();
 }
 
+/** A password ensureAuthUserForCustomer would actually set (6+ characters). */
+function setsPassword(p: string | null | undefined): boolean {
+  return !!p && p.length >= 6;
+}
+
+/**
+ * Bulk upload, before a row touches anything: would ensureAuthUserForCustomer
+ * refuse this row's password (an existing person of several companies, the
+ * actor not a HOUSE SuperAdmin)? Same account lookup it makes: this customer's
+ * user first, else an account with no company yet.
+ */
+async function refusesMultiCompanyPassword(email: string, customerId: string, passwordPlain: string | null, mayReset: boolean): Promise<boolean> {
+  if (mayReset || !setsPassword(passwordPlain)) return false;
+  const e = normEmail(email);
+  const byEmail = [{ email: e }, { officialEmail: e }, { personalEmail: e }];
+  let existing: any = await User.findOne({ $or: byEmail, customerId }).select("_id customerId").lean().exec();
+  if (!existing) {
+    const globalMatch: any = await User.findOne({ $or: byEmail }).select("_id customerId").lean().exec();
+    // Another company's account is refused by ensureAuthUserForCustomer
+    // (conflict) and never gets the password; only one with no company is adopted.
+    existing = globalMatch && !globalMatch.customerId ? globalMatch : null;
+  }
+  return !!existing && (await signInCompaniesOf(existing._id)).length > 1;
+}
+
 export async function ensureAuthUserForCustomer(params: {
   email: string;
   name?: string;
@@ -908,6 +934,9 @@ export async function ensureAuthUserForCustomer(params: {
   memberRole: MemberRole;
   passwordPlain?: string | null;
   managerUser?: any | null;
+  /** HOUSE SuperAdmin only (services/signInCompanies.ts isHouseSuperAdmin):
+   *  may set the password of an existing person of several companies. */
+  mayResetMultiCompanyPassword?: boolean;
 }) {
   const email = normEmail(params.email);
   const name = normStr(params.name || "");
@@ -915,7 +944,7 @@ export async function ensureAuthUserForCustomer(params: {
   const person = splitPersonName(name);
   const roles = Array.from(new Set(["CUSTOMER", params.memberRole].map((x) => String(x).toUpperCase()).filter(Boolean)));
 
-  const passwordPlain = params.passwordPlain && params.passwordPlain.length >= 6 ? params.passwordPlain : null;
+  const passwordPlain = setsPassword(params.passwordPlain) ? params.passwordPlain! : null;
   const finalPassword = passwordPlain || crypto.randomBytes(8).toString("hex");
   const passwordHash = await bcrypt.hash(finalPassword, 12);
 
@@ -992,6 +1021,14 @@ export async function ensureAuthUserForCustomer(params: {
     });
     await syncMembershipFromUser(user._id, { source: "customerUsers:ensureAuthUser:create" });
     return { user, created: true, tempPassword: finalPassword };
+  }
+
+  // One password opens every company the person signs in to: an existing
+  // person of several (ACTIVE memberships in ACTIVE companies) never gets a
+  // password from one company's add-member / bulk upload — only from a HOUSE
+  // SuperAdmin. Refused before anything on the account changes.
+  if (passwordPlain && !params.mayResetMultiCompanyPassword && (await signInCompaniesOf(user._id)).length > 1) {
+    return { user: null, created: false, tempPassword: null, multiCompany: true as const };
   }
 
   const existingRoles = Array.isArray(user.roles) ? user.roles : [];
@@ -2029,6 +2066,9 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
     const rawRows = await parseUploadedRowsForBulk(req.file);
     const rows = mapRawRowsForBulk(rawRows);
     if (!rows.length) return res.status(400).json({ error: "File is empty" });
+    // HOUSE SuperAdmin only: may set the password of an existing person of
+    // several companies (services/signInCompanies.ts).
+    const mayResetMultiCompanyPassword = await isHouseSuperAdmin(req);
 
     await ensureDefaultApproverFallback(ws, leaderEmail, actor);
 
@@ -2119,6 +2159,13 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
         }
       }
 
+      // A password for an existing person of several companies: refused
+      // before this row writes anything (HOUSE SuperAdmin excepted).
+      if (await refusesMultiCompanyPassword(email, customerId, row.password ? String(row.password) : null, mayResetMultiCompanyPassword)) {
+        results.push({ ok: false, email, ...MULTI_COMPANY_SELF_SERVICE_ONLY });
+        continue;
+      }
+
       const now = new Date();
       const bulkExisted = !!(await CustomerMember.exists({ customerId, email }));
       const bulkSetOnInsert: any = { customerId, email, invitedAt: now, createdBy: actorEmail };
@@ -2160,6 +2207,7 @@ router.post("/bulk", requireAuth, upload.single("file"), async (req: any, res) =
         memberRole: role,
         passwordPlain,
         managerUser,
+        mayResetMultiCompanyPassword,
       });
       // A traveller added earlier without sign-in access: link their profile.
       if (created && user) {
@@ -2359,6 +2407,7 @@ router.post("/", requireAuth, async (req: any, res) => {
       memberRole: role,
       passwordPlain,
       managerUser,
+      mayResetMultiCompanyPassword: await isHouseSuperAdmin(req),
     });
 
     // Checked BEFORE the CustomerMember upsert: a refused add must leave no
@@ -2371,6 +2420,9 @@ router.post("/", requireAuth, async (req: any, res) => {
         code: "CROSS_WORKSPACE_EMAIL_CONFLICT",
       });
     }
+    // An existing person of several companies: their one password is not
+    // set from here (services/signInCompanies.ts), also checked before the upsert.
+    if ((ensured as any).multiCompany) return res.status(409).json(MULTI_COMPANY_SELF_SERVICE_ONLY);
 
     const now = new Date();
     const postExisted = !!(await CustomerMember.exists({ customerId, email }));

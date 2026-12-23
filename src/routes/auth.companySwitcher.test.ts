@@ -20,7 +20,11 @@
 //   5. Add-to-company creates exactly one membership + one roster row, sends
 //      the "added" email with no reset link and never touches the password;
 //      suspend ends that company's sessions.
-//   6. POST /password/admin-set is refused for a person of two companies.
+//   6. POST /password/admin-set is refused for a person of two companies
+//      (ACTIVE memberships in ACTIVE companies) for a company admin; a HOUSE
+//      SuperAdmin may set it after confirming the companies it opens.
+//   7. add-member / bulk never sets such a person's password (HOUSE
+//      SuperAdmin excepted).
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import express from "express";
 import cookieParser from "cookie-parser";
@@ -638,5 +642,177 @@ describe("POST /password/admin-set", () => {
     expect(r.body.code).toBe("MULTI_COMPANY_SELF_SERVICE_ONLY");
     expect(((await col("users").findOne({ _id: U.dual })) as any).passwordHash).toBe(before.passwordHash);
     expect((await set(U.solo)).status).toBe(200);
+    expect(await bcrypt.compare("Brand-new-pass-9!", ((await col("users").findOne({ _id: U.solo })) as any).passwordHash)).toBe(true);
+  });
+
+  it("counts only ACTIVE memberships in ACTIVE companies: a SUSPENDED second membership, or a second company that is not ACTIVE, no longer blocks", async () => {
+    // susp: ACTIVE in A + SUSPENDED membership of B. deadws: A + membership of the SUSPENDED company C.
+    for (const id of [U.susp, U.deadws]) {
+      const r = await set(id);
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(await bcrypt.compare("Brand-new-pass-9!", ((await col("users").findOne({ _id: id })) as any).passwordHash)).toBe(true);
+    }
+    // A REMOVED one never counted; the live two-company person is still refused.
+    expect((await set(U.dual)).status).toBe(409);
+  });
+
+  it("a company admin still cannot reach another company's user, even with targetWorkspaceId", async () => {
+    const r = await request(app).post("/api/password/admin-set").set("Authorization", `Bearer ${adminA()}`)
+      .send({ userId: String(U.wlb), newPassword: "Brand-new-pass-9!", targetWorkspaceId: String(WS_B) });
+    expect(r.status).toBe(404);
+  });
+
+  /* ── HOUSE SuperAdmin force-reset ── */
+  const sa = () => signed({ sub: String(U.sa), email: EMAIL.sa, roles: ["SUPERADMIN"], workspaceId: String(HOUSE) });
+  const saSet = (body: any) =>
+    request(app).post("/api/password/admin-set").set("Authorization", `Bearer ${sa()}`).send({ newPassword: "Force-reset-77!", ...body });
+
+  it("HOUSE SuperAdmin, person of two companies, no confirm: returns the companies and changes nothing", async () => {
+    const before: any = await col("users").findOne({ _id: U.dual });
+    const r = await saSet({ email: EMAIL.dual }); // no targetWorkspaceId: any company
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body).toMatchObject({ ok: false, confirmationRequired: true, code: "MULTI_COMPANY_CONFIRM_REQUIRED", userId: String(U.dual) });
+    expect(r.body.companies).toEqual([
+      { workspaceId: String(WS_A), companyName: "Acme" },
+      { workspaceId: String(WS_B), companyName: "Beta" },
+    ]);
+    expect(((await col("users").findOne({ _id: U.dual })) as any).passwordHash).toBe(before.passwordHash);
+    expect(await col("workspaceauditlogs").countDocuments({ event: "ADMIN_PASSWORD_RESET" })).toBe(0);
+    // confirmMultiCompany must be literally true.
+    expect((await saSet({ email: EMAIL.dual, confirmMultiCompany: "true" })).body.confirmationRequired).toBe(true);
+  });
+
+  it("HOUSE SuperAdmin with confirmMultiCompany: sets it and audits every company it opens", async () => {
+    const r = await saSet({ email: EMAIL.dual, confirmMultiCompany: true });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.ok).toBe(true);
+    expect(r.body.companies.map((c: any) => c.workspaceId)).toEqual([String(WS_A), String(WS_B)]);
+    expect(await bcrypt.compare("Force-reset-77!", ((await col("users").findOne({ _id: U.dual })) as any).passwordHash)).toBe(true);
+    const audit: any = await col("workspaceauditlogs").findOne({ event: "ADMIN_PASSWORD_RESET" });
+    expect(audit.details).toMatchObject({ actorId: String(U.sa), targetUserId: String(U.dual), crossTenant: true });
+    expect(audit.details.companies).toHaveLength(2);
+    // And the person signs in with it.
+    expect((await request(app).post("/api/auth/login").send({ email: EMAIL.dual, password: "Force-reset-77!" })).status).toBe(200);
+  });
+
+  it("HOUSE SuperAdmin reaches any company's user by email or id, without targetWorkspaceId; one company needs no confirm", async () => {
+    const r = await saSet({ email: EMAIL.wlb }); // Beta's user, SuperAdmin is HOUSE
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body).toMatchObject({ ok: true, userId: String(U.wlb) });
+    expect(r.body.companies).toBeUndefined();
+    expect((await saSet({ userId: String(U.solo) })).body.ok).toBe(true);
+    // targetWorkspaceId still narrows: a person of B is found from B (second membership), not from C.
+    expect((await saSet({ userId: String(U.dual), targetWorkspaceId: String(WS_B) })).body.confirmationRequired).toBe(true);
+    expect((await saSet({ userId: String(U.solo), targetWorkspaceId: String(WS_B) })).status).toBe(404);
+    expect((await saSet({ userId: String(U.solo), targetWorkspaceId: String(WS_C) })).status).toBe(404); // C not ACTIVE
+  });
+
+  it("HOUSE SuperAdmin: an email shared by two accounts is refused, never guessed", async () => {
+    await col("users").insertOne({ _id: oid(), email: "twin@x.test", workspaceId: WS_A, customerId: String(CUST_A), passwordHash: HASH, status: "ACTIVE" } as any);
+    await col("users").insertOne({ _id: oid(), email: "twin@x.test", workspaceId: WS_B, customerId: String(CUST_B), passwordHash: HASH, status: "ACTIVE" } as any);
+    const r = await saSet({ email: "twin@x.test" });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe("AMBIGUOUS_USER");
+  });
+
+  it("a SuperAdmin that is not a HOUSE account keeps the old rule: explicit targetWorkspaceId and the 409", async () => {
+    const outsider = oid();
+    await col("users").insertOne({ _id: outsider, email: "sa@acme.test", roles: ["SUPERADMIN"], workspaceId: WS_A, customerId: String(CUST_A), passwordHash: HASH, status: "ACTIVE" } as any);
+    const t = signed({ sub: String(outsider), email: "sa@acme.test", roles: ["SUPERADMIN"], workspaceId: String(WS_A) });
+    const call = (body: any) => request(app).post("/api/password/admin-set").set("Authorization", `Bearer ${t}`).send({ newPassword: "Brand-new-pass-9!", ...body });
+    expect((await call({ userId: String(U.solo) })).status).toBe(400);
+    const r = await call({ userId: String(U.dual), targetWorkspaceId: String(WS_A), confirmMultiCompany: true });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe("MULTI_COMPANY_SELF_SERVICE_ONLY");
+    expect((await call({ userId: String(U.solo), targetWorkspaceId: String(WS_A) })).status).toBe(200);
+  });
+
+  it("a HOUSE ADMIN (not SuperAdmin) gets no new power: scoped to HOUSE, refused for another company's user", async () => {
+    const t = signed({ sub: String(U.admin), email: EMAIL.admin, roles: ["ADMIN"], workspaceId: String(HOUSE) });
+    const r = await request(app).post("/api/password/admin-set").set("Authorization", `Bearer ${t}`)
+      .send({ userId: String(U.dual), newPassword: "Brand-new-pass-9!", confirmMultiCompany: true });
+    expect(r.status).toBe(404);
+  });
+});
+
+/* ═══════════════ 7. add-member / bulk never sets a several-company person's password ═══════════════ */
+describe("POST /customer/users (+ /bulk) with a password", () => {
+  // pair: an APPROVER whose home is Acme, with a live second membership of Beta.
+  const PAIR = oid();
+  const PAIR_EMAIL = "pair@acme.test";
+  beforeEach(async () => {
+    await col("users").insertOne({ _id: PAIR, email: PAIR_EMAIL, name: "Pat Pair", roles: ["APPROVER"], customerId: String(CUST_A),
+      businessId: String(CUST_A), workspaceId: WS_A, status: "ACTIVE", passwordHash: HASH } as any);
+    await col("customermembers").insertMany([
+      { customerId: String(CUST_A), email: PAIR_EMAIL, role: "APPROVER", isActive: true },
+      { customerId: String(CUST_B), email: PAIR_EMAIL, role: "APPROVER", isActive: true },
+    ] as any[]);
+    await syncMembershipFromUser(PAIR, { source: "test" });
+    await col("workspacememberships").insertOne({ userId: PAIR, workspaceId: WS_B, customerId: String(CUST_B), kind: "CUSTOMER",
+      roles: ["APPROVER"], memberRole: "APPROVER", status: "ACTIVE", isDefault: false, tokenVersion: 0 } as any);
+  });
+  // Non-SuperAdmin actors: HOUSE ADMIN (staff) and Acme's own Workspace Leader.
+  const houseAdmin = () => signed({ sub: String(U.admin), email: EMAIL.admin, roles: ["ADMIN"], workspaceId: String(HOUSE) });
+  const leaderA = () => signed({ sub: String(U.mixed), email: EMAIL.mixed, roles: ["WORKSPACE_LEADER"], customerId: String(CUST_A) });
+  const sa = () => signed({ sub: String(U.sa), email: EMAIL.sa, roles: ["SUPERADMIN"], workspaceId: String(HOUSE) });
+  const add = (t: string, email: string) =>
+    request(app).post(`/api/customer/users?customerId=${CUST_A}`).set("Authorization", `Bearer ${t}`)
+      .send({ email, role: "APPROVER", password: "Added-pass-55!" });
+  const bulk = (t: string, rows: string) =>
+    request(app).post(`/api/customer/users/bulk?customerId=${CUST_A}`).set("Authorization", `Bearer ${t}`)
+      .attach("file", Buffer.from(rows), { filename: "u.csv", contentType: "text/csv" });
+  const hashOf = async (id: any) => ((await col("users").findOne({ _id: id })) as any).passwordHash;
+  const pairMembers = () => col("customermembers").find({ email: PAIR_EMAIL }, { projection: { _id: 0 } }).toArray();
+
+  it("a non-SuperAdmin re-adding a person of two companies with a password is refused; nothing changes", async () => {
+    const before = await hashOf(PAIR);
+    const membersBefore = await pairMembers();
+    for (const t of [houseAdmin(), leaderA()]) {
+      const r = await add(t, PAIR_EMAIL);
+      expect(r.status, JSON.stringify(r.body)).toBe(409);
+      expect(r.body.code).toBe("MULTI_COMPANY_SELF_SERVICE_ONLY");
+    }
+    expect(await hashOf(PAIR)).toBe(before);
+    expect(await pairMembers()).toEqual(membersBefore);
+  });
+
+  it("the same actors can still give a one-company person a password (a SUSPENDED second membership does not count)", async () => {
+    await col("workspacememberships").updateOne({ userId: PAIR, workspaceId: WS_B }, { $set: { status: "SUSPENDED" } });
+    // (Acme's leader is not used for the success path: this file's workspace
+    // fixture has a tenantType the model rejects on save.)
+    const r = await add(houseAdmin(), PAIR_EMAIL);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await bcrypt.compare("Added-pass-55!", await hashOf(PAIR))).toBe(true);
+    expect((await add(houseAdmin(), EMAIL.solo)).status).toBe(200);
+  });
+
+  it("HOUSE SuperAdmin may set it", async () => {
+    const r = await add(sa(), PAIR_EMAIL);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await bcrypt.compare("Added-pass-55!", await hashOf(PAIR))).toBe(true);
+  });
+
+  it("bulk: the several-company row is refused before it writes; the other rows go through", async () => {
+    const before = await hashOf(PAIR);
+    const membersBefore = await pairMembers();
+    const csv = `email,name,role,password\n${PAIR_EMAIL},Pat Pair,APPROVER,Bulk-pass-66!\n${EMAIL.solo},Sol Solo,APPROVER,Bulk-pass-66!\n`;
+    const r = await bulk(houseAdmin(), csv);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const byEmail = Object.fromEntries(r.body.results.map((x: any) => [x.email, x]));
+    expect(byEmail[PAIR_EMAIL]).toMatchObject({ ok: false, code: "MULTI_COMPANY_SELF_SERVICE_ONLY" });
+    expect(byEmail[EMAIL.solo].ok, JSON.stringify(byEmail[EMAIL.solo])).toBe(true);
+    expect(await hashOf(PAIR)).toBe(before);
+    expect(await pairMembers()).toEqual(membersBefore);
+    expect(await bcrypt.compare("Bulk-pass-66!", await hashOf(U.solo))).toBe(true);
+    // Without a password the row is a plain re-add and is not refused.
+    const r2 = await bulk(houseAdmin(), `email,name,role\n${PAIR_EMAIL},Pat Pair,APPROVER\n`);
+    expect(r2.body.results[0].ok, JSON.stringify(r2.body)).toBe(true);
+    expect(await hashOf(PAIR)).toBe(before);
+  });
+
+  it("bulk: HOUSE SuperAdmin may set it", async () => {
+    const r = await bulk(sa(), `email,name,role,password\n${PAIR_EMAIL},Pat Pair,APPROVER,Bulk-pass-66!\n`);
+    expect(r.body.results[0].ok, JSON.stringify(r.body)).toBe(true);
+    expect(await bcrypt.compare("Bulk-pass-66!", await hashOf(PAIR))).toBe(true);
   });
 });
