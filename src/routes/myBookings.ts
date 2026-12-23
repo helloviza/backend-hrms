@@ -22,6 +22,9 @@ import { requireAuth } from "../middleware/auth.js";
 import { requireWorkspace } from "../middleware/requireWorkspace.js";
 import TravelBooking from "../models/TravelBooking.js";
 import ManualBooking from "../models/ManualBooking.js";
+import SBTBooking from "../models/SBTBooking.js";
+import SBTHotelBooking from "../models/SBTHotelBooking.js";
+import { sbtFlightTravellerName, sbtHotelTravellerName } from "../services/travellerDisplayName.js";
 import CarbonRecord from "../models/CarbonRecord.js";
 import ExtractedDocument from "../models/ExtractedDocument.js";
 import { CARBON_CALCULATION_VERSION, CARBON_REPORTING_RULE_VERSION } from "../services/carbonEngine.service.js";
@@ -142,13 +145,15 @@ async function partnerLeadMirrorIds(docs: any[]): Promise<Set<string>> {
  * Explicit pick — never spread the document. Drops tenantId, workspaceId,
  * source, reference*, and the Mixed `metadata` blob (which could hold cost).
  * `amount` is the customer-facing sell price, NOT supplier cost. */
-function toSafeRow(doc: any) {
+export function toSafeRow(doc: any, leadName = "") {
   const pop = doc.userId && typeof doc.userId === "object" ? doc.userId : null;
-  // Prefer the explicit traveller (manual-booking passenger); fall back to the
-  // populated userId (SBT rows, which leave travellerName unset, are unaffected).
-  const name =
-    doc.travellerName ||
-    (pop ? pop.name || [pop.firstName, pop.lastName].filter(Boolean).join(" ") || "" : "");
+  // The Traveller is who travels: the mirror's travellerName (concierge rows:
+  // lead passenger + "+N"), else `leadName` — the same, read from the SBT
+  // booking at request time (SBT mirrors keep travellerName unset, see
+  // services/travellerDisplayName.ts) — else "" (the UI shows "—"). NEVER the
+  // populated userId's name: that is the booker (staff for a concierge
+  // booking, the SBT user who booked for someone else). `email` is unchanged.
+  const name = String(doc.travellerName || "").trim() || leadName;
   const email = doc.travellerEmail || (pop ? pop.email || "" : "");
   return {
     _id: String(doc._id),
@@ -169,6 +174,37 @@ function toSafeRow(doc: any) {
     bookingRef: (doc.metadata as any)?.bookingRef || null,
     _user: { name, email },
   };
+}
+
+/**
+ * Lead traveller names ("lead +N") for SBT mirror rows, which carry no
+ * travellerName (display only — services/travellerDisplayName.ts), keyed by
+ * the SBT booking _id. Names only: the projection never reads email, phone
+ * or passport. At most one query per SBT model, only for rows that need it.
+ */
+async function sbtLeadNames(docs: any[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const missing = (model: string) =>
+    docs.filter((d) => d.referenceModel === model && d.reference && !String(d.travellerName || "").trim()).map((d) => d.reference);
+  const flightIds = missing("SBTBooking");
+  const hotelIds = missing("SBTHotelBooking");
+  const [flights, hotels] = await Promise.all([
+    flightIds.length
+      ? SBTBooking.find({ _id: { $in: flightIds } }).select("passengers.firstName passengers.lastName passengers.isLead").lean()
+      : [],
+    hotelIds.length
+      ? SBTHotelBooking.find({ _id: { $in: hotelIds } }).select("guests.FirstName guests.LastName guests.LeadPassenger").lean()
+      : [],
+  ]);
+  for (const f of flights as any[]) {
+    const n = sbtFlightTravellerName(f.passengers);
+    if (n) out.set(String(f._id), n);
+  }
+  for (const h of hotels as any[]) {
+    const n = sbtHotelTravellerName(h.guests);
+    if (n) out.set(String(h._id), n);
+  }
+  return out;
 }
 
 /* ═════════════════════════════════════════════════════════════════════
@@ -224,11 +260,12 @@ router.get("/", async (req: Request, res: Response) => {
 
     // Partner lead bookings: the student's email is not the partner's to see.
     const partnerRows = await partnerLeadMirrorIds(docs);
+    const leadNames = await sbtLeadNames(docs);
     res.json({
       ok: true,
       scope,
       bookings: docs.map((d) => {
-        const row = toSafeRow(d);
+        const row = toSafeRow(d, leadNames.get(String(d.reference)) || "");
         return partnerRows.has(String(d._id)) ? { ...row, _user: { ...row._user, email: "" } } : row;
       }),
     });
