@@ -38,6 +38,7 @@ import TravellerProfile from "../models/TravellerProfile.js";
 import { findMatchingTraveller, applyTravellerFields, type TravellerFieldCandidate } from "../utils/travellerMatch.js";
 import { assignNewProfileTravellerId } from "../utils/travelerId.js";
 import { sbtLogger } from "../utils/logger.js";
+import { isMaskedIdentityValue } from "../utils/piiMask.js";
 
 export interface BookingPassengerForCapture {
   Title?: string;
@@ -81,6 +82,9 @@ function tboDateOnly(v?: string): string | undefined {
 }
 
 function toCandidate(p: BookingPassengerForCapture): TravellerFieldCandidate & { _firstName: string; _lastName: string } {
+  // A masked passport number (utils/piiMask.ts) is one the booker was shown,
+  // not one they know: never captured, never matched, never saved.
+  const passportNo = isMaskedIdentityValue(p.PassportNo) ? undefined : p.PassportNo;
   return {
     _firstName: String(p.FirstName || "").trim(),
     _lastName: String(p.LastName || "").trim(),
@@ -91,7 +95,7 @@ function toCandidate(p: BookingPassengerForCapture): TravellerFieldCandidate & {
     gender: p.Gender === 2 ? "Female" : p.Gender === 1 ? "Male" : undefined,
     dob: tboDateOnly(p.DateOfBirth),
     nationality: p.Nationality,
-    passportNo: p.PassportNo,
+    passportNo,
     passportExpiry: tboDateOnly(p.PassportExpiry),
     passportIssueCountry: p.PassportIssueCountryCode,
     passportIssueDate: tboDateOnly(p.PassportIssueDate),

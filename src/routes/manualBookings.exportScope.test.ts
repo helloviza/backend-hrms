@@ -282,11 +282,15 @@ describe("the list still renders rows after the gate extraction", () => {
     expect(pax.passportNo).not.toBe("Z1234567");
   });
 
-  it("leaves PII intact for SUPERADMIN", async () => {
+  // 2026-12-24 (Travel Clearance step 1): the list is masked for everyone,
+  // SUPERADMIN included — full values open per booking, logged
+  // (GET /:id, POST /:id/identity-reveal).
+  it("masks PII for SUPERADMIN too", async () => {
     setRows([row()]);
     const res = await request(makeApp({ roles: ["SUPERADMIN"] })).get("/");
     const pax = res.body.docs[0].passengers[0];
-    expect(pax.panNo).toBe("ABCDE1234F");
+    expect(pax.panNo).not.toBe("ABCDE1234F");
+    expect(pax.panNo).toMatch(/234F$/);
   });
 
   it("export renders rows too", async () => {

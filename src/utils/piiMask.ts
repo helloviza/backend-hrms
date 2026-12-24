@@ -148,3 +148,171 @@ export function maskDateOfBirth(value: unknown): string | null {
   if (value === null || value === undefined || value === "") return null;
   return "••••-••-••";
 }
+
+/* ─────────────────────────────────────────────────────────────────────
+ * MASKED-VALUE DETECTION AND DEEP IDENTITY WITHHOLDING (2026-12-24)
+ *
+ * A masked value handed to a client can come straight back on a save:
+ * an edit form re-posts "****4567" for a passport it was never shown, or
+ * "••••-••-••" for a DOB. Every write path that accepts a passport number
+ * or DOB must treat such a value as "leave unchanged", never store it.
+ * maskTailId pads with "*" and the DOB / contact masks use U+2022; a real
+ * passport number or "YYYY-MM-DD" date contains neither.
+ * ───────────────────────────────────────────────────────────────────── */
+export function isMaskedIdentityValue(value: unknown): boolean {
+  return typeof value === "string" && /[*\u2022]/.test(value);
+}
+
+/**
+ * Which identity field a key names, in any spelling our models, forms and the
+ * suppliers use: passportNo / PassportNo / passport_number / documentNumber,
+ * dob / DateOfBirth / birthDate, PAN / panNumber / GuardianPAN, Aadhaar,
+ * visaNumber. Keys are compared lower-case with separators removed.
+ */
+export type IdentityKeyKind = "passport" | "dob" | "pan" | "aadhaar" | "visaNumber";
+const IDENTITY_KEYS: Record<string, IdentityKeyKind> = {};
+for (const k of ["passportno", "passportnumber", "passportnum", "passport", "documentnumber", "docnumber", "ppno"]) IDENTITY_KEYS[k] = "passport";
+for (const k of ["dob", "dateofbirth", "birthdate", "dateofbirthdate"]) IDENTITY_KEYS[k] = "dob";
+for (const k of ["pan", "panno", "pannumber", "pancard", "pancardnumber", "pancardno", "corporatepan", "guardianpan", "leadpan", "heldleadpan", "paxpan"]) IDENTITY_KEYS[k] = "pan";
+for (const k of ["aadhaar", "aadhaarno", "aadhaarnumber", "aadhar", "aadharno", "aadharnumber"]) IDENTITY_KEYS[k] = "aadhaar";
+for (const k of ["visanumber", "visano"]) IDENTITY_KEYS[k] = "visaNumber";
+
+export function identityKeyKind(key: string): IdentityKeyKind | null {
+  return IDENTITY_KEYS[String(key).toLowerCase().replace(/[^a-z0-9]/g, "")] ?? null;
+}
+
+/**
+ * OUR mask formats, exactly: maskTailId ("****4567" — stars then at most the
+ * last 4; all stars when 4 or shorter) and maskDateOfBirth ("••••-••-••").
+ * A supplier's own masking ("XXXXXX1234") is not ours and never matches.
+ */
+export function isOurIdentityMask(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  if (value === "••••-••-••") return true;
+  return /^(\*{1,4}|\*+[^*]{4})$/.test(value);
+}
+
+/**
+ * Keys holding a supplier's stored reply (TBO / Bonton echo, voucher, booking
+ * detail). Never walked: what a supplier sends back — its own masks included —
+ * is not passenger input, and must never stop a booking being saved.
+ */
+const SUPPLIER_REPLY_KEYS = new Set([
+  "raw", "rawresponse", "response", "bookingdetails", "bookingdetailraw", "tbovoucherdata",
+  "returnticketresult", "supplierresponse", "supplierresponses", "flightitinerary", "result",
+]);
+
+/**
+ * Every path in `value` where a passenger identity field (identityKeyKind)
+ * holds one of OUR masks — "Passengers[0].PassportNo", "pan.number". Paths
+ * only, never the values. Stored supplier replies are skipped. Used to stop a
+ * mask reaching a supplier, a payment or the database.
+ */
+export function findMaskedIdentityFields(value: unknown, max = 20): string[] {
+  return walkMaskedIdentity(value, max, false);
+}
+
+/**
+ * Removes every field findMaskedIdentityFields would report, in place, and
+ * returns their paths. For a save AFTER the supplier booked: the booking is
+ * always recorded — without the hidden value — and the caller flags it.
+ */
+export function stripMaskedIdentityFields(value: unknown, max = 200): string[] {
+  return walkMaskedIdentity(value, max, true);
+}
+
+function walkMaskedIdentity(value: unknown, max: number, strip: boolean): string[] {
+  const found: string[] = [];
+  const seen = new WeakSet<object>();
+  const walk = (node: any, path: string, parentKind: IdentityKeyKind | null, depth: number) => {
+    if (found.length >= max || depth > 40 || node === null || typeof node !== "object") return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    const entries: Array<[string, any]> = Array.isArray(node) ? node.map((v, i) => [String(i), v]) : Object.entries(node);
+    for (const [k, v] of entries) {
+      if (!Array.isArray(node) && SUPPLIER_REPLY_KEYS.has(k.toLowerCase())) continue;
+      const childPath = Array.isArray(node) ? `${path}[${k}]` : path ? `${path}.${k}` : k;
+      // { pan: { number: "****" } } — the stored shape of PAN / Aadhaar.
+      const kind = Array.isArray(node) ? parentKind : identityKeyKind(k) ?? (parentKind && k === "number" ? parentKind : null);
+      if (kind && isOurIdentityMask(v)) {
+        found.push(childPath);
+        if (strip && !Array.isArray(node)) delete node[k];
+      } else if (v && typeof v === "object") walk(v, childPath, Array.isArray(node) ? parentKind : identityKeyKind(k), depth + 1);
+    }
+  };
+  walk(value, "", null, 0);
+  return found;
+}
+
+/**
+ * TD3 line 2 with BOTH the document number (0–8, check 9) and the date of
+ * birth (13–18, check 19) masked. maskMrzLine2 only covers the first.
+ */
+export function maskMrzLine2Identity(line: unknown): unknown {
+  const head = maskMrzLine2(line);
+  if (typeof head !== "string" || head.length < 20) return head;
+  return head.slice(0, 13) + "*".repeat(7) + head.slice(20);
+}
+
+/**
+ * Deep copy with every passport number last-4 masked and every DOB replaced
+ * by the DOB mask, at any depth — for payloads whose shape is not ours to
+ * enumerate (stored supplier responses, the passport vault, approval
+ * requests). Comparison rows ({ field: "documentNumber" | "dateOfBirth",
+ * ...values }) are masked too, and so is MRZ line 2.
+ */
+export function withholdIdentityDeep<T>(value: T): T {
+  const seen = new WeakSet<object>();
+  const walk = (node: any): any => {
+    if (node === null || typeof node !== "object") return node;
+    if (node instanceof Date) return node;
+    // Only plain objects and arrays are walked: an ObjectId, Buffer or other
+    // class instance passes through as itself (copying it would break JSON).
+    if (!Array.isArray(node)) {
+      const proto = Object.getPrototypeOf(node);
+      if (proto !== Object.prototype && proto !== null) return node;
+    }
+    if (seen.has(node)) return node;
+    seen.add(node);
+    if (Array.isArray(node)) return node.map(walk);
+    const out: Record<string, any> = {};
+    const rowField = String(node.field ?? "");
+    const isDocRow = rowField === "documentNumber" || rowField === "passportNo";
+    const isDobRow = rowField === "dateOfBirth" || rowField === "dob";
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "line2" && typeof v === "string") out[k] = maskMrzLine2Identity(v);
+      else if (identityKeyKind(k) === "dob" && v !== null && v !== undefined && v !== "" && typeof v !== "object") out[k] = maskDateOfBirth(v);
+      else if (identityKeyKind(k) === "dob" && v instanceof Date) out[k] = maskDateOfBirth(v);
+      else if (identityKeyKind(k) && (typeof v === "string" || typeof v === "number")) out[k] = v === "" ? v : maskTailId(v);
+      // { pan: { number }, aadhaar: { number } } — the stored identity-number shape.
+      else if (identityKeyKind(k) && v && typeof v === "object" && !Array.isArray(v) && typeof (v as any).number === "string") {
+        out[k] = { ...walk(v), number: maskTailId((v as any).number) };
+      }
+      else if ((isDocRow || isDobRow) && VALUE_KEYS_MASKED_FOR_DOC_NUMBER.has(k) && typeof v === "string") {
+        out[k] = isDocRow ? maskTailId(v) : maskDateOfBirth(v);
+      } else if ((isDocRow || isDobRow) && ALWAYS_MASK_KEYS.has(k) && typeof v === "string") {
+        out[k] = isDocRow ? maskTailId(v) : maskDateOfBirth(v);
+      } else out[k] = walk(v);
+    }
+    return out;
+  };
+  return walk(value) as T;
+}
+
+/**
+ * VisaDocument.extractedFields ([{ key, value }]) with the passport number and
+ * DOB values masked: documentNumber / dateOfBirth themselves and their
+ * mismatch_<field>_mrz|viz and identity_mismatch_<field>_passport|profile
+ * rows. check_* (passed / failed) and every other field are left as they are.
+ */
+export function withholdExtractedFields<T extends { key?: string; value?: unknown }>(fields: T[] | null | undefined): T[] {
+  if (!Array.isArray(fields)) return [];
+  return fields.map((f) => {
+    const key = String(f?.key ?? "");
+    if (/_severity$/.test(key)) return f;
+    const core = key.replace(/^(identity_)?mismatch_/, "").replace(/_(mrz|viz|passport|profile)$/, "");
+    const kind = identityKeyKind(core);
+    if (!kind || typeof f?.value !== "string" || !f.value) return f;
+    return { ...f, value: kind === "dob" ? maskDateOfBirth(f.value) : maskTailId(f.value) } as T;
+  });
+}

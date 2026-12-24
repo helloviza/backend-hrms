@@ -120,6 +120,7 @@ import {
   tboHotelCancelGuard, recordPlumboxHotelCancel, confirmHotelRefund, hotelRefundCalc,
   ALREADY_CANCELLED_TEXT, PARTLY_CANCELLED_TEXT,
 } from "../services/sbtHotelTboSync.js";
+import { refuseMaskedIdentityBody } from "../services/identityPiiAccess.js";
 
 // TBO cert Item 31 — TBO recommends ≥120s before calling GetBookingDetail.
 const DEFERRED_STATUS_CHECK_DELAY_MS = 120_000;
@@ -181,6 +182,11 @@ const MOCK_HOTEL_RESULTS = [
 
 const router = express.Router();
 router.use(requireAuth);
+// A masked passport / DOB / PAN ("****4567", "••••-••-••") is refused on
+// every write of this router before anything else runs — before the payment
+// gate, the checkout, the wallet and every supplier call
+// (services/identityPiiAccess.ts refuseMaskedIdentityBody).
+router.use(refuseMaskedIdentityBody);
 router.use(requireWorkspace);
 
 // ─── READ-ONLY BOOKING ROUTES (no feature gate) ──────────────────────────────

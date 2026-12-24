@@ -510,8 +510,246 @@ describe("passport masking", () => {
     expect(raw.passportReveals).toBeUndefined();
   });
 
+  it("staff payloads mask DOBs too; the reveal returns the DOB and records which fields were opened (2026-12-24)", async () => {
+    const r = await submit(REQUESTER, [{ kind: "self" }, manual()]);
+    const id = r.body.request._id;
+    for (const path of [`/api/approvals/requests/${id}`, `/api/approvals/admin/requests/${id}`]) {
+      const staff = await as(request(app).get(path), STAFF, HOUSE);
+      expect(staff.status, path).toBe(200);
+      const trs = (staff.body.request || staff.body).cartItems[0].meta.travellers;
+      expect(trs.map((t: any) => t.dob), path).toEqual(["••••-••-••", "••••-••-••"]);
+      expect(JSON.stringify(staff.body), path).not.toMatch(/1988-01-01|1990-04-02/);
+    }
+    const history = await as(request(app).get("/api/approvals/requests/mine"), STAFF, HOUSE);
+    expect(JSON.stringify(history.body)).not.toMatch(new RegExp(`${MANUAL_PASSPORT}|1988-01-01`));
+
+    const reveal = await as(request(app).post(`/api/approvals/admin/requests/${id}/passport-reveal`), STAFF, HOUSE)
+      .send({ itemIndex: 0, travellerIndex: 1 });
+    expect([reveal.status, reveal.body.passportNumber, reveal.body.dob]).toEqual([200, MANUAL_PASSPORT, "1988-01-01"]);
+    const raw: any = await col("approvalrequests").findOne({ _id: new mongoose.Types.ObjectId(String(id)) });
+    expect(raw.passportReveals[0].fields).toEqual(["passportNumber", "dob"]);
+    expect(JSON.stringify(raw.passportReveals)).not.toMatch(new RegExp(`${MANUAL_PASSPORT}|1988-01-01`));
+  });
+
+  it("a masked DOB sent back on edit keeps the stored DOB", async () => {
+    const r = await submit(REQUESTER, [manual()]);
+    const id = r.body.request._id;
+    const got = await as(request(app).get(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT);
+    const cartItems = got.body.request.cartItems;
+    cartItems[0].meta.travellers[0].dob = "••••-••-••";
+    const put = await as(request(app).put(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT).send({ cartItems, comments: "edited" });
+    expect(put.status).toBe(200);
+    expect((await stored(id))[0].dob).toBe("1988-01-01");
+  });
+
   it("a masked passport that matches nothing stored must be re-entered", async () => {
     const r = await submit(REQUESTER, [manual({ passportNumber: "****4567" })]);
     expect([r.status, r.body.code]).toEqual([400, "PASSPORT_REENTER"]);
+  });
+
+  // A mask is never a DOB, and silently dropping it would change the
+  // traveller (and their adult / child / infant type): refused instead.
+  it("a masked DOB with nothing stored to put back must be re-entered", async () => {
+    const r = await submit(REQUESTER, [manual({ dob: "••••-••-••" })]);
+    expect([r.status, r.body.code]).toEqual([400, "DOB_REENTER"]);
+  });
+});
+
+// ─── Travel Clearance step 1, option 2 (2026-12-24) ───────────────────────
+// Customer-side DOBs: the requester's own record and a Workspace Leader (on
+// the one request opened, logged) see them in full; everyone else the mask.
+// Every traveller carries its type (ADULT / CHILD / INFANT / UNKNOWN) from
+// the shared age rule, so counts agree on screen, in the stored request and
+// in the ops view. A masked DOB comes back by stable traveller id only.
+describe("customer DOBs and traveller types", async () => {
+  const { deriveCounts } = await import("../services/approvalItemRules.js");
+  const KID = manual({ firstName: "Kiran", lastName: "Kid", dob: "2018-06-01", passportNumber: "C7654321" });
+  const BABY = manual({ firstName: "Mira", lastName: "Baby", dob: "2026-06-01", passportNumber: "B1112223" });
+  const family = () => [{ kind: "self" }, manual(), KID, BABY];
+  const DOBS = ["1990-04-02", "1988-01-01", "2018-06-01", "2026-06-01"];
+  const MASK = "••••-••-••";
+  const trs = (body: any) => body.request.cartItems[0].meta.travellers as any[];
+  const meta = (body: any) => body.request.cartItems[0].meta;
+  const leaderLogs = () => col("identityaccesslogs").find({ subjectType: "APPROVAL_REQUEST" }).toArray();
+
+  beforeEach(async () => {
+    await col("identityaccesslogs").deleteMany({});
+  });
+
+  it("adult + child + infant: same types and counts for requester, approver, leader and ops", async () => {
+    const r = await submit(REQUESTER, family());
+    expect(r.status).toBe(200);
+    const id = r.body.request._id;
+    const raw: any = await col("approvalrequests").findOne({ _id: new mongoose.Types.ObjectId(String(id)) });
+    const want = { adults: 2, children: 1, infants: 1 };
+    expect(raw.cartItems[0].meta).toMatchObject(want);
+    expect(raw.cartItems[0].meta.ageUnknown).toBeUndefined();
+    expect(raw.cartItems[0].meta.travellers.map((t: any) => t.dob)).toEqual(DOBS); // stored in full
+
+    const views: Array<[string, Who, any, (string | null)[]]> = [
+      ["requester", REQUESTER, WS_DIRECT, [DOBS[0], MASK, MASK, MASK]],
+      ["approver", APPROVER_USER, WS_DIRECT, [MASK, MASK, MASK, MASK]],
+      ["leader", LEADER_USER, WS_DIRECT, DOBS],
+      ["ops", STAFF, HOUSE, [MASK, MASK, MASK, MASK]],
+    ];
+    for (const [label, who, wsId, dobs] of views) {
+      const got = await as(request(app).get(`/api/approvals/requests/${id}`), who, wsId);
+      expect([label, got.status]).toEqual([label, 200]);
+      const list = trs(got.body);
+      expect([label, list.map((t) => t.dob)]).toEqual([label, dobs]);
+      expect([label, list.map((t) => t.paxType)]).toEqual([label, ["ADULT", "ADULT", "CHILD", "INFANT"]]);
+      expect([label, meta(got.body)]).toMatchObject([label, want]);
+      // The screen recounts from what it was sent (masked DOBs included).
+      const screen = deriveCounts("flight", meta(got.body), list);
+      expect([label, screen]).toEqual([label, want]);
+    }
+    const ops = await as(request(app).get(`/api/approvals/admin/requests/${id}`), STAFF, HOUSE);
+    expect(ops.status).toBe(200);
+    const opsTrs = (ops.body.request || ops.body).cartItems[0].meta.travellers;
+    expect(opsTrs.map((t: any) => t.paxType)).toEqual(["ADULT", "ADULT", "CHILD", "INFANT"]);
+    expect(JSON.stringify(ops.body)).not.toMatch(/1988-01-01|2018-06-01|2026-06-01/);
+
+    // Only the leader's full read is logged — fields, never values.
+    const logs = await leaderLogs();
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ basis: "WORKSPACE_LEADER", subjectId: String(id), fields: ["dob"] });
+    expect(JSON.stringify(logs)).not.toMatch(/1988-01-01|2018-06-01|2026-06-01/);
+  });
+
+  it("lists stay masked, also for the leader", async () => {
+    await submit(REQUESTER, family());
+    const q = await as(request(app).get("/api/approvals/admin/pending"), LEADER_USER, WS_DIRECT);
+    expect(q.status).toBe(200);
+    expect(JSON.stringify(q.body)).not.toMatch(/1988-01-01|2018-06-01|2026-06-01/);
+    const mine = await as(request(app).get("/api/approvals/requests/mine"), REQUESTER, WS_DIRECT);
+    expect(JSON.stringify(mine.body)).not.toMatch(/1988-01-01|2018-06-01|2026-06-01/);
+  });
+
+  it("a moved travel date recounts from the type only while the date is the one it was worked out on", async () => {
+    const r = await submit(REQUESTER, family());
+    const got = await as(request(app).get(`/api/approvals/requests/${r.body.request._id}`), APPROVER_USER, WS_DIRECT);
+    const m = { ...meta(got.body) };
+    expect(deriveCounts("flight", m, trs(got.body))).toEqual({ adults: 2, children: 1, infants: 1 });
+    // Date changed, DOBs hidden: nobody is guessed to be an adult.
+    expect(deriveCounts("flight", { ...m, departDate: "2028-09-01" }, trs(got.body)))
+      .toEqual({ adults: 0, children: 0, infants: 0, ageUnknown: 4 });
+    // A DOB typed in counts at once (on the new date the baby is 2: a child).
+    const typed = trs(got.body).map((t, i) => (i === 3 ? { ...t, dob: "2026-06-01" } : t));
+    expect(deriveCounts("flight", { ...m, departDate: "2028-09-01" }, typed))
+      .toEqual({ adults: 0, children: 1, infants: 0, ageUnknown: 3 });
+  });
+
+  it("domestic, no DOB: counted as an adult, 'age not given'; never 0 adults; nothing blocked", async () => {
+    const r = await submit(REQUESTER, [manual({ dob: "" })], { scope: "domestic" });
+    expect(r.status).toBe(200);
+    const raw: any = await col("approvalrequests").findOne({ _id: new mongoose.Types.ObjectId(String(r.body.request._id)) });
+    expect(raw.cartItems[0].meta).toMatchObject({ adults: 1, children: 0, infants: 0, ageNotGiven: 1 });
+    expect(raw.cartItems[0].meta.ageUnknown).toBeUndefined();
+    expect(raw.cartItems[0].qty).toBe(1);
+    expect(trs(r.body)[0].paxType).toBe("UNKNOWN");
+  });
+
+  it("domestic, mixed: DOB adult + known child + infant + no-DOB traveller → 2 adults (1 age not given), 1 child, 1 infant", async () => {
+    const r = await submit(REQUESTER, [manual(), KID, BABY, manual({ firstName: "Nila", lastName: "Guest", dob: "" })], { scope: "domestic" });
+    expect(r.status).toBe(200);
+    const id = r.body.request._id;
+    const raw: any = await col("approvalrequests").findOne({ _id: new mongoose.Types.ObjectId(String(id)) });
+    expect(raw.cartItems[0].meta).toMatchObject({ adults: 2, children: 1, infants: 1, ageNotGiven: 1 });
+    expect(raw.cartItems[0].qty).toBe(4);
+    for (const [who, wsId] of [[REQUESTER, WS_DIRECT], [APPROVER_USER, WS_DIRECT], [LEADER_USER, WS_DIRECT], [STAFF, HOUSE]] as const) {
+      const got = await as(request(app).get(`/api/approvals/requests/${id}`), who, wsId);
+      expect(trs(got.body).map((t) => t.paxType)).toEqual(["ADULT", "CHILD", "INFANT", "UNKNOWN"]);
+      // The approver's screen recounts from the types (DOBs masked): same answer.
+      expect(deriveCounts("flight", meta(got.body), trs(got.body))).toEqual({ adults: 2, children: 1, infants: 1, ageNotGiven: 1 });
+    }
+    // Domestic, DOBs hidden, date changed: the known child / infant are NOT
+    // guessed to be adults — only the traveller with no DOB at all is.
+    const approver = await as(request(app).get(`/api/approvals/requests/${id}`), APPROVER_USER, WS_DIRECT);
+    expect(deriveCounts("flight", { ...meta(approver.body), departDate: "2028-09-01" }, trs(approver.body)))
+      .toEqual({ adults: 1, children: 0, infants: 0, ageNotGiven: 1, ageUnknown: 3 });
+  });
+
+  it("international, no DOB: still refused (DOB required); a hidden DOB on a changed date is 'date of birth needed'", async () => {
+    const r = await submit(REQUESTER, [manual({ dob: "" })], { scope: "international" });
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.body)).toMatch(/dob|date of birth/i);
+    expect(deriveCounts("flight", { travelScope: "international", departDate: "2028-09-01" }, [{ dob: "" }])).toEqual({ adults: 0, children: 0, infants: 0, ageUnknown: 1 });
+  });
+
+  it("an old saved domestic request (adults = n, no DOB, no type) reads the same and re-saves with the same total", async () => {
+    const r = await submit(REQUESTER, [manual({ dob: "" }), manual({ firstName: "Nila", lastName: "Guest", dob: "" })], { scope: "domestic" });
+    const id = r.body.request._id;
+    const _id = new mongoose.Types.ObjectId(String(id));
+    // Shape stored before this branch: 2 adults, nothing else.
+    await col("approvalrequests").updateOne({ _id }, { $set: { "cartItems.0.meta.adults": 2 }, $unset: { "cartItems.0.meta.ageNotGiven": "", "cartItems.0.meta.ageUnknown": "" } });
+    const got = await as(request(app).get(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT);
+    expect(meta(got.body)).toMatchObject({ adults: 2, children: 0, infants: 0 });
+    expect(deriveCounts("flight", meta(got.body), trs(got.body))).toEqual({ adults: 2, children: 0, infants: 0, ageNotGiven: 2 });
+    const put = await as(request(app).put(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT).send({ cartItems: got.body.request.cartItems, comments: "edited" });
+    expect(put.status).toBe(200);
+    const raw: any = await col("approvalrequests").findOne({ _id });
+    expect(raw.cartItems[0].meta).toMatchObject({ adults: 2, children: 0, infants: 0, ageNotGiven: 2 });
+    expect(raw.cartItems[0].qty).toBe(2);
+  });
+
+  // Masked edit round-trips (the approver's / requester's form sends the mask back).
+  const roundTrip = async (edit: (list: any[]) => any[]) => {
+    const r = await submit(REQUESTER, [{ kind: "self" }, manual(), KID, BABY]);
+    const id = r.body.request._id;
+    const got = await as(request(app).get(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT);
+    const cartItems = got.body.request.cartItems;
+    expect(cartItems[0].meta.travellers.slice(1).every((t: any) => t.dob === MASK)).toBe(true);
+    cartItems[0].meta.travellers = edit(cartItems[0].meta.travellers);
+    const put = await as(request(app).put(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT).send({ cartItems, comments: "edited" });
+    return { put, id };
+  };
+  const dobByName = async (id: any) => Object.fromEntries((await stored(id)).map((t) => [`${t.firstName} ${t.lastName}`, t.dob]));
+
+  it("reorder: each DOB follows its traveller id", async () => {
+    const { put, id } = await roundTrip((l) => [l[0], l[3], l[1], l[2]]);
+    expect(put.status).toBe(200);
+    expect(await dobByName(id)).toEqual({ "Riya Profile": "1990-04-02", "Mira Baby": "2026-06-01", "Asha Guest": "1988-01-01", "Kiran Kid": "2018-06-01" });
+  });
+
+  it("remove: the others keep their own DOBs", async () => {
+    const { put, id } = await roundTrip((l) => [l[0], l[2], l[3]]);
+    expect(put.status).toBe(200);
+    expect(await dobByName(id)).toEqual({ "Riya Profile": "1990-04-02", "Kiran Kid": "2018-06-01", "Mira Baby": "2026-06-01" });
+  });
+
+  it("rename: same id, same DOB", async () => {
+    const { put, id } = await roundTrip((l) => l.map((t) => (t.firstName === "Kiran" ? { ...t, firstName: "Kiran R" } : t)));
+    expect(put.status).toBe(200);
+    expect((await dobByName(id))["Kiran R Kid"]).toBe("2018-06-01");
+  });
+
+  it("two travellers with the same name keep their own DOBs when swapped", async () => {
+    const a = manual({ firstName: "Sam", lastName: "Same", dob: "1985-05-05", passportNumber: "S0000001" });
+    const b = manual({ firstName: "Sam", lastName: "Same", dob: "2019-09-09", passportNumber: "S0000002" });
+    const r = await submit(REQUESTER, [a, b]);
+    const id = r.body.request._id;
+    const got = await as(request(app).get(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT);
+    const cartItems = got.body.request.cartItems;
+    const before = cartItems[0].meta.travellers.map((t: any) => [t.travellerId, t.paxType]);
+    cartItems[0].meta.travellers.reverse();
+    const put = await as(request(app).put(`/api/approvals/requests/${id}`), REQUESTER, WS_DIRECT).send({ cartItems });
+    expect(put.status).toBe(200);
+    const after = await stored(id);
+    const byId = Object.fromEntries(after.map((t) => [t.travellerId, t.dob]));
+    expect(byId[before[0][0]]).toBe("1985-05-05");
+    expect(byId[before[1][0]]).toBe("2019-09-09");
+    const raw: any = await col("approvalrequests").findOne({ _id: new mongoose.Types.ObjectId(String(id)) });
+    expect(raw.cartItems[0].meta).toMatchObject({ adults: 1, children: 1, infants: 0 });
+  });
+
+  it("no certain match (id dropped or unknown): refused, the DOB must be re-entered", async () => {
+    for (const change of [
+      (t: any) => { delete t.travellerId; return t; },
+      (t: any) => ({ ...t, travellerId: "m-0000000000000000" }),
+    ]) {
+      const { put, id } = await roundTrip((l) => l.map((t, i) => (i === 2 ? change({ ...t }) : t)));
+      expect([put.status, put.body.code]).toEqual([400, "DOB_REENTER"]);
+      expect((await stored(id)).map((t) => t.dob)).toEqual(DOBS); // nothing changed
+    }
   });
 });

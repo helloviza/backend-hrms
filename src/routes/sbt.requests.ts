@@ -18,6 +18,7 @@ import {
   isActiveWorkspaceLeader,
   findOtherWorkspaceLeader,
 } from "../services/activeMembership.js";
+import { refuseMaskedIdentityBody } from "../services/identityPiiAccess.js";
 
 const router = express.Router();
 
@@ -32,6 +33,9 @@ function customerRequest(request: any) {
 }
 
 router.use(requireAuth);
+// A masked passport / DOB / PAN is never stored on a request a booker books
+// later (services/identityPiiAccess.ts).
+router.use(refuseMaskedIdentityBody);
 router.use(requireWorkspace);
 router.use(requireFeature("sbtEnabled"));
 

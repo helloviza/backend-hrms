@@ -57,6 +57,7 @@ import { fulfilBontonLeg } from "./bonton/bontonFulfil.js";
 import { bontonCheckoutRefusal, bontonFloatRefusal } from "./bonton/bontonCheckout.js";
 import { supplierGstOf } from "./companyGst.js";
 import { supplierBalance, supplierBuffer, tboBalanceGateOn } from "./supplierBalance.js";
+import { maskedIdentityRefusal, removeMaskedIdentityForSave, MASKED_IDENTITY_CODE } from "./identityPiiAccess.js";
 
 type AnyObj = Record<string, any>;
 type Handler = (req: any, res: any) => unknown;
@@ -73,10 +74,21 @@ export function registerFulfilHandlers(h: Partial<Record<FulfilHandlerName, Hand
 }
 
 /** Run an Express handler in-process and collect its response. */
-export function invokeHandler(name: FulfilHandlerName, req: AnyObj): Promise<{ status: number; body: AnyObj }> {
+export function invokeHandler(name: FulfilHandlerName, req: AnyObj): Promise<{ status: number; body: AnyObj; maskedRemoved?: string[] }> {
   const handler = handlers[name];
   if (!handler) return Promise.reject(new Error(`fulfil handler not registered: ${name}`));
-  return new Promise((resolve, reject) => {
+  // Handlers run here bypass their router, so its masked-identity guard too
+  // (services/identityPiiAccess.ts). Before a supplier call: refused, never
+  // sent. A save AFTER the supplier booked: never refused — the hidden values
+  // are removed and the caller flags ops (maskedRemoved).
+  let removed: string[] = [];
+  if (name === "flightSave" || name === "hotelSave") {
+    removed = removeMaskedIdentityForSave(req?.body);
+  } else {
+    const masked = maskedIdentityRefusal(req?.body);
+    if (masked) return Promise.resolve({ status: 400, body: masked });
+  }
+  const run = new Promise<{ status: number; body: AnyObj }>((resolve, reject) => {
     let done = false;
     const finish = (status: number, body: AnyObj) => { if (!done) { done = true; resolve({ status, body: body ?? {} }); } };
     const res: AnyObj = {
@@ -96,6 +108,7 @@ export function invokeHandler(name: FulfilHandlerName, req: AnyObj): Promise<{ s
       .then(() => { if (!done) finish(res.statusCode, {}); })
       .catch((err) => { if (!done) { done = true; reject(err); } });
   });
+  return removed.length ? run.then((r) => ({ ...r, maskedRemoved: removed })) : run;
 }
 
 /* ───────────────────────── helpers ───────────────────────── */
@@ -309,6 +322,16 @@ interface BookedHotelData {
   clientReferenceId: string;
 }
 
+/** Booked and saved, but hidden passenger fields were removed from the record: ops check them. */
+async function alertMaskedRemoved(row: AnyObj, removed: string[], opsCtx: string[]) {
+  await alertOps(row, "Booked — a hidden passenger detail was removed from the saved booking", [
+    "The supplier booking is made and saved. These passenger fields arrived masked (shown like ****4567) and were NOT stored:",
+    ...removed.map((f) => `- ${f}`),
+    "Check the passenger's passport / date of birth / PAN with the traveller and the supplier. Do NOT refund.",
+    ...opsCtx,
+  ]);
+}
+
 /** TBO booked the hotel: save the booking (bookings/save) and close the row
  *  TICKETED — or NEEDS_OPS when the save fails (never refunded: it is booked). */
 async function saveBookedHotel(row: AnyObj, hotelData: BookedHotelData, opsCtx: string[]): Promise<void> {
@@ -321,6 +344,7 @@ async function saveBookedHotel(row: AnyObj, hotelData: BookedHotelData, opsCtx: 
     ...hotelData,
   }));
   const docId = String(saved.body?.booking?._id || "");
+  if (saved.maskedRemoved?.length) await alertMaskedRemoved(row, saved.maskedRemoved, opsCtx);
   if (saved.status >= 400 || !docId) {
     await SBTPayment.updateOne({ _id: row._id }, { $set: { status: "NEEDS_OPS", failureCode: "SAVE_FAILED", failureReason: reasonOf(saved.body, saved.status), result: hotelData } });
     await alertOps(row, "Hotel BOOKED but not saved", ["The supplier confirmed the booking; our record failed to save. Do NOT refund.", `TBO BookingId ${hotelData.bookingId}, confirmation ${hotelData.confirmationNo}`, ...opsCtx]);
@@ -400,6 +424,11 @@ const spendTrace = async (request: AnyObj, dispatched: boolean) => {
 /** One flight leg: Bonton fare → Bonton (services/bonton/bontonFulfil.ts);
  *  LCC → ticket-lcc; GDS → Book then Ticket. */
 async function fulfilFlightLeg(row: AnyObj, request: AnyObj, isLCC: boolean, legIndex = 0): Promise<LegOutcome> {
+  // Paid, nothing sent yet: a hidden passport / DOB / PAN is never sent to
+  // TBO or Bonton. The leg fails with its own code and takes the normal
+  // failed-booking path (refund, ops alert, row kept on record).
+  const masked = maskedIdentityRefusal(request);
+  if (masked) return { outcome: "FAILED", code: MASKED_IDENTITY_CODE, reason: `Hidden passenger detail (${masked.fields.join(", ")}) — not sent to the supplier` };
   const viaBonton = isBontonResultIndex(request?.ResultIndex);
   // Switched off between the checkout and now: never sent, so the payment goes
   // back. A Bonton leg already sent once goes on to fulfilBontonLeg, which
@@ -537,6 +566,7 @@ export async function checkoutView(rowId: unknown): Promise<FulfilResult> {
   const messages: Record<string, string> = {
     FARE_CHANGED: "The fare changed before your ticket could be issued. You have been refunded — please search again.",
     SUPPLIER_FAILED: "The airline or hotel could not confirm this booking. You have been refunded.",
+    [MASKED_IDENTITY_CODE]: "A passport number, date of birth or PAN on this booking was hidden, so it was not sent to the airline or hotel. You have been refunded — please book again with the full details.",
     BOOKING_TERMS_CHANGED: "The cancellation policy changed. Please review it to continue.",
   };
   return {
@@ -587,6 +617,11 @@ async function fulfilClaimedRow(
   try {
     /* ── hotels ── */
     if (f.kind === "HOTEL_BOOK" || f.kind === "HOTEL_VOUCHER") {
+      const masked = maskedIdentityRefusal(f.request);
+      if (masked) {
+        await refundAll(row, MASKED_IDENTITY_CODE, `Hidden passenger detail (${masked.fields.join(", ")}) — not sent to the hotel supplier`, opsCtx);
+        return checkoutView(row._id);
+      }
       let r: { status: number; body: AnyObj };
       if (f.kind === "HOTEL_BOOK") {
         r = await invokeHandler("hotelBook", await fakeRequest(row, {
@@ -765,6 +800,7 @@ async function fulfilClaimedRow(
         ...(b.bonton ? { provider: "BONTON", bonton: b.bonton, supplierGst: supplierGstOf(b.leg.request.Passengers) } : {}),
       } }));
       const docId = String(saved.body?.booking?._id || "");
+      if (saved.maskedRemoved?.length) await alertMaskedRemoved(row, saved.maskedRemoved, opsCtx);
       if (docId) bookingDocIds.push(docId);
       legResults.push({ legIndex: b.i, pnr: b.facts.pnr, bookingId: b.facts.bookingId, ticketId: b.facts.ticketId,
         returnPnr: b.partial?.returnPnr || "", returnBookingId: b.partial?.returnBookingId || "", bookingDocId: docId,

@@ -130,6 +130,37 @@ const {
   };
 });
 
+
+// services/identityPiiAccess.ts (2026-12-24) resolves who is reading (member
+// row, identity grant) and logs non-self releases. Stubbed where this suite
+// has no fake for them: no member row, no grant, log writes succeed.
+vi.mock("../models/UserPermission.js", () => ({
+  UserPermission: {
+    findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }), lean: () => Promise.resolve(null) }),
+  },
+  hasAccess: (actual: string, required: string) => {
+    const order = ["NONE", "READ", "WRITE", "FULL"];
+    return order.indexOf(actual) >= order.indexOf(required);
+  },
+}));
+vi.mock("../models/IdentityAccessLog.js", () => ({
+  default: { insertMany: (rows: any[]) => Promise.resolve(rows) },
+}));
+vi.mock("../models/CustomerMember.js", () => {
+  const none = () => {
+    const q: any = { select: () => q, sort: () => q, lean: () => Promise.resolve(null), then: (r: any, j: any) => Promise.resolve(null).then(r, j) };
+    return q;
+  };
+  return { default: { findOne: none, find: () => ({ select: () => ({ lean: () => Promise.resolve([]) }), lean: () => Promise.resolve([]) }) } };
+});
+vi.mock("../models/User.js", () => {
+  const none = () => {
+    const q: any = { select: () => q, lean: () => Promise.resolve(null) };
+    return q;
+  };
+  return { default: { findById: none, findOne: none, find: () => ({ select: () => ({ lean: () => Promise.resolve([]) }), lean: () => Promise.resolve([]) }) } };
+});
+
 vi.mock("../models/VisaRule.js", () => ({
   default: { find: () => ({ lean: () => Promise.resolve([]) }), findById: () => ({ lean: () => Promise.resolve(null) }), findOne: () => ({ lean: () => Promise.resolve(null) }) },
   VISA_PURPOSES: ["TOURIST", "BUSINESS", "TOURIST_OR_BUSINESS", "TRANSIT"],

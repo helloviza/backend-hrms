@@ -164,6 +164,23 @@ function chainable(getResult: () => any) {
 
 let refSeq = 0;
 
+
+// services/identityPiiAccess.ts (2026-12-24) reads the identity grant and
+// writes IdentityAccessLog rows. Neither model is in this suite's fake
+// store, so both are stubbed: no one holds the grant, and log writes succeed.
+vi.mock("../models/UserPermission.js", () => ({
+  UserPermission: {
+    findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }), lean: () => Promise.resolve(null) }),
+  },
+  hasAccess: (actual: string, required: string) => {
+    const order = ["NONE", "READ", "WRITE", "FULL"];
+    return order.indexOf(actual) >= order.indexOf(required);
+  },
+}));
+vi.mock("../models/IdentityAccessLog.js", () => ({
+  default: { insertMany: (rows: any[]) => Promise.resolve(rows) },
+}));
+
 vi.mock("../models/VisaRule.js", () => ({
   default: { findById: (id: any) => chainable(() => rules.get(id)) },
   VISA_PURPOSES: ["TOURIST", "BUSINESS", "TOURIST_OR_BUSINESS", "TRANSIT"],
@@ -1188,7 +1205,19 @@ describe("GET /requests and GET /requests/:id — workspace scoping", () => {
     );
     expect(own.status).toBe(200);
     expect(own.body.applications).toHaveLength(1);
+    // 2026-12-24 (services/identityPiiAccess.ts): this caller is a plain
+    // employee — not the traveller, not a Workspace Leader, no identity
+    // grant — so the passport is last-4 and the DOB masked.
+    expect(own.body.applications[0].traveller.passportNo).toBe("****4567");
+    expect(JSON.stringify(own.body)).not.toContain("M1234567");
+  });
+
+  it("detail hands the traveller their OWN claimed record's full passport and DOB", async () => {
+    const created = await createOne(WORKSPACE_A, { claimedBy: USER_A, dob: "1990-01-01" });
+    const own = await request(makeApp(WORKSPACE_A)).get(`/requests/${created.request._id}`);
+    expect(own.status).toBe(200);
     expect(own.body.applications[0].traveller.passportNo).toBe("M1234567");
+    expect(own.body.applications[0].traveller.dob).toBe("1990-01-01");
   });
 
   // Phase 10b — end-to-end: POST /requests captures documentGroups into the
@@ -1948,6 +1977,14 @@ describe("GET /travellers — visa picker data", () => {
     expect(res.body.travellers).toHaveLength(1);
     expect(res.body.travellers[0].passportMasked).toBe("****4567");
     expect(res.body.travellers[0].passportExpiry).toBe("2030-05-01");
+    // Masked for a caller who is not the traveller / a leader / staff with
+    // the identity grant (2026-12-24); the caller's own record keeps it.
+    expect(res.body.travellers[0].dob).toBe("••••-••-••");
+  });
+
+  it("returns the full DOB on the caller's own claimed record", async () => {
+    travellerDoc(WORKSPACE_A, { firstName: "Me", dob: "1990-01-01", claimedBy: USER_A });
+    const res = await request(makeApp(WORKSPACE_A)).get("/travellers");
     expect(res.body.travellers[0].dob).toBe("1990-01-01");
   });
 

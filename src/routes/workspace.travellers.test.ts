@@ -47,6 +47,11 @@ function findOneResult(value: any) {
   return obj;
 }
 
+// services/identityPiiAccess.ts writes an IdentityAccessLog row before any
+// full passport / DOB leaves for someone other than the traveller.
+const identityLogInsert = vi.hoisted(() => vi.fn(async (rows: any[]) => rows));
+vi.mock("../models/IdentityAccessLog.js", () => ({ default: { insertMany: identityLogInsert } }));
+
 vi.mock("../models/TravellerProfile.js", () => ({
   default: {
     find: (...args: any[]) => chainable(tpFindMock(...args)),
@@ -413,7 +418,7 @@ describe("GET /:id", () => {
     expect(res.status).toBe(404);
   });
 
-  it("includes canManage and isClaimable, and never masks the detail read (feeds the edit form)", async () => {
+  it("includes canManage and isClaimable; a plain REQUESTER gets the passport masked (2026-12-24)", async () => {
     cmFindOneMock.mockReturnValue({ _id: "member1", role: "REQUESTER", isActive: true });
     tpFindOneMock.mockReturnValue({
       _id: "t1", firstName: "Priya", lastName: "Sharma", passportNo: "M1234567",
@@ -424,7 +429,9 @@ describe("GET /:id", () => {
     const res = await request(app).get("/t1");
 
     expect(res.status).toBe(200);
-    expect(res.body.traveller.passportNo).toBe("M1234567"); // unmasked
+    // Not their own record, not a leader: services/identityPiiAccess.ts.
+    expect(res.body.traveller.passportNo).toBe("****4567");
+    expect(res.body.identityWithheld).toBe(true);
     expect(res.body.canManage).toBe(false); // not owner, not linked, plain REQUESTER
     expect(res.body.isClaimable).toBe(true); // email matches, unlinked
   });
@@ -1102,10 +1109,25 @@ describe("GET /export/download", () => {
     ]);
 
     const app = makeApp({ sub: "admin1", email: "admin@plumtrips.com", roles: ["SUPERADMIN"] });
+    identityLogInsert.mockClear();
     const res = await request(app).get("/export/download?format=csv");
 
     expect(res.status).toBe(200);
     expect(res.text).toContain("M1234567");
+    // Logged first, names only.
+    expect(identityLogInsert).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(identityLogInsert.mock.calls[0][0])).not.toContain("M1234567");
+  });
+
+  it("SUPERADMIN gets last-4 when the access log cannot be written", async () => {
+    tpFindMock.mockReturnValue([
+      { travelerId: "ACME-001", firstName: "Priya", lastName: "Sharma", passportNo: "M1234567" },
+    ]);
+    identityLogInsert.mockRejectedValueOnce(new Error("db down"));
+    const app = makeApp({ sub: "admin1", email: "admin@plumtrips.com", roles: ["SUPERADMIN"] });
+    const res = await request(app).get("/export/download?format=csv");
+    expect(res.status).toBe(200);
+    expect(res.text).not.toContain("M1234567");
   });
 });
 

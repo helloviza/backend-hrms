@@ -19,6 +19,7 @@ import { pctForFlight, type RouteMargins } from "./sbtMargin.js";
 import { callerScope, loadScopedQuote, FARE_EXPIRED, type Refusal } from "./sbtPaymentGate.js";
 import { sbtLogger } from "../utils/logger.js";
 import { hotelBookingRefundable } from "./sbtHotelRefund.js";
+import { withholdIdentityDeep } from "../utils/piiMask.js";
 
 type AnyObj = Record<string, any>;
 
@@ -422,7 +423,20 @@ const toPlain = (doc: any): AnyObj => (doc && typeof doc.toObject === "function"
  * the selling base (total − taxes − add-ons) so base + taxes is the total paid;
  * the stored record keeps TBO's real BaseFare / Tax.
  */
+/**
+ * Booking documents sent to customers carry passengers' passport numbers,
+ * DOBs and PANs — on the passenger rows and inside the stored supplier
+ * replies (TBO's Passenger[] / HotelPassenger[], GuardianDetails, at any
+ * depth). Masked here for every caller (2026-12-24, Travel Clearance step 1):
+ * the full values open only under the identity rule, logged
+ * (GET /api/sbt/flights/bookings/:id via customerFlightBookingUnmasked).
+ */
 export function customerFlightBooking(doc: any): AnyObj {
+  return withholdIdentityDeep(customerFlightBookingUnmasked(doc));
+}
+
+/** customerFlightBooking WITHOUT the identity masking — only for a route that applies the identity rule itself. */
+export function customerFlightBookingUnmasked(doc: any): AnyObj {
   const d = { ...toPlain(doc) };
   for (const k of [
     "netAmount", "marginAmount", "marginPercent", "marginSource", "marginOverrideId", "marginVersion",
@@ -483,7 +497,12 @@ export function customerFlightBooking(doc: any): AnyObj {
 
 /** A hotel booking document as the customer sees it: no net, commission, TDS,
  *  RSP, margin; supplier payloads (raw, voucher, booking detail) without cost keys. */
+/** Masked like customerFlightBooking: guests' PAN / passport / DOB, heldLeadPAN, corporatePAN, the stored TBO replies. */
 export function customerHotelBooking(doc: any): AnyObj {
+  return withholdIdentityDeep(customerHotelBookingUnmasked(doc));
+}
+
+function customerHotelBookingUnmasked(doc: any): AnyObj {
   const d = toPlain(doc);
   const out: AnyObj = stripHotelCost({ ...d });
   if (Array.isArray(d.cancelPolicies)) out.cancelPolicies = policiesWithoutAmounts(d.cancelPolicies, num(d.netAmount) || num(d.totalFare));

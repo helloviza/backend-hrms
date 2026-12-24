@@ -1,6 +1,21 @@
 // apps/backend/src/models/TravellerProfile.ts
 import mongoose, { Schema, type Document, type Model } from "mongoose";
 import { workspaceScopePlugin } from "../plugins/workspaceScope.plugin.js";
+import { isMaskedIdentityValue } from "../utils/piiMask.js";
+
+// A masked passport number / DOB (utils/piiMask.ts) is never a value: the
+// server refuses to WRITE one. A row that already holds one from before this
+// rule still saves when some OTHER field changes (Mongoose validates every
+// set path on save, not only the changed ones).
+function notAMask(path: string) {
+  return {
+    validator(this: any, v: unknown) {
+      if (!isMaskedIdentityValue(v)) return true;
+      return !!this && typeof this.isModified === "function" && !this.isNew && !this.isModified(path);
+    },
+    message: "A masked value cannot be stored here",
+  };
+}
 
 // Standing dietary/SSR preference codes (IATA special-meal codes). Kept on
 // the schema and NOT yet surfaced in the booking UI — SBTPassengers.tsx has
@@ -523,11 +538,13 @@ const TravellerProfileSchema = new Schema<TravellerProfileDocument>(
     middleName: { type: String, trim: true },
     lastName: { type: String, required: true, trim: true },
     gender: { type: String, trim: true },
-    dob: { type: String },
+    // Never a mask (utils/piiMask.ts): a masked DOB / passport number posted
+    // back by a caller who was only shown the mask must not replace the real one.
+    dob: { type: String, validate: notAMask("dob") },
     nationality: { type: String, trim: true },
     mealPreference: { type: String, enum: MEAL_PREFERENCE_CODES },
 
-    passportNo: { type: String, trim: true },
+    passportNo: { type: String, trim: true, validate: notAMask("passportNo") },
     passportExpiry: { type: String },
     passportIssueCountry: { type: String, trim: true },
     passportIssueDate: { type: String },

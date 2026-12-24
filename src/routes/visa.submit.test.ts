@@ -112,6 +112,31 @@ function chainable(getResult: () => any) {
   return obj;
 }
 
+
+// services/identityPiiAccess.ts (2026-12-24) reads the identity grant and
+// writes IdentityAccessLog rows. Neither model is in this suite's fake
+// store, so both are stubbed: no one holds the grant, and log writes succeed.
+vi.mock("../models/UserPermission.js", () => ({
+  UserPermission: {
+    findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }), lean: () => Promise.resolve(null) }),
+  },
+  hasAccess: (actual: string, required: string) => {
+    const order = ["NONE", "READ", "WRITE", "FULL"];
+    return order.indexOf(actual) >= order.indexOf(required);
+  },
+}));
+vi.mock("../models/IdentityAccessLog.js", () => ({
+  default: { insertMany: (rows: any[]) => Promise.resolve(rows) },
+}));
+// The identity viewer (services/identityPiiAccess.ts) also reads the caller's
+// User row and CustomerMember row: this caller has neither.
+vi.mock("../models/User.js", () => ({
+  default: { findById: () => chainable(() => null), find: () => chainable(() => []), findOne: () => chainable(() => null) },
+}));
+vi.mock("../models/CustomerMember.js", () => ({
+  default: { findOne: () => chainable(() => null), find: () => chainable(() => []) },
+}));
+
 vi.mock("../models/TravellerProfile.js", () => ({
   default: { find: (filter: any) => chainable(() => travellers.query(filter)) },
 }));

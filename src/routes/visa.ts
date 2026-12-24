@@ -118,7 +118,16 @@ import {
   assessProcessingRisk,
   computeProcessingDeadline,
 } from "../utils/visaEta.js";
-import { maskTailId } from "../utils/piiMask.js";
+import { maskTailId, maskDateOfBirth, withholdExtractedFields } from "../utils/piiMask.js";
+import {
+  resolveIdentityViewer,
+  identityBasisFor,
+  recordIdentityAccess,
+  withholdTravellerIdentity,
+  type IdentityViewer,
+  type IdentityAccessEntry,
+  maskedIdentityRefusal,
+} from "../services/identityPiiAccess.js";
 import { uploadBufferToS3 } from "../utils/s3Upload.js";
 import { presignGetObject } from "../utils/s3Presign.js";
 import VisaTemplate from "../models/VisaTemplate.js";
@@ -1010,10 +1019,13 @@ router.get("/travellers", async (req: any, res: any) => {
     const workspaceId = req.workspaceObjectId;
     const docs = await TravellerProfile.find({ workspaceId, isActive: true })
       .select(
-        "firstName middleName lastName dob email nationality passportNo passportExpiry linkedMemberId departmentId",
+        "firstName middleName lastName dob email nationality passportNo passportExpiry linkedMemberId departmentId claimedBy",
       )
       .sort({ firstName: 1, lastName: 1 })
       .lean();
+    // DOB under the identity rule (services/identityPiiAccess.ts): own
+    // record, Workspace Leader or staff with the identity grant.
+    const viewer = await resolveIdentityViewer(req);
 
     // Department names for the /visa/workspace roster's grouping (2026-08-09).
     // Resolved by id AND workspaceId in one query: a departmentId that
@@ -1033,7 +1045,7 @@ router.get("/travellers", async (req: any, res: any) => {
       name: [d.firstName, d.middleName, d.lastName].filter(Boolean).join(" "),
       // Disambiguators for two people sharing a name — dob/email are the
       // same tier-2/tier-1 identity keys travellerMatch.ts already uses.
-      dob: d.dob ?? null,
+      dob: identityBasisFor(viewer, d, "view") ? d.dob ?? null : maskDateOfBirth(d.dob),
       email: d.email ?? null,
       nationality: d.nationality ?? null,
       passportMasked: maskTailId(d.passportNo) ?? null,
@@ -1315,6 +1327,9 @@ function buildApplicantProfileForTraveller(
 async function hydrateApplicationsWithTravellers(
   applications: any[],
   workspaceId: any,
+  // Who is reading (services/identityPiiAccess.ts). Required, so no caller
+  // can hydrate full passport numbers / DOBs without the rule being applied.
+  viewer: IdentityViewer,
   // includeConciergeName is separable from includeTimelineFields ON PURPOSE.
   // The header of screen 7 needs the assigned concierge's NAME, which is one
   // batched User lookup — but NOT estimatedDecision, whose per-application
@@ -1323,6 +1338,9 @@ async function hydrateApplicationsWithTravellers(
   // the expensive half keeps that reasoning intact instead of overturning it
   // for a name.
   timelineOpts?: { includeTimelineFields?: true; includeConciergeName?: true },
+  // A list (GET /requests, /summary): every traveller masked, whoever reads
+  // it — full values only when one case is opened (one log row there).
+  view: { list?: true } = {},
 ) {
   const travellerIds = applications.map((a) => a.travellerProfileId);
   const travellers = await TravellerProfile.find({
@@ -1337,10 +1355,40 @@ async function hydrateApplicationsWithTravellers(
     // capture, no new field on the model: a select list that was narrower
     // than the screen downstream needed.
     .select(
-      "firstName middleName lastName dob email nationality gender passportNo passportExpiry passportIssueCountry",
+      "firstName middleName lastName dob email nationality gender passportNo passportExpiry passportIssueCountry claimedBy linkedMemberId",
     )
     .lean();
-  const travellerById = new Map(travellers.map((t: any) => [String(t._id), t]));
+
+  // Full passport number + DOB only under the identity rule. Every release
+  // to someone other than the traveller is logged first, in one batch; if
+  // that write fails, every such traveller is masked instead.
+  const releaseIds = new Set<string>();
+  const logEntries: IdentityAccessEntry[] = [];
+  for (const t of travellers as any[]) {
+    if (view.list) break;
+    const basis = identityBasisFor(viewer, t, "view");
+    if (!basis) continue;
+    releaseIds.add(String(t._id));
+    if (basis !== "SELF" && (t.passportNo || t.dob)) {
+      logEntries.push({
+        basis,
+        subjectType: "TRAVELLER_PROFILE",
+        subjectId: String(t._id),
+        workspaceId,
+        surface: "visa request travellers",
+        fields: [t.passportNo ? "passportNo" : "", t.dob ? "dob" : ""].filter(Boolean),
+      });
+    }
+  }
+  if (logEntries.length && !(await recordIdentityAccess(viewer, logEntries))) {
+    for (const e of logEntries) releaseIds.delete(e.subjectId);
+  }
+  const travellerById = new Map(
+    (travellers as any[]).map((t: any) => [
+      String(t._id),
+      releaseIds.has(String(t._id)) ? t : withholdTravellerIdentity(t),
+    ]),
+  );
 
   let conciergeNameByUserId = new Map<string, string | null>();
   if (timelineOpts?.includeTimelineFields || timelineOpts?.includeConciergeName) {
@@ -1776,6 +1824,7 @@ router.post("/requests", async (req: any, res: any) => {
     const hydrated = await hydrateApplicationsWithTravellers(
       finalApplications,
       workspaceId,
+      await resolveIdentityViewer(req),
     );
 
     res
@@ -2058,12 +2107,14 @@ router.get("/requests", async (req: any, res: any) => {
     const hydrated = await hydrateApplicationsWithTravellers(
       applications,
       workspaceId,
+      await resolveIdentityViewer(req),
       // Name only — screen 7's header names the assigned concierge. NOT
       // includeTimelineFields: the ETA recomputation that carries is what
       // this route deliberately doesn't pay for on every list load. The
       // lookup is one batched User.find and is skipped entirely when no
       // application in the workspace has an assignment.
       { includeConciergeName: true },
+      { list: true },
     );
 
     const applicationsByRequest = new Map<string, any[]>();
@@ -2106,6 +2157,7 @@ router.get("/requests", async (req: any, res: any) => {
     //                    services/visaApprovalCard.service.ts.
     let nameByUserId = new Map<string, string>();
     let cardContext: VisaApprovalCardContext | null = null;
+    let cardViewer: IdentityViewer | null = null;
     if (isApprovalsQueue) {
       const { profilesById, documentsByApplicationId } = await loadVisaApprovalCardInputs(
         workspaceId,
@@ -2144,6 +2196,7 @@ router.get("/requests", async (req: any, res: any) => {
         for (const u of users as any[]) knownUserIds.add(String(u._id));
       }
 
+      cardViewer = await resolveIdentityViewer(req);
       cardContext = { profilesById, documentsByApplicationId, knownUserIds, now: new Date() };
     }
 
@@ -2160,6 +2213,12 @@ router.get("/requests", async (req: any, res: any) => {
         applications: rawApplicationsByRequest.get(String(r._id)) || [],
         ctx: cardContext,
       });
+      // The card's passport is already last-4. Its DOB follows the identity
+      // rule too: an approver who is not a Workspace Leader gets the mask.
+      for (const t of approvalCard.travellers) {
+        const profile = t.travellerProfileId ? cardContext.profilesById.get(String(t.travellerProfileId)) : null;
+        if (!identityBasisFor(cardViewer!, profile, "view")) t.dob = maskDateOfBirth(t.dob);
+      }
       const cardTravellerByApplicationId = new Map(
         approvalCard.travellers.map((t) => [t.applicationId, t]),
       );
@@ -2419,6 +2478,9 @@ router.get("/summary", async (req: any, res: any) => {
     const hydrated = await hydrateApplicationsWithTravellers(
       applications,
       workspaceId,
+      await resolveIdentityViewer(req),
+      undefined,
+      { list: true },
     );
 
     const stageCounts = DASHBOARD_IN_PROGRESS_STAGES.map((status) => ({
@@ -2671,6 +2733,7 @@ router.get("/requests/:id", async (req: any, res: any) => {
     const hydrated = await hydrateApplicationsWithTravellers(
       applications,
       workspaceId,
+      await resolveIdentityViewer(req),
       {
         includeTimelineFields: true,
       },
@@ -2989,6 +3052,7 @@ router.post("/requests/:id/submit", async (req: any, res: any) => {
     const hydrated = await hydrateApplicationsWithTravellers(
       applications,
       workspaceId,
+      await resolveIdentityViewer(req),
     );
 
     res.json({ ok: true, request: finalRequest, applications: hydrated });
@@ -3486,7 +3550,9 @@ function projectExtractedIso2(extractedFields: any[]): Record<string, string> {
   return out;
 }
 
-function mapDocumentSummary(d: any) {
+// extractedFields: passport number / DOB masked unless released for this
+// traveller under the identity rule (the documents list decides, and logs).
+function mapDocumentSummary(d: any, identityReleased = false) {
   return {
     id: String(d._id),
     applicationId: String(d.applicationId),
@@ -3508,7 +3574,7 @@ function mapDocumentSummary(d: any) {
     uploadedByUserId: d.uploadedByUserId ? String(d.uploadedByUserId) : null,
     uploadedAt: d.createdAt,
     extractionStatus: d.extractionStatus,
-    extractedFields: d.extractedFields || [],
+    extractedFields: identityReleased ? d.extractedFields || [] : withholdExtractedFields(d.extractedFields),
     // Derived at READ time — deliberately a sibling, not merged into
     // extractedFields, so that array stays a faithful mirror of what
     // extraction actually stored and can never be mistaken for a confirmed
@@ -3972,7 +4038,30 @@ router.get(
         .sort({ docCode: 1, version: -1 })
         .lean();
 
-      const shaped = docs.map(mapDocumentSummary);
+      // The passport reads in extractedFields belong to the application's
+      // traveller: full only under the identity rule, logged when not SELF.
+      let identityReleased = false;
+      const hasIdentity = docs.some((d: any) => withholdExtractedFields(d.extractedFields).some((f: any, i: number) => f !== d.extractedFields[i]));
+      if (hasIdentity) {
+        const subject: any = await TravellerProfile.findOne({ _id: (application as any).travellerProfileId, workspaceId })
+          .select("claimedBy linkedMemberId email workspaceId")
+          .lean();
+        const viewer = await resolveIdentityViewer(req);
+        const basis = subject ? identityBasisFor(viewer, subject, "view") : null;
+        identityReleased =
+          !!basis &&
+          (basis === "SELF" ||
+            (await recordIdentityAccess(viewer, [{
+              basis,
+              subjectType: "TRAVELLER_PROFILE",
+              subjectId: String(subject._id),
+              workspaceId,
+              surface: "GET /api/visa/applications/:applicationId/documents",
+              fields: ["passportNo", "dob"],
+              contextId: String((application as any)._id),
+            }])));
+      }
+      const shaped = docs.map((d: any) => mapDocumentSummary(d, identityReleased));
 
       if (includeVersions) {
         return res.json({ ok: true, documents: shaped });
@@ -4258,6 +4347,10 @@ router.patch(
       }
 
       const fields = req.body?.fields;
+      // A masked value shown to a reader without the identity rule is never
+      // written back as a passport number or DOB.
+      const masked = maskedIdentityRefusal(fields);
+      if (masked) return res.status(400).json(masked);
       if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
         return res
           .status(400)

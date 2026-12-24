@@ -1,6 +1,7 @@
 import { mkdir, writeFile, readdir } from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
+import { withholdIdentityDeep } from "./piiMask.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOGS_ROOT = path.resolve(__dirname, "../../logs/tbo");
@@ -28,6 +29,12 @@ export async function logTBOCall(opts: {
 }): Promise<void> {
   const traceId = opts.traceId || "no-trace";
   const ts = new Date().toISOString();
+  // Book / Ticket / HotelBook carry passport numbers, DOBs and PANs both ways.
+  // Never in a log (CloudWatch keeps them; the files are served to platform
+  // admins by GET /sbt/flights/logs): masked with the same rule as every
+  // screen (utils/piiMask.ts withholdIdentityDeep) before either write.
+  const request = safeWithhold(opts.request);
+  const response = safeWithhold(opts.response);
 
   // 1. Structured stdout line — one JSON object per call so CloudWatch parses cleanly.
   // Wrapped in [TBO] tag for fast text-grep when TraceId is unknown.
@@ -40,8 +47,8 @@ export async function logTBOCall(opts: {
       bookingId: opts.bookingId ?? null,
       durationMs: opts.durationMs ?? null,
       timestamp: ts,
-      request: opts.request,
-      response: opts.response,
+      request,
+      response,
     };
     // Single line — CloudWatch breaks on newlines, JSON.stringify default is single-line.
     console.log(`[TBO] ${JSON.stringify(stdoutPayload)}`);
@@ -70,13 +77,21 @@ export async function logTBOCall(opts: {
       bookingId: opts.bookingId ?? null,
       timestamp: ts,
       durationMs: opts.durationMs ?? null,
-      request: opts.request,
-      response: opts.response,
+      request,
+      response,
     };
 
     await writeFile(filePath, JSON.stringify(filePayload, null, 2), "utf-8");
   } catch {
     // File logging is best-effort. Stdout is the truth.
+  }
+}
+
+function safeWithhold(v: unknown): unknown {
+  try {
+    return withholdIdentityDeep(v);
+  } catch {
+    return "[withheld: could not be masked]";
   }
 }
 

@@ -81,6 +81,9 @@ function leanish(value: any) {
   };
 }
 
+// services/identityPiiAccess.ts logs a non-self release before handing it out.
+vi.mock("../models/IdentityAccessLog.js", () => ({ default: { insertMany: async (rows: any[]) => rows } }));
+
 const cmFindOneMock = vi.fn();
 vi.mock("../models/CustomerMember.js", () => ({
   default: {

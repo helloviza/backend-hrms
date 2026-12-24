@@ -220,6 +220,35 @@ vi.mock("../models/VisaDocument.js", () => ({
   VISA_DOCUMENT_EXTRACTION_STATUSES: ["PENDING", "PROCESSING", "EXTRACTED", "FAILED"],
 }));
 
+// The identity rule (services/identityPiiAccess.ts) reads who is asking; no
+// DB in this suite, so the lookups find nothing and the log write succeeds.
+vi.mock("../models/UserPermission.js", () => ({
+  UserPermission: {
+    findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }), lean: () => Promise.resolve(null) }),
+  },
+  hasAccess: (actual: string, required: string) => {
+    const order = ["NONE", "READ", "WRITE", "FULL"];
+    return order.indexOf(actual) >= order.indexOf(required);
+  },
+}));
+vi.mock("../models/IdentityAccessLog.js", () => ({
+  default: { insertMany: (rows: any[]) => Promise.resolve(rows) },
+}));
+vi.mock("../models/CustomerMember.js", () => {
+  const none = () => {
+    const q: any = { select: () => q, sort: () => q, lean: () => Promise.resolve(null), then: (r: any, j: any) => Promise.resolve(null).then(r, j) };
+    return q;
+  };
+  return { default: { findOne: none, find: () => ({ select: () => ({ lean: () => Promise.resolve([]) }), lean: () => Promise.resolve([]) }) } };
+});
+vi.mock("../models/User.js", () => {
+  const none = () => {
+    const q: any = { select: () => q, lean: () => Promise.resolve(null) };
+    return q;
+  };
+  return { default: { findById: none, findOne: none, find: () => ({ select: () => ({ lean: () => Promise.resolve([]) }), lean: () => Promise.resolve([]) }) } };
+});
+
 vi.mock("../models/TravellerProfile.js", () => ({
   default: {
     findOne: (filter: any) => chainable(() => travellerProfiles.query(filter)[0] ?? null),
@@ -842,6 +871,17 @@ describe("mapDocumentSummary — extractedIso2", () => {
 
     const res = await request(makeApp(WORKSPACE_A)).get(`/applications/${app._id}/documents`);
     expect(res.body.documents[0].extractedIso2).toEqual({});
+  });
+
+  // Travel Clearance step 1 (2026-12-24): the passport read belongs to the
+  // traveller on the application, masked for a reader with no identity basis.
+  it("masks the passport number for a reader who is not the traveller, leader or staff", async () => {
+    const app = applicationDoc(WORKSPACE_A);
+    insertPassportDoc(app._id, [{ key: "documentNumber", value: "L898902C3" }, { key: "check_documentNumber", value: "passed" }]);
+    const res = await request(makeApp(WORKSPACE_A)).get(`/applications/${app._id}/documents`);
+    const fields = res.body.documents[0].extractedFields;
+    expect(JSON.stringify(fields)).not.toContain("L898902C3");
+    expect(fields.find((f: any) => f.key === "check_documentNumber").value).toBe("passed");
   });
 });
 

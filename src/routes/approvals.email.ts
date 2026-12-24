@@ -782,7 +782,9 @@ function buildCleanItemHtml(it: any): string {
     const checkIn      = safeStr(m?.checkIn || m?.checkInDate || it?.checkIn || it?.checkInDate);
     const checkOut     = safeStr(m?.checkOut || m?.checkOutDate || it?.checkOut || it?.checkOutDate);
     const rooms        = safeStr(m?.rooms || m?.roomCount || it?.rooms || it?.roomCount);
-    const guests       = safeStr(m?.guests || m?.guestCount || m?.adults || it?.guests || it?.adults);
+    // Counted guests: adults + children + those whose age is not known yet.
+    const counted      = (Number(m?.adults) || 0) + (Number(m?.children) || 0) + (Number(m?.ageUnknown) || 0);
+    const guests       = safeStr(m?.guests || m?.guestCount || (counted || "") || it?.guests || it?.adults);
     const subline      = [rooms ? rooms + " Room(s)" : "", guests ? guests + " Guest(s)" : ""].filter(Boolean).join(" · ");
 
     return `
@@ -884,7 +886,15 @@ function buildCleanItemHtml(it: any): string {
     .filter(Boolean)
     .join(", ");
 
-  const subline = [tripType, cabinClass, adults ? adults + " Adult(s)" : ""].filter(Boolean).join(" &nbsp;&middot;&nbsp; ");
+  // Never folds an unknown age into adults (approvalItemRules.ts deriveCounts).
+  const ageUnknown = Number(m?.ageUnknown) || 0;
+  // Domestic travellers with no DOB are in adults; say so.
+  const ageNotGiven = Number(m?.ageNotGiven) || 0;
+  const paxLine = [
+    adults && adults !== "0" ? adults + " Adult(s)" + (ageNotGiven ? ` (${ageNotGiven} age not given)` : "") : "",
+    ageUnknown ? `${ageUnknown} date of birth needed` : "",
+  ].filter(Boolean).join(", ");
+  const subline = [tripType, cabinClass, paxLine].filter(Boolean).join(" &nbsp;&middot;&nbsp; ");
 
   return `
 <table width="100%" cellpadding="0" cellspacing="0"

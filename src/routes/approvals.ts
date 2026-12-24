@@ -69,6 +69,10 @@ import {
   stripPriceText,
   checkCanRaiseRequest,
 } from "./approvals.security.js";
+
+import { revealRequestTraveller } from "../services/requestReveal.js";
+import { assertDeskPerson, deskRevealOpen, deskRevealRow, deskRevealScope, DeskRevealRefusal } from "../services/travelDeskReveal.js";
+import { resolveIdentityViewer, identityBasisFor, recordIdentityAccess } from "../services/identityPiiAccess.js";
 import approvalSearchRouter from "./approvals.search.js";
 import { actorNamesOnResponse, actorStamp, hydrateActorName, SYSTEM_ACTOR, isPlaceholderName, personName, userNames } from "../services/actorNames.js";
 import travelDeskRouter from "./approvals.travelDesk.js";
@@ -173,8 +177,37 @@ function queueCaseFilter(req: AnyObj, id: string) {
  * sanitiser (no prices, passport last 4); staff keep prices but also get
  * passport last 4 — the full number only via the audited passport-reveal.
  */
-function forViewer(doc: any, req: AnyObj) {
-  return hasQueueView(req) ? maskPassportsForStaff(doc) : sanitizeApprovalForViewer(doc, req.user);
+function forViewer(doc: any, req: AnyObj, opts: { releaseDob?: boolean } = {}) {
+  return hasQueueView(req) ? maskPassportsForStaff(doc) : sanitizeApprovalForViewer(doc, req.user, opts);
+}
+
+/**
+ * Customer side, ONE request opened: a Workspace Leader (or staff with the
+ * identity grant) gets every traveller's DOB in full — after one
+ * IdentityAccessLog row. Lists and every other reader keep the masks
+ * (approvals.security.ts maskCustomerDobs); the requester always sees their
+ * own. If the log write fails, the DOBs stay masked.
+ */
+async function customerDobRelease(req: AnyObj, doc: any): Promise<boolean> {
+  if (hasQueueView(req)) return false;
+  const travellers = (Array.isArray(doc?.cartItems) ? doc.cartItems : []).flatMap((it: any) =>
+    Array.isArray(it?.meta?.travellers) ? it.meta.travellers : [],
+  );
+  if (!travellers.some((t: any) => t?.dob)) return false;
+  const viewer = await resolveIdentityViewer(req);
+  const basis = identityBasisFor(viewer, null, "view");
+  if (!basis || basis === "SELF") return false;
+  return recordIdentityAccess(viewer, [
+    {
+      basis,
+      subjectType: "APPROVAL_REQUEST",
+      subjectId: String(doc._id),
+      workspaceId: doc.workspaceId ?? null,
+      surface: "GET /api/approvals/requests/:id",
+      fields: ["dob"],
+      contextId: String(doc._id),
+    },
+  ]);
 }
 
 /** Ops rows carry their Book Now bookings (`_bookings`: the queue buttons); nobody else gets them. */
@@ -1018,6 +1051,7 @@ async function watcherFyiRows(req: AnyObj, email: string, range: any) {
  */
 async function travelDeskRows(req: AnyObj, email: string, range: any) {
   if (!email) return [];
+  const booked = await deskBookedRows(req, email, range);
   const rows = await ApprovalRequest.find(
     withDateRange({ workspaceId: req.workspaceObjectId, status: "approved", adminState: CLIENT_DESK, "workflow.travelDesk.adminEmails": email }, range),
   )
@@ -1035,7 +1069,60 @@ async function travelDeskRows(req: AnyObj, email: string, range: any) {
       _workflow: await workflowViewFor(r, email),
     });
   }
+  return [...out, ...booked];
+}
+
+/**
+ * The requests the caller's travel desk booked itself ("Booked by us", or
+ * services kept in a split) whose details the desk may still show — until the
+ * day after the last date of those services (services/travelDeskReveal.ts).
+ * Only for someone on the company's desk list now. Tab "Booked by our desk".
+ */
+async function deskBookedRows(req: AnyObj, email: string, range: any): Promise<AnyObj[]> {
+  try {
+    await assertDeskPerson(req.workspace, email, String(req.user?.sub || req.user?._id || ""));
+  } catch {
+    return [];
+  }
+  const rows = await ApprovalRequest.find(
+    withDateRange(
+      {
+        workspaceId: req.workspaceObjectId,
+        status: "approved",
+        adminState: { $ne: "cancelled" },
+        "workflow.travelDesk.enabled": true,
+        $or: [{ "meta.travelDesk.state": "BOOKED" }, { "meta.travelDesk.split": true }],
+      },
+      range,
+    ),
+  )
+    .sort({ updatedAt: -1, createdAt: -1 })
+    .limit(200)
+    .lean()
+    .exec();
+  const open = (rows as AnyObj[]).filter((r) => deskRevealOpen(r));
+  const profiles = await requesterProfiles(req.workspaceObjectId, open);
+  const out: AnyObj[] = [];
+  for (const r of open) {
+    out.push({
+      ...forViewer(r, req),
+      _bucket: "desk_booked",
+      _deskBooked: true,
+      _requester: profiles.get(String(r.frontlinerId || "")) || undefined,
+      _workflow: await workflowViewFor(r, email),
+    });
+  }
   return out;
+}
+
+/** Merge desk rows into an inbox list: "Travel desk" wins its row; a booked-by-desk row already listed keeps its tab and gains _deskBooked. */
+function mergeDeskRows(list: AnyObj[], deskRows: AnyObj[]) {
+  for (const row of deskRows) {
+    const at = list.findIndex((r: AnyObj) => String(r._id) === String(row._id));
+    if (at < 0) list.push(row);
+    else if (row._bucket === "travel_desk") list[at] = row;
+    else list[at] = { ...list[at], _deskBooked: true };
+  }
 }
 
 router.get("/requests/inbox", requireAuth, requireWorkspace, requireTravelMode("APPROVAL_FLOW", "APPROVAL_DIRECT"), async (req: AnyObj, res, next) => {
@@ -1057,11 +1144,7 @@ router.get("/requests/inbox", requireAuth, requireWorkspace, requireTravelMode("
         if (range === false) return;
         const me = normEmail(req.user?.email);
         const rows: AnyObj[] = await watcherFyiRows(req, me, range);
-        for (const row of await travelDeskRows(req, me, range)) {
-          const at = rows.findIndex((r: AnyObj) => String(r._id) === String(row._id));
-          if (at >= 0) rows[at] = row;
-          else rows.push(row);
-        }
+        mergeDeskRows(rows, await travelDeskRows(req, me, range));
         if (rows.length) return res.json({ rows });
       }
       return res.status(denied.status).json(denied.body);
@@ -1133,11 +1216,7 @@ router.get("/requests/inbox", requireAuth, requireWorkspace, requireTravelMode("
         if (!seen.has(String(row._id))) out.push(row as any);
       }
       // ...and the approved requests waiting for this caller's travel desk (§24.3 b) — that tab wins.
-      for (const row of await travelDeskRows(req, email, range)) {
-        const at = out.findIndex((r: AnyObj) => String(r._id) === String(row._id));
-        if (at >= 0) out[at] = row as any;
-        else out.push(row as any);
-      }
+      mergeDeskRows(out as AnyObj[], await travelDeskRows(req, email, range));
       return res.json({ rows: out });
     }
 
@@ -1176,8 +1255,9 @@ router.get("/requests/:id", requireAuth, async (req: AnyObj, res, next) => {
 
     if (!canView) return res.status(403).json({ error: "Not allowed" });
 
-    if (!hasWorkflow(doc)) return res.json({ ok: true, request: forViewer(doc, req) });
-    res.json({ ok: true, request: { ...forViewer(doc, req), _workflow: await workflowViewFor(doc, normEmail(user?.email)) } });
+    const releaseDob = await customerDobRelease(req, doc);
+    if (!hasWorkflow(doc)) return res.json({ ok: true, request: forViewer(doc, req, { releaseDob }) });
+    res.json({ ok: true, request: { ...forViewer(doc, req, { releaseDob }), _workflow: await workflowViewFor(doc, normEmail(user?.email)) } });
   } catch (err) {
     next(err);
   }
@@ -1584,6 +1664,62 @@ router.get("/client-desk/me", requireAuth, requireWorkspace, async (req: AnyObj,
   }
 });
 
+/**
+ * The client travel desk's audited "Show": one traveller's full passport
+ * number and DOB from this request, for a person on the company's desk list
+ * now, on a request at their desk or booked by their desk (until the day
+ * after those services end). Who / where: services/travelDeskReveal.ts,
+ * checked on every click. The reveal and its audit (written first; no audit,
+ * no values): services/requestReveal.ts, shared with the ops queue.
+ */
+router.post("/requests/:id/travel-desk/passport-reveal", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
+  try {
+    setNoStore(res);
+    const id = String(req.params.id || "");
+    if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ error: "Invalid request id" });
+    const itemIndex = Number(req.body?.itemIndex);
+    const travellerIndex = Number(req.body?.travellerIndex);
+    if (!Number.isInteger(itemIndex) || itemIndex < 0 || !Number.isInteger(travellerIndex) || travellerIndex < 0) {
+      return res.status(400).json({ error: "itemIndex and travellerIndex are required" });
+    }
+    const base: AnyObj = { _id: id, workspaceId: req.workspaceObjectId };
+    const ar: any = await ApprovalRequest.findOne(base).select("status stage adminState meta workflow cartItems workspaceId updatedAt").lean().exec();
+    if (!ar) return res.status(404).json({ error: "Request not found", code: "NOT_FOUND" });
+    const user = req.user || {};
+    await assertDeskPerson(req.workspace, normEmail(user.email), String(user.sub || user._id || ""));
+    const row = deskRevealRow(ar, deskRevealScope(ar), itemIndex, travellerIndex);
+    // Unchanged since the check (a reveal never moves updatedAt).
+    const filter = ar.updatedAt ? { ...base, updatedAt: ar.updatedAt } : base;
+    const out = await revealRequestTraveller({
+      filter,
+      ...row,
+      user,
+      via: "TRAVEL_DESK",
+      accessLog: { surface: "POST /api/approvals/requests/:id/travel-desk/passport-reveal", workspaceId: req.workspaceObjectId },
+    });
+    if (out.ok === false) {
+      const no = out as Extract<typeof out, { ok: false }>;
+      const error =
+        no.code === "NOTHING_TO_SHOW"
+          ? "There is no passport number or date of birth on this request for this traveller."
+          : no.code === "NOT_FOUND"
+            ? "This request changed. Reload it and try again."
+            : no.error;
+      return res.status(no.code === "NOT_FOUND" ? 409 : no.status).json({ error, code: no.code });
+    }
+    res.json({
+      ok: true,
+      passportNumber: out.passportNumber,
+      dob: out.dob,
+      travellerName: out.travellerName,
+      ...(out.passportNumber ? {} : { passportMissing: true, message: "There is no passport number on this request for this traveller." }),
+    });
+  } catch (err) {
+    if (err instanceof DeskRevealRefusal) return res.status(err.status).json({ error: err.message, code: err.code });
+    next(err);
+  }
+});
+
 router.put("/requests/:id/travel-desk/send", requireAuth, requireWorkspace, async (req: AnyObj, res, next) => {
   try {
     const id = String(req.params.id || "");
@@ -1835,39 +1971,13 @@ router.post("/admin/requests/:id/passport-reveal", requireApprovalsAdminWrite, a
       return res.status(400).json({ error: "itemIndex and travellerIndex are required" });
     }
 
-    const doc: any = await ApprovalRequest.findOne(queueCaseFilter(req, id))
-      .select("cartItems")
-      .lean();
-    if (!doc) return res.status(404).json({ error: "Request not found" });
-
-    const t = doc.cartItems?.[itemIndex]?.meta?.travellers?.[travellerIndex];
-    const full = String(t?.passportNumber || t?.passportNo || "").trim();
-    if (!t || !full || full.startsWith("*")) {
-      return res.status(404).json({ error: "No passport number on this traveller" });
+    const out = await revealRequestTraveller({ filter: queueCaseFilter(req, id), itemIndex, travellerIndex, user: req.user || {} });
+    if (out.ok === false) {
+      const no = out as Extract<typeof out, { ok: false }>;
+      return res.status(no.status).json({ error: no.error });
     }
-
-    const user = req.user || {};
-    const entry = {
-      at: new Date(),
-      byUserId: String(user.sub || user._id || ""),
-      byEmail: normEmail(user.email),
-      byName: normStr(user.name || user.firstName || ""),
-      itemIndex,
-      travellerIndex,
-      travellerName: [t.firstName, t.middleName, t.lastName].map((v: any) => normStr(v)).filter(Boolean).join(" "),
-    };
-    // timestamps:false — a reveal must not move "Last update" or the queue order.
-    const written = await ApprovalRequest.updateOne(
-      queueCaseFilter(req, id),
-      { $push: { passportReveals: entry } },
-      { timestamps: false },
-    );
-    if (!written.modifiedCount) {
-      return res.status(500).json({ error: "Could not record the reveal" });
-    }
-
     setNoStore(res);
-    res.json({ ok: true, passportNumber: full, travellerName: entry.travellerName, reveal: entry });
+    res.json({ ok: true, passportNumber: out.passportNumber, dob: out.dob, travellerName: out.travellerName, reveal: out.entry });
   } catch (err) {
     next(err);
   }

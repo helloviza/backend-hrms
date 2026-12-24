@@ -160,6 +160,30 @@ function chainable(getResult: () => any) {
   return obj;
 }
 
+
+// services/identityPiiAccess.ts (2026-12-24) resolves who is reading (member
+// row, identity grant) and logs non-self releases. Stubbed where this suite
+// has no fake for them: no member row, no grant, log writes succeed.
+vi.mock("../models/UserPermission.js", () => ({
+  UserPermission: {
+    findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }), lean: () => Promise.resolve(null) }),
+  },
+  hasAccess: (actual: string, required: string) => {
+    const order = ["NONE", "READ", "WRITE", "FULL"];
+    return order.indexOf(actual) >= order.indexOf(required);
+  },
+}));
+vi.mock("../models/IdentityAccessLog.js", () => ({
+  default: { insertMany: (rows: any[]) => Promise.resolve(rows) },
+}));
+vi.mock("../models/CustomerMember.js", () => {
+  const none = () => {
+    const q: any = { select: () => q, sort: () => q, lean: () => Promise.resolve(null), then: (r: any, j: any) => Promise.resolve(null).then(r, j) };
+    return q;
+  };
+  return { default: { findOne: none, find: () => ({ select: () => ({ lean: () => Promise.resolve([]) }), lean: () => Promise.resolve([]) }) } };
+});
+
 vi.mock("../models/TravellerProfile.js", () => ({
   default: { find: (filter: any = {}) => chainable(() => travellerProfiles.query(filter)) },
 }));
@@ -930,17 +954,21 @@ describe("approvals card — the payload an approver receives", () => {
       expect(traveller.passportMasked).toBe("****1203");
     });
 
-    it("leaves the REQUESTOR'S OWN view of their own passport untouched", async () => {
-      // The regression line. This route without ?queue=approvals is the
-      // applicant reading their own record, and masking there would be
-      // hiding somebody's passport from themselves.
+    it("the REQUESTOR'S OWN passport: masked on the list, in full when the case is opened", async () => {
+      // 2026-12-24 (Travel Clearance step 1): the visa requests LIST is
+      // masked for everyone; the applicant reads their own passport in full
+      // on the one case (GET /requests/:id).
       const { alice, traveller } = await pendingRequest({ claimedBy: undefined });
       travellerProfiles.findByIdAndUpdate(traveller._id, { $set: { claimedBy: alice._id } });
 
       const res = await request(makeApp({ _id: alice._id, roles: ["EMPLOYEE"] })).get("/requests");
 
       expect(res.status).toBe(200);
-      expect(res.body.requests[0].applications[0].traveller.passportNo).toBe("M8841203");
+      expect(res.body.requests[0].applications[0].traveller.passportNo).toBe("****1203");
+      const id = res.body.requests[0]._id ?? res.body.requests[0].id;
+      const one = await request(makeApp({ _id: alice._id, roles: ["EMPLOYEE"] })).get(`/requests/${id}`);
+      expect(one.status).toBe(200);
+      expect(JSON.stringify(one.body)).toContain("M8841203");
       // ...and the approvals enrichment is not paid for on that path at all.
       expect(res.body.requests[0]).not.toHaveProperty("approvalCard");
     });

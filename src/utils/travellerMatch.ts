@@ -15,6 +15,7 @@
 // new record gets a new record.
 import mongoose from "mongoose";
 import TravellerProfile from "../models/TravellerProfile.js";
+import { isMaskedIdentityValue } from "./piiMask.js";
 
 export function normalizeName(v: unknown): string {
   return String(v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -118,6 +119,10 @@ export function applyTravellerFields(doc: any, candidate: TravellerFieldCandidat
     const raw = candidate[field];
     if (raw === undefined || raw === null) continue;
     const value = String(raw).trim();
+    // A masked passport number or DOB (utils/piiMask.ts) is something this
+    // caller was SHOWN, not something they know: never written over the
+    // stored value, by auto-capture or bulk import alike.
+    if (isMaskedIdentityValue(value)) continue;
     if (value) doc[field] = value;
   }
 }

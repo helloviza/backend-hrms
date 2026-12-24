@@ -9,6 +9,7 @@ import User from "../models/User.js";
 import CustomerMember from "../models/CustomerMember.js";
 import { scopedFindById } from "../middleware/scopedFindById.js";
 import { toCustomerSafeFlight, toCustomerSafeHotel } from "../utils/customerSafeBooking.js";
+import { withholdIdentityDeep } from "../utils/piiMask.js";
 import { isPlatformStaff } from "../middleware/requirePlatformAdmin.js";
 import { getActiveMembership, isActiveWorkspaceLeader } from "../services/activeMembership.js";
 
@@ -198,11 +199,14 @@ router.get("/bookings", requireAdminOrSBT, async (req: any, res: any) => {
         ? pop.name || [pop.firstName, pop.lastName].filter(Boolean).join(" ") || ""
         : "";
       const email = pop ? pop.email || "" : "";
-      return {
+      // Staff get the whole booking, but passport, DOB, PAN and Aadhaar are
+      // masked wherever they sit (passengers, paxDetails, heldLeadPAN, the stored
+      // supplier replies). The billing screen shows none of them.
+      return withholdIdentityDeep({
         ...doc,
         userId: uid,
         _user: { name, email },
-      };
+      });
     };
 
     const totalCount = totalFlights + totalHotels;

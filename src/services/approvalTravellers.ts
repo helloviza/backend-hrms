@@ -23,7 +23,7 @@
 import crypto from "crypto";
 import TravellerProfile from "../models/TravellerProfile.js";
 import { resolveMyTravellerProfiles } from "./travellerIdentity.service.js";
-import { maskTailId } from "../utils/piiMask.js";
+import { maskTailId, isMaskedIdentityValue } from "../utils/piiMask.js";
 import { normaliseToIso2 } from "../utils/countryCodes.js";
 
 export type TravellerKind = "self" | "manual";
@@ -243,6 +243,29 @@ function restorePassport(incoming: string, t: any, stored: any[]): string {
   );
 }
 
+/**
+ * Staff payloads carry the DOB masked ("••••-••-••", utils/piiMask.ts), so an
+ * edit can send the mask back for an unchanged DOB. Put the stored one back
+ * by its stable travellerId only; without one certain match the edit is
+ * refused (DOB_REENTER) — a mask is never stored and never silently dropped.
+ */
+function restoreDob(t: any, stored: any[], idFromClient: boolean): string {
+  // By the traveller's stable id ONLY — never by list position or name: two
+  // travellers can share a name, and a renamed one is still the same person.
+  // The id must be one the client sent back (a new id matches nothing), and
+  // the stored travellers carrying it must agree on one real DOB.
+  const matches = idFromClient
+    ? stored.filter((s) => str(s.travellerId) === t.travellerId && str(s?.dob) && !isMaskedIdentityValue(str(s.dob)))
+    : [];
+  // The same traveller sits on several items (flight + hotel): one distinct DOB.
+  const dobs = [...new Set(matches.map((m) => str(m.dob)))];
+  if (dobs.length === 1) return dobs[0];
+  throw new TravellerError(
+    "DOB_REENTER",
+    `Traveller ${str(t.firstName)} ${str(t.lastName)}: please re-enter the full date of birth.`,
+  );
+}
+
 /** Same person (name + DOB + passport) on several items of one request → one id. */
 function personKey(raw: any) {
   return [raw?.firstName, raw?.lastName, raw?.dob, raw?.passportNumber ?? raw?.passportNo].map((v) => str(v).toLowerCase()).join("|");
@@ -268,6 +291,7 @@ function manualTraveller(raw: any, stored: any[], ids: Map<string, string> = new
     email: str(raw?.email, 120).toLowerCase() || undefined,
   };
   if (t.passportNumber) t.passportNumber = restorePassport(t.passportNumber, t, stored);
+  if (t.dob && isMaskedIdentityValue(t.dob)) t.dob = restoreDob(t, stored, idIn === id);
   return t;
 }
 

@@ -30,6 +30,7 @@
 // POST /applications/bulk-assign, and GET /assignable-users. Phase 9b wired
 // the console UI onto these routes.
 
+import { withholdExtractedFields } from "../utils/piiMask.js";
 import { Router } from "express";
 import mongoose from "mongoose";
 // For the local-disk branch of the document download below — same three
@@ -85,6 +86,11 @@ import { objectIdKeys } from "../utils/objectIdKeys.js";
 import { checkScreeningAuthority } from "../services/visaScreeningAuthority.js";
 import { hydrateVisaChecklist, computeOutstandingRequirements } from "../utils/visaChecklistHydration.js";
 import { resolveVisaChecklistWithExclusions } from "../utils/visaChecklistResolver.js";
+import {
+  resolveIdentityViewer,
+  recordIdentityAccess,
+  withholdTravellerIdentity,
+} from "../services/identityPiiAccess.js";
 
 const router = Router();
 const adminVisaLogger = logger.child({ module: "admin.visa" });
@@ -220,6 +226,22 @@ export function shapeD2CApplicant(application: any, consumer: any, profile: any)
   };
 }
 
+/** The B2B applicant, in the same nine-field shape as shapeD2CApplicant. */
+function shapeB2BApplicant(traveller: any) {
+  if (!traveller) return null;
+  return {
+    id: String(traveller._id),
+    name: travellerDisplayName(traveller),
+    dob: traveller.dob ?? null,
+    email: traveller.email ?? null,
+    nationality: traveller.nationality ?? null,
+    passportNo: traveller.passportNo ?? null,
+    passportExpiry: traveller.passportExpiry ?? null,
+    passportIssueCountry: traveller.passportIssueCountry ?? null,
+    passportIssueDate: traveller.passportIssueDate ?? null,
+  };
+}
+
 /* ─────────────────────────────────────────────────────────────────────
  * Shared shaping helpers.
  * ───────────────────────────────────────────────────────────────────── */
@@ -232,7 +254,9 @@ export function shapeD2CApplicant(application: any, consumer: any, profile: any)
 // "cross-check mismatches" this phase's brief asks for; nothing new is
 // computed here, they're just not stripped out the way the customer routes
 // don't strip them either.
-function mapAdminDocumentSummary(d: any) {
+// extractedFields: passport number / DOB values masked unless the caller's
+// identity read was released (and logged) — GET /applications/:id passes it.
+function mapAdminDocumentSummary(d: any, identityReleased = false) {
   return {
     id: String(d._id),
     applicationId: String(d.applicationId),
@@ -244,7 +268,7 @@ function mapAdminDocumentSummary(d: any) {
     uploadedByUserId: d.uploadedByUserId ? String(d.uploadedByUserId) : null,
     uploadedAt: d.createdAt,
     extractionStatus: d.extractionStatus,
-    extractedFields: d.extractedFields || [],
+    extractedFields: identityReleased ? d.extractedFields || [] : withholdExtractedFields(d.extractedFields),
     extractionConfidence: d.extractionConfidence ?? null,
     reviewStatus: d.reviewStatus,
     reviewedBy: d.reviewedBy ? String(d.reviewedBy) : null,
@@ -1133,13 +1157,32 @@ router.get("/applications/:id", requirePermission("visaApplication", "READ"), as
     const assignedConcierge = assigneeSummary((application as any).assignedConciergeUserId);
     const assignedScreeningOfficer = assigneeSummary((application as any).assignedScreeningOfficerId);
 
-    const requestedBy = actorId(req);
-    adminVisaLogger.info("visa application detail accessed (unmasked passport)", {
-      userId: requestedBy ? String(requestedBy) : null,
-      applicationId: String((application as any)._id),
-      workspaceId: String((application as any).workspaceId),
-      accessedAt: new Date().toISOString(),
-    });
+    // The applicant's full passport number + DOB (2026-12-24, travel-
+    // clearance audit H4): staff holding travellerIdentityPII get them here,
+    // logged durably first (IdentityAccessLog); everyone else with
+    // visaApplication:READ gets the masks and opens the values through the
+    // audited POST /applications/:id/identity-reveal. No log row, no values.
+    const applicantFull: any = d2cApplicant ?? shapeB2BApplicant(traveller);
+    const identityOnFile = !!(applicantFull?.passportNo || applicantFull?.dob);
+    let identityReleased = false;
+    if (applicantFull && identityOnFile) {
+      const viewer = await resolveIdentityViewer(req, { member: null });
+      if (viewer.staffIdentityPii) {
+        identityReleased = await recordIdentityAccess(viewer, [
+          {
+            basis: viewer.isSuperAdmin ? "SUPERADMIN" : "STAFF_IDENTITY_PII",
+            subjectType: d2cApplicant ? "CONSUMER_PROFILE" : "TRAVELLER_PROFILE",
+            subjectId: String(applicantFull.id),
+            workspaceId: (application as any).workspaceId,
+            surface: "GET /api/admin/visa/applications/:id",
+            fields: [applicantFull.passportNo ? "passportNo" : "", applicantFull.dob ? "dob" : ""].filter(Boolean),
+            contextId: String((application as any)._id),
+          },
+        ]);
+      }
+    }
+    const applicant =
+      applicantFull && identityOnFile && !identityReleased ? withholdTravellerIdentity(applicantFull) : applicantFull;
 
     res.json({
       ok: true,
@@ -1153,33 +1196,76 @@ router.get("/applications/:id", requirePermission("visaApplication", "READ"), as
       // The same key, the same nine fields, either channel — the D2C
       // branch is null for every B2B case, so what follows it is the
       // untouched original expression.
-      traveller: d2cApplicant ?? (traveller
-        ? {
-            id: String((traveller as any)._id),
-            name: travellerDisplayName(traveller),
-            dob: (traveller as any).dob ?? null,
-            email: (traveller as any).email ?? null,
-            nationality: (traveller as any).nationality ?? null,
-            // Unmasked — see file header. Every customer-facing route
-            // masks this with maskTailId(); this route is the reserved
-            // exception.
-            passportNo: (traveller as any).passportNo ?? null,
-            passportExpiry: (traveller as any).passportExpiry ?? null,
-            passportIssueCountry: (traveller as any).passportIssueCountry ?? null,
-            passportIssueDate: (traveller as any).passportIssueDate ?? null,
-          }
-        : null),
+      traveller: applicant,
+      // true = traveller.passportNo / dob are masks; "Show" opens them through
+      // the audited POST /applications/:id/identity-reveal.
+      identityWithheld: !!applicant && identityOnFile && !identityReleased,
       request: visaRequest || null,
       assignedConcierge,
       assignedScreeningOfficer,
       workspace: workspace
         ? { id: String((workspace as any)._id), name: (workspace as any).companyName, customerId: (workspace as any).customerId }
         : null,
-      documents: documents.map(mapAdminDocumentSummary),
+      documents: documents.map((d: any) => mapAdminDocumentSummary(d, identityReleased)),
     });
   } catch (err: any) {
     console.error("[admin visa application detail GET]", err?.message);
     res.status(500).json({ error: err?.message || "Failed to load visa application" });
+  }
+});
+
+/* ─────────────────────────────────────────────────────────────────────
+ * POST /applications/:id/identity-reveal — the applicant's full passport
+ * number and date of birth, for an agent who does not hold
+ * travellerIdentityPII (GET /applications/:id then returns them masked).
+ *
+ * The visa-ops twin of the approvals router's passport-reveal: the same
+ * pending_approval gate as the detail read, a durable IdentityAccessLog row
+ * (who, whose, which case, when; never the values) written BEFORE anything
+ * is returned, and a 500 with no values when that write fails.
+ * ───────────────────────────────────────────────────────────────────── */
+router.post("/applications/:id/identity-reveal", requirePermission("visaApplication", "READ"), async (req: any, res: any) => {
+  try {
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) return res.status(404).json({ error: "Visa application not found" });
+    const application: any = await VisaApplication.findById(id).lean();
+    if (!application || application.status === "pending_approval") {
+      return res.status(404).json({ error: "Visa application not found" });
+    }
+
+    let applicant: any = null;
+    if (isD2CApplication(application)) {
+      const [consumer, consumerProfile] = await Promise.all([
+        Consumer.findById(application.consumerId).select("name email").lean(),
+        ConsumerProfile.findOne({ consumerId: application.consumerId }).select("consumerId personal passports").lean(),
+      ]);
+      applicant = shapeD2CApplicant(application, consumer, consumerProfile);
+    } else if (application.travellerProfileId) {
+      applicant = shapeB2BApplicant(await TravellerProfile.findById(application.travellerProfileId).lean());
+    }
+    if (!applicant || (!applicant.passportNo && !applicant.dob)) {
+      return res.status(404).json({ error: "No passport number or date of birth on this applicant" });
+    }
+
+    const viewer = await resolveIdentityViewer(req, { member: null });
+    const recorded = await recordIdentityAccess(viewer, [
+      {
+        basis: "AUDITED_REVEAL",
+        subjectType: isD2CApplication(application) ? "CONSUMER_PROFILE" : "TRAVELLER_PROFILE",
+        subjectId: String(applicant.id),
+        workspaceId: application.workspaceId,
+        surface: "POST /api/admin/visa/applications/:id/identity-reveal",
+        fields: [applicant.passportNo ? "passportNo" : "", applicant.dob ? "dob" : ""].filter(Boolean),
+        contextId: String(application._id),
+      },
+    ]);
+    if (!recorded) return res.status(500).json({ error: "Could not record the reveal" });
+
+    res.set("Cache-Control", "no-store");
+    res.json({ ok: true, passportNo: applicant.passportNo ?? null, dob: applicant.dob ?? null });
+  } catch (err: any) {
+    adminVisaLogger.error("visa identity reveal failed", { applicationId: req.params.id, error: err?.message });
+    res.status(500).json({ error: "Could not reveal" });
   }
 });
 

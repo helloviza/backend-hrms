@@ -6,9 +6,13 @@
 // pattern — see docs/audits/traveller-profiles-scoping.md §4.3).
 //
 // Read-vs-write RBAC split (docs/prd/traveller-profiles.md §2):
-//   - any active workspace member can search/select and view full detail of
-//     ANY workspace traveller (booking a colleague's saved traveller needs
-//     the real passport/DOB to populate the passenger form);
+//   - any active workspace member can search/select and view the detail of
+//     ANY workspace traveller, but the full passport number and DOB only
+//     under services/identityPiiAccess.ts (2026-12-24, travel-clearance
+//     audit H4): the traveller's own claimed record, a Workspace Leader,
+//     an SBT booker (L2 / BOTH) on ?purpose=booking (the autofill), or staff
+//     with travellerIdentityPII. Everyone else gets maskTailId / the DOB
+//     mask, and a non-self release is logged to IdentityAccessLog first;
 //   - WRITE (create/edit/delete) is gated: WORKSPACE_LEADER always,
 //     APPROVER via the canApproverManageTravellers workspace flag (default
 //     ON), REQUESTER only on records they created or are linked to.
@@ -77,7 +81,31 @@ import {
   findTravelerIdHolder,
   duplicateEmployeeIdMessage,
 } from "../services/cstepTravellerIds.js";
-import { maskTailId } from "../utils/piiMask.js";
+import { maskTailId, maskDateOfBirth, withholdIdentityDeep, isMaskedIdentityValue } from "../utils/piiMask.js";
+import {
+  type IdentityAccessEntry,
+  resolveIdentityViewer,
+  releaseTravellerIdentity,
+  identityBasisFor,
+  recordIdentityAccess,
+  withholdTravellerIdentity,
+} from "../services/identityPiiAccess.js";
+
+/**
+ * The traveller handed back by a WRITE (create / update / claim / link …).
+ * No client reads identity from these replies (the forms use the _id, or
+ * re-read GET /:id), so nothing is released here: full values only on the
+ * caller's own record, the masks for everyone else — a Workspace Leader too,
+ * who reads them through GET /:id, logged. Before this, every write replied
+ * with the whole stored document (full passport, DOB, PAN, Aadhaar) to
+ * whoever made the change, unlogged — an approver who was only ever shown
+ * the masks got the real values back in the save reply.
+ */
+async function writeReplyTraveller(req: any, doc: any, member?: any) {
+  const plain = doc && typeof doc.toObject === "function" ? doc.toObject() : doc;
+  const viewer = await resolveIdentityViewer(req, member === undefined ? {} : { member });
+  return identityBasisFor(viewer, plain, "view") === "SELF" ? plain : withholdTravellerIdentity(plain);
+}
 import { normalizeEmail, normalizeName, findMatchingTraveller, applyTravellerFields } from "../utils/travellerMatch.js";
 // Self-service identity (2026-08-10). The nine-condition guard is SHARED with
 // GET /api/visa/travellers/me/candidates — the tier that offers the button and
@@ -431,6 +459,37 @@ function disallowedFieldsInBody(
   }
   return changed;
 }
+
+/**
+ * A masked passport number or DOB must never be saved over the real one
+ * (2026-12-24). A caller who was handed the mask (services/
+ * identityPiiAccess.ts) and posts it back unchanged means "leave it": the
+ * key is DELETED from the body. A masked value that is not the mask of what
+ * is stored (or arrives at create, where nothing is stored) is refused —
+ * there is no real value it could stand for. Returns the refused keys.
+ */
+export function stripMaskedIdentityFromBody(body: Record<string, any>, stored: Record<string, any> | null): string[] {
+  const refused: string[] = [];
+  const masks: Record<string, (v: unknown) => unknown> = { passportNo: maskTailId, dob: maskDateOfBirth };
+  for (const [k, maskOf] of Object.entries(masks)) {
+    if (!(k in body) || !isMaskedIdentityValue(body[k])) continue;
+    const current = stored?.[k];
+    if (current && !isMaskedIdentityValue(current) && maskOf(current) === String(body[k]).trim()) delete body[k];
+    else refused.push(k);
+  }
+  // PAN / Aadhaar arrive flat (panNumber / aadhaarNumber) and are stored as
+  // pan.number / aadhaar.number — same rule.
+  for (const [k, storedKey] of [["panNumber", "pan"], ["aadhaarNumber", "aadhaar"]] as const) {
+    if (!(k in body) || !isMaskedIdentityValue(body[k])) continue;
+    const current = stored?.[storedKey]?.number;
+    if (current && !isMaskedIdentityValue(current) && maskTailId(current) === String(body[k]).trim()) delete body[k];
+    else refused.push(k);
+  }
+  return refused;
+}
+
+const MASKED_IDENTITY_REFUSED = (fields: string[]) =>
+  `${fields.map((f) => ({ dob: "Date of birth", panNumber: "PAN", aadhaarNumber: "Aadhaar number" } as Record<string, string>)[f] ?? "Passport number").join(" and ")} cannot be saved as a masked value. Enter the full value, or leave the field as it is.`;
 
 /* ── ACT-FOR CONTROL 2: a REQUESTER may only create THEMSELVES ────────
  *
@@ -1578,6 +1637,13 @@ router.get("/", async (req: any, res: any) => {
     }
     const nameOf = (id: any) => (id ? personNameById.get(String(id)) ?? null : null);
 
+    // The passport is always masked on this list, and so is every DOB but the
+    // caller's own: a list is never logged row by row, so a Workspace Leader
+    // (or staff with the identity grant) sees a full DOB by opening the
+    // profile — GET /:id, one IdentityAccessLog row (services/
+    // identityPiiAccess.ts). Booking autofill reads GET /:id?purpose=booking.
+    const viewer = await resolveIdentityViewer(req, { member });
+
     const travellers = (docs as any[]).map((d) => ({
       _id: d._id,
       travelerId: d.travelerId,
@@ -1586,7 +1652,7 @@ router.get("/", async (req: any, res: any) => {
       lastName: d.lastName,
       email: d.email,
       mobile: d.mobile,
-      dob: d.dob,
+      dob: identityBasisFor(viewer, d, "view") === "SELF" ? d.dob : maskDateOfBirth(d.dob),
       nationality: d.nationality,
       passportMasked: maskTailId(d.passportNo),
       departmentId: d.departmentId ? String(d.departmentId) : null,
@@ -2482,9 +2548,28 @@ router.get("/:id", async (req: any, res: any) => {
     const uid = actorUserId(req);
     const canManage = ensureTravellerWriteAccess(uid, member, approverCanManage, traveller, "edit").ok;
 
+    // Full passport number + DOB only under the rule in
+    // services/identityPiiAccess.ts. The SBT passenger / hotel guest autofill
+    // asks with ?purpose=booking: the one read on which an SBT booker
+    // (L2 / BOTH) is entitled to a colleague's full identity.
+    const viewer = await resolveIdentityViewer(req, { member });
+    const purpose = String(req.query?.purpose || "") === "booking" ? "booking" : "view";
+    const released = await releaseTravellerIdentity(viewer, traveller, {
+      surface:
+        purpose === "booking"
+          ? "GET /api/workspace/travellers/:id (booking autofill)"
+          : "GET /api/workspace/travellers/:id",
+      purpose,
+      workspaceId,
+    });
+    const vault = await resolvePassportVault(traveller, workspaceId);
+
     res.json({
       ok: true,
-      traveller,
+      traveller: released.traveller,
+      // true = passportNo / dob in `traveller` are masks, not values. The edit
+      // form leaves them unchanged; the booking autofill asks for them instead.
+      identityWithheld: released.withheld,
       canManage,
       isClaimable: canClaimTraveller(req.user?.email, member?._id, traveller),
       // The server's OWN allowlist, handed to the client so the form locks
@@ -2507,7 +2592,7 @@ router.get("/:id", async (req: any, res: any) => {
       // Tab 2. Same payload on both detail surfaces (this and GET /me) —
       // the admin dossier and the employee's own profile are one record and
       // must not disagree about what has been checked.
-      passportVault: await resolvePassportVault(traveller, workspaceId),
+      passportVault: released.basis ? vault : withholdIdentityDeep(vault),
     });
   } catch (err: any) {
     console.error("[workspace.travellers GET one]", err.message);
@@ -2533,6 +2618,12 @@ router.post("/", async (req: any, res: any) => {
     const customerId = req.workspace?.customerId;
     const role = normalizeRole(member?.role);
     const body = req.body || {};
+
+    // Nothing is stored yet, so a masked passport / DOB stands for nothing.
+    const maskedRefused = stripMaskedIdentityFromBody(body, null);
+    if (maskedRefused.length) {
+      return res.status(400).json({ error: MASKED_IDENTITY_REFUSED(maskedRefused), fields: maskedRefused });
+    }
 
     // SELF CREATE (audit §27): a profile someone makes for themselves, in any
     // role. A REQUESTER can only ever create themselves; anyone else is
@@ -2775,7 +2866,7 @@ router.post("/", async (req: any, res: any) => {
       }
     }
 
-    res.status(201).json({ ok: true, traveller, ...(loginNote ? { loginNote } : {}), ...(signInAccess === false ? { signInAccess } : {}) });
+    res.status(201).json({ ok: true, traveller: await writeReplyTraveller(req, traveller), ...(loginNote ? { loginNote } : {}), ...(signInAccess === false ? { signInAccess } : {}) });
   } catch (err: any) {
     if (err?.code === 11000) {
       // The partial unique index is the backstop for the up-front check
@@ -2811,6 +2902,13 @@ router.put("/:id", async (req: any, res: any) => {
     if (!writeGate.ok) return res.status((writeGate as any).status).json({ error: (writeGate as any).error });
 
     const body = req.body || {};
+
+    // A masked passport / DOB posted back unchanged leaves the stored value;
+    // any other masked value is refused before anything is written.
+    const maskedRefused = stripMaskedIdentityFromBody(body, traveller);
+    if (maskedRefused.length) {
+      return res.status(400).json({ error: MASKED_IDENTITY_REFUSED(maskedRefused), fields: maskedRefused });
+    }
 
     // FIELD-LEVEL GATE (2026-08-11). The row gate above said this actor may
     // write this record; this says which keys. Runs BEFORE anything is
@@ -2983,7 +3081,7 @@ router.put("/:id", async (req: any, res: any) => {
     traveller.updatedBy = uid;
 
     await traveller.save();
-    res.json({ ok: true, traveller, editableFields: [...allowedFields, ...(await perDiemEditableFields(req, workspaceId))] });
+    res.json({ ok: true, traveller: await writeReplyTraveller(req, traveller, member), editableFields: [...allowedFields, ...(await perDiemEditableFields(req, workspaceId))] });
   } catch (err: any) {
     if (err?.code === 11000 && err?.keyPattern?.travelerId) {
       return res.status(409).json({ error: "That employee id is already used in this workspace", field: "employeeId" });
@@ -3392,6 +3490,30 @@ function optionalIsoDate(raw: any, label: string): { value?: string } | { error:
   return { value: v };
 }
 
+/* ── Visa numbers: under the identity rule (2026-12-24) ──────────────
+ * Full to the traveller, a Workspace Leader or staff with the identity grant
+ * (logged when not SELF); masked to everyone else with access to the wallet.
+ * A save may send a mask back untouched: put back when it is exactly the
+ * stored number's mask, refused otherwise.
+ * ─────────────────────────────────────────────────────────────────────── */
+async function visaNumbersReleased(req: any, traveller: any, surface: string): Promise<boolean> {
+  const viewer = await resolveIdentityViewer(req);
+  const basis = identityBasisFor(viewer, traveller, "view");
+  if (!basis) return false;
+  if (basis === "SELF") return true;
+  return recordIdentityAccess(viewer, [{
+    basis,
+    subjectType: "TRAVELLER_PROFILE",
+    subjectId: String(traveller._id),
+    workspaceId: req.workspaceObjectId,
+    surface,
+    fields: ["visaNumber"],
+  }]);
+}
+const maskHoldingRow = (r: any) => ({ ...r, visaNumber: maskTailId(r?.visaNumber) ?? null });
+const MASKED_VISA_NUMBER =
+  "The visa number is hidden (shown like ****4567), so it can't be saved. Enter the full number, or leave it unchanged.";
+
 /* ── GET /:id/visa-holdings — the wallet ─────────────────────────────── */
 
 router.get("/:id/visa-holdings", async (req: any, res: any) => {
@@ -3400,10 +3522,14 @@ router.get("/:id/visa-holdings", async (req: any, res: any) => {
     if (!ctx) return;
 
     const { rows, summary } = await resolveVisaWallet(ctx.traveller._id, req.workspaceObjectId);
+    const released = rows.some((r: any) => r?.visaNumber)
+      ? await visaNumbersReleased(req, ctx.traveller, "GET /api/workspace/travellers/:id/visa-holdings")
+      : true;
 
     res.json({
       ok: true,
-      holdings: rows,
+      holdings: released ? rows : rows.map(maskHoldingRow),
+      identityWithheld: !released,
       summary,
       schengen: resolveSchengenBlock(rows),
       capabilities: {
@@ -3472,6 +3598,9 @@ router.post("/:id/visa-holdings", async (req: any, res: any) => {
 
     const parsed = readHoldingBody(req.body || {});
     if ("error" in parsed) return res.status(400).json({ error: parsed.error });
+    if (isMaskedIdentityValue(parsed.fields.visaNumber)) {
+      return res.status(400).json({ error: MASKED_VISA_NUMBER, code: "MASKED_IDENTITY_NOT_ACCEPTED", fields: ["visaNumber"] });
+    }
 
     const holding = await VisaHolding.create({
       workspaceId: req.workspaceObjectId,
@@ -3545,6 +3674,15 @@ router.put("/:id/visa-holdings/:holdingId", async (req: any, res: any) => {
 
     const parsed = readHoldingBody(req.body || {});
     if ("error" in parsed) return res.status(400).json({ error: parsed.error });
+    let restoredMask = false;
+    if (isMaskedIdentityValue(parsed.fields.visaNumber)) {
+      const stored = String((holding as any).visaNumber || "");
+      if (!stored || maskTailId(stored) !== parsed.fields.visaNumber) {
+        return res.status(400).json({ error: MASKED_VISA_NUMBER, code: "MASKED_IDENTITY_NOT_ACCEPTED", fields: ["visaNumber"] });
+      }
+      parsed.fields.visaNumber = stored;
+      restoredMask = true;
+    }
 
     // Assigned wholesale rather than key-by-key: unlike PUT /:id (where an
     // absent key means "leave alone" because presets send partial bodies),
@@ -3560,7 +3698,8 @@ router.put("/:id/visa-holdings/:holdingId", async (req: any, res: any) => {
     ctx.traveller.updatedBy = ctx.uid;
     await ctx.traveller.save();
 
-    res.json({ ok: true, holding: mapVisaHoldingRow(holding.toObject()) });
+    const row = mapVisaHoldingRow(holding.toObject());
+    res.json({ ok: true, holding: restoredMask ? maskHoldingRow(row) : row });
   } catch (err: any) {
     console.error("[workspace.travellers PUT visa-holding]", err.message);
     res.status(500).json({ error: err.message });
@@ -3961,7 +4100,7 @@ router.patch("/:id/tour-approver", requireFeature("cstepEnabled"), async (req: a
     }
 
     await traveller.save();
-    res.json({ ok: true, traveller: traveller.toObject() });
+    res.json({ ok: true, traveller: await writeReplyTraveller(req, traveller) });
   } catch (err: any) {
     console.error("[workspace.travellers PATCH tour-approver]", err.message);
     res.status(500).json({ error: err.message });
@@ -4010,7 +4149,7 @@ router.post("/:id/claim", async (req: any, res: any) => {
     await traveller.save();
     if (!member.travelerId) await ensureMemberTravellerId(member._id, { keepBlankInCstep: true });
 
-    res.json({ ok: true, traveller });
+    res.json({ ok: true, traveller: await writeReplyTraveller(req, traveller, member) });
   } catch (err: any) {
     console.error("[workspace.travellers CLAIM]", err.message);
     res.status(500).json({ error: err.message });
@@ -4116,7 +4255,7 @@ router.post("/:id/self-confirm", async (req: any, res: any) => {
       tier: "NAME_UNIQUE",
     });
 
-    res.json({ ok: true, traveller: doc.toObject() });
+    res.json({ ok: true, traveller: await writeReplyTraveller(req, doc, member) });
   } catch (err: any) {
     console.error("[workspace.travellers SELF-CONFIRM]", err.message);
     res.status(500).json({ error: err.message });
@@ -4262,7 +4401,7 @@ router.patch("/:id/link-member", async (req: any, res: any) => {
       previousClaimedBy,
     });
 
-    res.json({ ok: true, traveller: traveller.toObject() });
+    res.json({ ok: true, traveller: await writeReplyTraveller(req, traveller, gate.member) });
   } catch (err: any) {
     console.error("[workspace.travellers LINK-MEMBER]", err.message);
     res.status(500).json({ error: err.message });
@@ -4796,11 +4935,51 @@ router.get("/export/download", async (req: any, res: any) => {
     const workspaceId = req.workspaceObjectId;
     const cstep = await isCstepWorkspace(workspaceId);
     const docs = await TravellerProfile.find({ workspaceId, isActive: true })
-      .select("travelerId title firstName middleName lastName gender dob nationality passportNo passportExpiry passportIssueCountry passportIssueDate mobile email frequentFlyer perDiemRateDomesticInr perDiemRateInternationalInr")
+      .select("travelerId title firstName middleName lastName gender dob nationality passportNo passportExpiry passportIssueCountry passportIssueDate mobile email frequentFlyer perDiemRateDomesticInr perDiemRateInternationalInr claimedBy linkedMemberId")
       .sort({ firstName: 1, lastName: 1 })
       .lean();
 
-    const full = isSuperAdmin(req);
+    // Full passport numbers stay SUPERADMIN-only here, and are logged per
+    // traveller before the file is built (no log, no numbers). The DOB
+    // follows the identity rule per row (services/identityPiiAccess.ts).
+    const viewer = await resolveIdentityViewer(req, { member: gate.member });
+    let full = isSuperAdmin(req);
+    if (full) {
+      const withPassport = (docs as any[]).filter((d) => d.passportNo);
+      full = await recordIdentityAccess(
+        viewer,
+        withPassport.map((d) => ({
+          basis: "SUPERADMIN" as const,
+          subjectType: "TRAVELLER_PROFILE" as const,
+          subjectId: String(d._id),
+          workspaceId,
+          surface: "GET /api/workspace/travellers/export/download",
+          fields: d.dob ? ["passportNo", "dob"] : ["passportNo"],
+        })),
+      );
+    }
+    // DOBs: full for the caller's own row; full for a Workspace Leader /
+    // staff with the identity grant only after one log row per traveller
+    // (a SUPERADMIN's rows above already list "dob"). No log, no DOBs.
+    const dobBasis = (d: any) => (d.dob ? identityBasisFor(viewer, d, "view") : null);
+    let dobsLogged = full;
+    if (!full) {
+      const entries = (docs as any[])
+        .filter((d) => { const b = dobBasis(d); return b && b !== "SELF"; })
+        .map((d) => ({
+          basis: dobBasis(d) as IdentityAccessEntry["basis"],
+          subjectType: "TRAVELLER_PROFILE" as const,
+          subjectId: String(d._id),
+          workspaceId,
+          surface: "GET /api/workspace/travellers/export/download",
+          fields: ["dob"],
+        }));
+      dobsLogged = entries.length ? await recordIdentityAccess(viewer, entries) : true;
+    }
+    const dobFor = (d: any) => {
+      const b = dobBasis(d);
+      return b === "SELF" || (b && dobsLogged) ? d.dob : maskDateOfBirth(d.dob);
+    };
     const rows = (docs as any[]).map((d) => [
       d.travelerId || "",
       d.title || "",
@@ -4808,7 +4987,7 @@ router.get("/export/download", async (req: any, res: any) => {
       d.middleName || "",
       d.lastName || "",
       d.gender || "",
-      d.dob || "",
+      dobFor(d) || "",
       d.nationality || "",
       full ? d.passportNo || "" : maskTailId(d.passportNo) || "",
       d.passportExpiry || "",

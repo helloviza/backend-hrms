@@ -238,23 +238,71 @@ export function hotelNights(m: any): number {
 }
 
 /**
- * Head counts from the traveller list. Flights split by age on the departure
- * day (infant under 2, child under 12); hotels by age at check-in (under 12 is
- * a child). A traveller without a date of birth counts as an adult.
+ * A traveller's type on an item, by age on the item's reference day — the
+ * departure day for a flight (infant under 2, child under 12), check-in for a
+ * hotel (under 12 is a child). null = this service is not split by age, or the
+ * item has no date yet.
+ *
+ * From the DOB when it is readable. A DOB the reader may not see arrives
+ * masked, with the type the server worked out from the real DOB (paxType) and
+ * the reference day it used (paxTypeOn): that type stands while the day is
+ * the same. Otherwise — no DOB, an unreadable one, a changed date — UNKNOWN.
+ * deriveCounts decides what UNKNOWN counts as: see there.
+ */
+export type PaxType = "ADULT" | "CHILD" | "INFANT" | "UNKNOWN";
+export function travellerPaxType(type: ServiceKey, meta: any, t: any): PaxType | null {
+  if (type !== "flight" && type !== "hotel") return null;
+  const on = itemDates(type, meta).start;
+  if (!on) return null;
+  if (isISODate(t?.dob)) {
+    const age = ageOn(t.dob, on);
+    if (age === null || age < 0) return "UNKNOWN";
+    if (type === "flight") return age < 2 ? "INFANT" : age < 12 ? "CHILD" : "ADULT";
+    return age < 12 ? "CHILD" : "ADULT";
+  }
+  // paxTypesByDay: the types the server gave this traveller on each item,
+  // keyed by reference day (the edit form merges one traveller's items).
+  const byDay = t?.paxTypesByDay && typeof t.paxTypesByDay === "object" ? t.paxTypesByDay[on] : undefined;
+  const given = str(str(t?.paxTypeOn) === on ? t?.paxType : byDay).toUpperCase();
+  if (given === "ADULT" || given === "CHILD" || given === "INFANT") {
+    if (type === "hotel" && given === "INFANT") return "CHILD";
+    return given as PaxType;
+  }
+  return "UNKNOWN";
+}
+
+/**
+ * Head counts from the traveller list, by travellerPaxType. With no date yet
+ * there is nothing to split by: all adults. A traveller whose age is not known:
+ *   - international: ageUnknown ("date of birth needed"), never an adult — the
+ *     DOB is required there and the request cannot go without it;
+ *   - domestic with NO DOB at all: the DOB is optional there, so they count as
+ *     an adult and ageNotGiven says how many of the adults that is ("age not
+ *     given"). The total is right and nothing is blocked;
+ *   - domestic with a DOB that is held but cannot be read here (masked, on a
+ *     changed date; or mistyped): ageUnknown, as international — it may be a
+ *     child or an infant, so it is never guessed to be an adult.
  */
 export function deriveCounts(type: ServiceKey, meta: any, travellers: RuleTraveller[]): Record<string, number> {
   const list = Array.isArray(travellers) ? travellers : [];
   const n = list.length;
-  const on = itemDates(type, meta).start;
-  const ages = list.map((t) => (on ? ageOn(t?.dob, on) : null));
-  if (type === "flight") {
-    const infants = ages.filter((a) => a !== null && a < 2).length;
-    const children = ages.filter((a) => a !== null && a >= 2 && a < 12).length;
-    return { adults: n - infants - children, children, infants };
-  }
-  if (type === "hotel") {
-    const children = ages.filter((a) => a !== null && a < 12).length;
-    return { adults: n - children, children };
+  if (type === "flight" || type === "hotel") {
+    const types = list.map((t) => travellerPaxType(type, meta, t));
+    if (types.some((x) => x === null)) return type === "flight" ? { adults: n, children: 0, infants: 0 } : { adults: n, children: 0 };
+    const count = (k: PaxType) => types.filter((x) => x === k).length;
+    const unknown = count("UNKNOWN");
+    const international = isInternational(type, meta);
+    const notGiven = international ? 0 : list.filter((t, i) => types[i] === "UNKNOWN" && !str(t?.dob)).length;
+    const counts: Record<string, number> =
+      type === "flight"
+        ? { adults: count("ADULT"), children: count("CHILD"), infants: count("INFANT") }
+        : { adults: count("ADULT"), children: count("CHILD") };
+    if (notGiven) {
+      counts.adults += notGiven;
+      counts.ageNotGiven = notGiven;
+    }
+    if (unknown - notGiven) counts.ageUnknown = unknown - notGiven;
+    return counts;
   }
   if (type === "visa") return { travelers: n };
   if (type === "cab") return { passengers: n };
@@ -267,7 +315,7 @@ function quantity(type: ServiceKey, meta: any): number {
     const n = wholeNumber(v);
     return n && n > 0 ? n : 1;
   };
-  if (type === "flight") return Math.max(1, (meta.adults || 0) + (meta.children || 0) + (meta.infants || 0));
+  if (type === "flight") return Math.max(1, (meta.adults || 0) + (meta.children || 0) + (meta.infants || 0) + (meta.ageUnknown || 0));
   if (type === "hotel") return pos(meta.rooms);
   if (type === "visa") return pos(meta.travelers);
   if (type === "esim") return pos(meta.numberOfTravellers);
@@ -356,6 +404,9 @@ export function normalizeItem(item: RuleItem): RuleItem {
   }
   if (type === "forex" && positiveAmount(meta.amount) !== null) meta.amount = positiveAmount(meta.amount);
 
+  // Derived only: a stale "age unknown" / "age not given" count never survives a save.
+  delete meta.ageUnknown;
+  delete meta.ageNotGiven;
   Object.assign(meta, deriveCounts(type, meta, travellers));
   return { ...item, type, title: itemTitle(type, meta), qty: quantity(type, meta), price: 0, meta };
 }

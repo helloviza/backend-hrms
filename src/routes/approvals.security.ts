@@ -6,7 +6,8 @@ import { publicDocuments } from "../services/requestDocumentList.js";
 import User from "../models/User.js";
 import { scopedFindById } from "../middleware/scopedFindById.js";
 import CustomerMember from "../models/CustomerMember.js";
-import { maskTailId } from "../utils/piiMask.js";
+import { maskTailId, maskDateOfBirth } from "../utils/piiMask.js";
+import { travellerPaxType, itemDates, serviceOf } from "../services/approvalItemRules.js";
 import { readCapability } from "../services/capabilityProbe.js";
 import { hasAccess } from "../models/UserPermission.js";
 import ApprovalRequest from "../models/ApprovalRequest.js";
@@ -390,8 +391,88 @@ export const STAFF_ONLY_HISTORY_ACTIONS = new Set(["admin_auto_assigned", "admin
  */
 export function maskPassportsForStaff(doc: any) {
   if (!doc) return doc;
-  const out = maskPassportsDeep(JSON.parse(JSON.stringify(doc)));
+  const out = maskIdentityForStaff(doc);
   if (looksLikeRequest(out)) out._documents = publicDocuments(out);
+  return out;
+}
+
+/**
+ * Staff view of a request / proposal: passport numbers last 4 AND traveller
+ * DOBs masked, at any depth (2026-12-24, travel-clearance audit H4). Staff
+ * read both through the audited POST /admin/requests/:id/passport-reveal.
+ * Prices and everything else are kept.
+ */
+export function maskIdentityForStaff(doc: any) {
+  if (!doc) return doc;
+  return maskDobDeep(maskPassportsDeep(annotateTravellerTypes(JSON.parse(JSON.stringify(doc)))));
+}
+
+/**
+ * Every traveller on a flight / hotel item gets its type — ADULT, CHILD,
+ * INFANT or UNKNOWN — worked out from the REAL DOB (services/
+ * approvalItemRules.ts travellerPaxType, the rule the head counts use) and the
+ * reference day it used, BEFORE any DOB is masked. A reader shown the mask
+ * still sees the right type, and the screen recounts from it while the
+ * travel date is unchanged. Mutates (and returns) a clone.
+ */
+export function annotateTravellerTypes<T>(doc: T): T {
+  const items: any[] = Array.isArray((doc as any)?.cartItems) ? (doc as any).cartItems : [];
+  for (const it of items) {
+    const type = serviceOf(it);
+    const meta = it?.meta;
+    if (!type || !meta || !Array.isArray(meta.travellers)) continue;
+    const on = itemDates(type, meta).start;
+    for (const t of meta.travellers) {
+      if (!t || typeof t !== "object") continue;
+      delete t.paxType;
+      delete t.paxTypeOn;
+      const paxType = travellerPaxType(type, meta, t);
+      if (paxType) {
+        t.paxType = paxType;
+        t.paxTypeOn = on;
+      }
+    }
+  }
+  return doc;
+}
+
+/**
+ * Customer-side DOBs (Travel Clearance step 1, 2026-12-24): masked, except the
+ * requester's own record (the "self" traveller, read from their own profile,
+ * when the reader IS the requester) — or every one when releaseDob is set (a
+ * Workspace Leader on the detail read, logged first by the caller).
+ */
+function maskCustomerDobs(safe: any, user: any, releaseDob: boolean) {
+  if (releaseDob) return safe;
+  const own = isOwnerOfRequest(safe, user);
+  const kept: Array<[any, string]> = [];
+  for (const it of Array.isArray(safe?.cartItems) ? safe.cartItems : []) {
+    for (const t of Array.isArray(it?.meta?.travellers) ? it.meta.travellers : []) {
+      if (own && t?.kind === "self" && typeof t.dob === "string") kept.push([t, t.dob]);
+    }
+  }
+  const masked = maskDobDeep(safe);
+  // maskDobDeep copies: put the kept DOBs back on the copies, same positions.
+  if (kept.length) {
+    const flat = (d: any) => (Array.isArray(d?.cartItems) ? d.cartItems : []).flatMap((it: any) => (Array.isArray(it?.meta?.travellers) ? it.meta.travellers : []));
+    const before = flat(safe);
+    const after = flat(masked);
+    for (const [t, dob] of kept) {
+      const i = before.indexOf(t);
+      if (i >= 0 && after[i]) after[i].dob = dob;
+    }
+  }
+  return masked;
+}
+
+function maskDobDeep(v: any): any {
+  if (!v || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(maskDobDeep);
+  const out: AnyObj = {};
+  for (const k of Object.keys(v)) {
+    const val = v[k];
+    out[k] = (k === "dob" || k === "dateOfBirth") && typeof val === "string" && val ? maskDateOfBirth(val) : maskDobDeep(val);
+  }
   return out;
 }
 
@@ -405,14 +486,20 @@ function looksLikeRequest(d: any): boolean {
  * last 4 only. Used for approval requests (approvals.ts, bookingHistory.ts)
  * and proposals (proposals.ts). Staff see everything.
  */
-export function sanitizeApprovalForViewer(doc: any, user: any) {
-  // Admins can see everything
-  if (isStaffAdmin(user)) return doc;
+export function sanitizeApprovalForViewer(doc: any, user: any, opts: { releaseDob?: boolean } = {}) {
+  // Staff see prices, but passports last 4 and DOBs masked like every staff
+  // payload of the approvals router: the full values only through the audited
+  // reveal (history, proposals and booking-history used to return them whole).
+  if (isStaffAdmin(user)) return maskIdentityForStaff(doc);
   if (!doc) return doc;
 
   // Clone (works for lean objects + mongoose docs), then drop every money key
   // at any depth and every currency figure in any string.
-  const safe = maskPassportsDeep(stripPricesDeep(JSON.parse(JSON.stringify(doc))));
+  const safe = maskCustomerDobs(
+    maskPassportsDeep(annotateTravellerTypes(stripPricesDeep(JSON.parse(JSON.stringify(doc))))),
+    user,
+    !!opts.releaseDob,
+  );
   // Staff-only audit of passport reveals (select:false, so normally absent).
   if (safe && typeof safe === "object") delete safe.passportReveals;
   // A forex item's PAN: last 4 for customer-side viewers (like passports).

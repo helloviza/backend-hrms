@@ -160,7 +160,7 @@ export function pickedFlights(m: AnyObj): PickedLeg[] {
 }
 
 function paxCount(m: AnyObj): number {
-  return (Number(m.adults) || 0) + (Number(m.children) || 0) + (Number(m.infants) || 0);
+  return (Number(m.adults) || 0) + (Number(m.children) || 0) + (Number(m.infants) || 0) + (Number(m.ageUnknown) || 0);
 }
 
 function flightSummary(m: AnyObj, code: string) {
@@ -239,7 +239,7 @@ function placeSummary(service: string, m: AnyObj, code: string) {
       const n = nights(m.checkIn, m.checkOut);
       add("Check-in", day(m.checkIn));
       add("Check-out", day(m.checkOut) ? `${day(m.checkOut)}${n ? ` (${plural(n, "night")})` : ""}` : "");
-      const guests = (Number(m.adults) || 0) + (Number(m.children) || 0);
+      const guests = (Number(m.adults) || 0) + (Number(m.children) || 0) + (Number(m.ageUnknown) || 0);
       add("Rooms & guests", join([Number(m.rooms) ? plural(Number(m.rooms), "room") : "", guests ? plural(guests, "guest") : ""]));
       if (m?.selection?.kind === "hotel") {
         add("Room", join([m.selection.roomName, m.selection.mealPlan]));

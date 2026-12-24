@@ -104,6 +104,10 @@ export interface PassportRevealEntry {
   itemIndex: number;
   travellerIndex: number;
   travellerName?: string;
+  /** What was opened — names only, never values: ["passportNumber", "dob"]. Absent on older rows (passport only). */
+  fields?: string[];
+  /** "TRAVEL_DESK" when the client travel desk opened it; absent = the Plumtrips ops queue. */
+  via?: string;
 }
 
 export interface ApprovalHistoryItem {
@@ -442,6 +446,8 @@ const PassportRevealSchema = new Schema<PassportRevealEntry>(
     itemIndex: { type: Number, required: true },
     travellerIndex: { type: Number, required: true },
     travellerName: { type: String },
+    fields: { type: [String], default: undefined },
+    via: { type: String },
   },
   { _id: false },
 );

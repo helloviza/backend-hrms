@@ -1207,3 +1207,81 @@ describe("§25 D the project lead sees the travel desk's edits", () => {
     expect(mailsTo(PL.email)).toHaveLength(0);
   });
 });
+
+/* ─────────── Traveller DOBs on GET /requests/:id, by approval flow ─────────── */
+
+// Travel Clearance 2026-12-24: whoever the "manager" is (the current approver —
+// default approver, reporting manager, department head or project lead — or a
+// watcher), only the traveller themself and a live Workspace Leader get a full
+// DOB. Everyone else gets the mask and the traveller type. Made-up values.
+describe("traveller DOBs on GET /requests/:id, for every kind of approver", () => {
+  const MASK = "••••-••-••";
+  const SELF_DOB = "1991-02-03";
+  const KID_DOB = "2018-06-01";
+  const familyFlight = {
+    ...flight,
+    meta: {
+      ...flight.meta,
+      travelScope: "domestic",
+      travellers: [
+        { kind: "self" },
+        { kind: "manual", firstName: "Kiran", lastName: "Rao", dob: KID_DOB },
+        { kind: "manual", firstName: "Asha", lastName: "Rao" }, // domestic, no DOB: "age not given"
+      ],
+    },
+  };
+  const logs = () => col("identityaccesslogs").find({}).toArray();
+  const dobsSeenBy = async (id: any, w: Who) => {
+    const r = await as(request(app).get(`/api/approvals/requests/${String(id)}`), w);
+    expect([w.email, r.status]).toEqual([w.email, 200]);
+    const item = r.body.request.cartItems[0];
+    expect([w.email, item.meta.travellers.map((t: any) => t.paxType)]).toEqual([w.email, ["ADULT", "CHILD", "UNKNOWN"]]);
+    expect([w.email, item.meta]).toMatchObject([w.email, { adults: 2, children: 1, infants: 0, ageNotGiven: 1 }]);
+    return item.meta.travellers.map((t: any) => t.dob || null);
+  };
+
+  beforeEach(async () => {
+    await col("travellerprofiles").updateOne(
+      { claimedBy: oidOf(EMP) },
+      { $set: { dob: SELF_DOB, nationality: "Indian", phone: "+910000000001", projectLeadId: oidOf(PL) } },
+    );
+    await col("departments").updateOne({ _id: DEPT }, { $set: { managerId: oidOf(OTHER) } });
+  });
+
+  const FLOWS: Array<[string, any[], Who, Who[]]> = [
+    ["default approver (RM watches)", BASE.steps, DEF, [RM]],
+    ["project lead (RM watches)", V2_STEPS, PL, [RM]],
+    ["reporting manager approves", [{ key: "rm", label: "Reporting manager approval", type: "REPORTING_MANAGER", role: "APPROVER", fallback: "REFUSE_SUBMIT" }], RM, []],
+    ["department head approves", [{ key: "head", label: "Department head approval", type: "DEPARTMENT_HEAD", role: "APPROVER", fallback: "REFUSE_SUBMIT" }], OTHER, []],
+  ];
+  for (const [label, steps, approver, watchers] of FLOWS) {
+    it(`${label}: the approver and watchers get masks; the owner their own; the leader all, logged`, async () => {
+      await publish({ ...BASE, steps });
+      const r = await as(request(app).post("/api/approvals/requests"), EMP).send({ cartItems: [familyFlight] });
+      expect(r.status).toBe(200);
+      const id = r.body.request._id;
+      const ar = await getReq(id);
+      expect(ar.managerEmail).toBe(approver.email);
+      expect(ar.cartItems[0].meta.travellers.map((t: any) => t.dob || null)).toEqual([SELF_DOB, KID_DOB, null]); // stored in full
+
+      await col("identityaccesslogs").deleteMany({});
+      for (const w of [approver, ...watchers]) expect(await dobsSeenBy(id, w)).toEqual([MASK, MASK, null]);
+      expect(await dobsSeenBy(id, EMP)).toEqual([SELF_DOB, MASK, null]);
+      expect(await logs()).toHaveLength(0);
+
+      expect(await dobsSeenBy(id, WL)).toEqual([SELF_DOB, KID_DOB, null]);
+      const rows = await logs();
+      expect(rows.map((x: any) => [String(x.actorUserId), x.basis, x.fields])).toEqual([[WL.sub, "WORKSPACE_LEADER", ["dob"]]]);
+      expect(JSON.stringify(rows)).not.toMatch(/1991-02-03|2018-06-01/);
+    });
+  }
+
+  it("a leader demoted after submit can still open the request, but gets masks; a stranger cannot open it", async () => {
+    const id = (await as(request(app).post("/api/approvals/requests"), EMP).send({ cartItems: [familyFlight] })).body.request._id;
+    await col("customermembers").updateOne({ email: WL.email }, { $set: { role: "REQUESTER" } });
+    expect(await dobsSeenBy(id, WL)).toEqual([MASK, MASK, null]);
+    const stranger = await as(request(app).get(`/api/approvals/requests/${String(id)}`), who("nobody@sn.test", "No Body"));
+    expect([403, 404]).toContain(stranger.status);
+    expect(JSON.stringify(stranger.body)).not.toMatch(/1991-02-03|2018-06-01/);
+  });
+});

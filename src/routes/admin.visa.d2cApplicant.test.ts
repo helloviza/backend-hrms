@@ -52,7 +52,11 @@ vi.mock("../middleware/auth.js", () => ({
 let permissionRecord: any = null;
 vi.mock("../models/UserPermission.js", () => ({
   UserPermission: {
-    findOne: (_f: any) => ({ lean: () => Promise.resolve(permissionRecord) }),
+    findOne: (_f: any) => ({
+      lean: () => Promise.resolve(permissionRecord),
+      // services/capabilityProbe.ts projects to one module path first.
+      select: () => ({ lean: () => Promise.resolve(permissionRecord) }),
+    }),
     find: (_f: any) => ({ select: () => ({ lean: () => Promise.resolve([]) }) }),
   },
   hasAccess: (actual: string, required: string) => {
@@ -94,7 +98,13 @@ afterAll(async () => {
 
 beforeEach(async () => {
   clearSubjectKeyCache();
-  permissionRecord = { modules: { visaApplication: { access: "FULL" } }, status: "active" };
+  // The plaintext claims below are made for an agent who may see the full
+  // values: since 2026-12-24 the detail masks passport + DOB for anyone
+  // without travellerIdentityPII (identityPiiExposure.test.ts covers that).
+  permissionRecord = {
+    modules: { visaApplication: { access: "FULL" }, travellerIdentityPII: { access: "READ", scope: "ALL" } },
+    status: "active",
+  };
   await Promise.all([
     VisaApplication.deleteMany({}),
     VisaRequest.deleteMany({}),

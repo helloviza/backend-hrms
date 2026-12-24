@@ -103,6 +103,7 @@ import {
   supplierResponseFor,
   supplierGstFor,
   customerFlightBooking,
+  customerFlightBookingUnmasked,
 } from "../services/sbtQuote.js";
 import {
   registerFulfilHandlers,
@@ -126,6 +127,8 @@ import {
 import { supplierOnFor, supplierOnForRequest, NOT_ONLINE } from "../services/flightSuppliers/settings.js";
 import { searchBontonOneWay } from "../services/bonton/bontonFlights.js";
 import { prefetchBontonRules } from "../services/bonton/bontonRules.js";
+import { withholdIdentityDeep } from "../utils/piiMask.js";
+import { resolveIdentityViewer, identityBasisFor, recordIdentityAccess, refuseMaskedIdentityBody } from "../services/identityPiiAccess.js";
 import {
   searchBalances, gateList, gateResults, noneDropped, sellingPriceOf, balanceFlightLists, bontonPgByResultIndex,
   addPgToSelling, bontonGraceMs, withinGrace, withSupplierTags, logSearchMix, type SearchBalances,
@@ -322,6 +325,11 @@ router.get("/airlines", (_req, res) => {
 
 /* ── Auth + workspace + feature middleware (all subsequent routes) ─────── */
 router.use(requireAuth);
+// A masked passport / DOB / PAN ("****4567", "••••-••-••") is refused on
+// every write of this router before anything else runs — before the payment
+// gate, the checkout, the wallet and every supplier call
+// (services/identityPiiAccess.ts refuseMaskedIdentityBody).
+router.use(refuseMaskedIdentityBody);
 router.use(requireWorkspace);
 router.use(requireFeature("flightBookingEnabled"));
 
@@ -2588,7 +2596,29 @@ router.get("/bookings/:id", requireSBT, async (req: any, res: any) => {
     const userId = req.user?._id ?? req.user?.id ?? req.user?.sub;
     const doc = await SBTBooking.findOne({ _id: req.params.id, userId }).lean();
     if (!doc) return res.status(404).json({ error: "Booking not found" });
-    res.json({ ok: true, booking: customerFlightBooking(doc) });
+    // Passengers' full passport numbers and DOBs — on the passenger rows AND
+    // inside the stored supplier replies (raw / rawResponse / bookingDetails
+    // carry TBO's FlightItinerary.Passenger[]) — only under the identity rule
+    // (services/identityPiiAccess.ts): a Workspace Leader or staff with the
+    // identity grant, logged first. A passenger row is not a claimed profile,
+    // so the booker reading it back gets the masks like anyone else.
+    const booking = customerFlightBookingUnmasked(doc);
+    const viewer = await resolveIdentityViewer(req);
+    const basis = identityBasisFor(viewer, null, "view");
+    const released =
+      !!basis &&
+      basis !== "SELF" &&
+      (await recordIdentityAccess(viewer, [
+        {
+          basis,
+          subjectType: "SBT_FLIGHT_BOOKING",
+          subjectId: String(doc._id),
+          workspaceId: (doc as any).workspaceId,
+          surface: "GET /api/sbt/flights/bookings/:id",
+          fields: ["passportNo", "dob", "pan"],
+        },
+      ]));
+    res.json({ ok: true, booking: released ? booking : withholdIdentityDeep(booking) });
   } catch (err: any) {
     sbtLogger.error("Booking detail failed", { userId: req.user?.id, bookingId: req.params.id, error: err.message });
     res.status(500).json({ error: err.message });

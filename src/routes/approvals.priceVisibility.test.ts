@@ -398,9 +398,16 @@ describe("sanitizeApprovalForViewer", () => {
     expect(out.history[1].comment).toBe("booked");
   });
 
-  it("returns the document untouched for staff", () => {
-    const doc = baseFixture();
-    expect(sanitizeApprovalForViewer(doc, STAFF)).toBe(doc);
+  it("keeps every price for staff, masking only passport numbers and DOBs (2026-12-24)", () => {
+    const doc: any = baseFixture();
+    doc.cartItems = [{ type: "flight", price: 4200, meta: { travellers: [{ firstName: "Asha", dob: "1988-01-01", passportNumber: "K1234567" }] } }];
+    const out: any = sanitizeApprovalForViewer(doc, STAFF);
+    // Same document otherwise: prices are staff data.
+    expect({ ...out, cartItems: undefined }).toEqual({ ...JSON.parse(JSON.stringify(doc)), cartItems: undefined });
+    expect(out.cartItems[0].price).toBe(4200);
+    expect(out.cartItems[0].meta.travellers[0]).toEqual({ firstName: "Asha", dob: "••••-••-••", passportNumber: "****4567" });
+    // The input is never mutated.
+    expect(doc.cartItems[0].meta.travellers[0].passportNumber).toBe("K1234567");
   });
 
   it("treats a missing viewer (email-link holder) as customer-side", () => {

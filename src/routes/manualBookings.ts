@@ -37,7 +37,8 @@ import { presignGetObject } from "../utils/s3Presign.js";
 import { s3 } from "../config/aws.js";
 import { env } from "../config/env.js";
 import { resolveActorFromRequest } from "../services/location.service.js";
-import { maskTailId } from "../utils/piiMask.js";
+import { maskTailId, isMaskedIdentityValue } from "../utils/piiMask.js";
+import { resolveIdentityViewer, recordIdentityAccess, MASKED_IDENTITY_CODE, MASKED_IDENTITY_MESSAGE } from "../services/identityPiiAccess.js";
 import ExtractedDocument from "../models/ExtractedDocument.js";
 import {
   enqueueExtraction,
@@ -627,6 +628,77 @@ function maskPassengerPII(passengers: any[] | undefined): any[] | undefined {
   }));
 }
 
+/* ── Passenger passport / PAN: masked unless released (2026-12-24) ────
+ *
+ * The detail read (and so the edit form) shows them masked unless the
+ * caller holds travellerIdentityPII (or is SUPERADMIN) — then in full, with
+ * an IdentityAccessLog row. Anyone else with access to the booking opens
+ * them with the audited POST /:id/identity-reveal ("Show").
+ *
+ * A save may send the masks back untouched: restoreMaskedPassengers puts the
+ * stored value back where the mask is exactly the stored value's mask (same
+ * passenger index, else same name). Any other mask is refused — a mask is
+ * never stored, and never silently dropped.
+ * ─────────────────────────────────────────────────────────────────────── */
+const PASSENGER_ID_FIELDS = ["passportNo", "panNo"] as const;
+
+function passengerIdentityFields(passengers: any[] | undefined): string[] {
+  const out = new Set<string>();
+  for (const p of passengers ?? []) for (const f of PASSENGER_ID_FIELDS) if (p?.[f]) out.add(f);
+  return [...out];
+}
+
+export function restoreMaskedPassengers(incoming: any[] | undefined, stored: any[] | undefined): { passengers?: any[]; refused: string[] } {
+  if (!Array.isArray(incoming)) return { passengers: incoming, refused: [] };
+  const prior = Array.isArray(stored) ? stored : [];
+  const refused: string[] = [];
+  const passengers = incoming.map((p: any, i: number) => {
+    const next = { ...p };
+    for (const f of PASSENGER_ID_FIELDS) {
+      const v = next[f];
+      if (!isMaskedIdentityValue(v)) continue;
+      const matches = (s: any) => {
+        const real = String(s?.[f] ?? "");
+        return !!real && !isMaskedIdentityValue(real) && maskTailId(real) === v;
+      };
+      const byIndex = matches(prior[i]) ? prior[i] : null;
+      const name = String(next?.name ?? "").trim().toLowerCase();
+      const byName = byIndex || (name ? prior.find((s: any) => String(s?.name ?? "").trim().toLowerCase() === name && matches(s)) : null);
+      if (byName) next[f] = String(byName[f]);
+      else refused.push(`passengers[${i}].${f}`);
+    }
+    return next;
+  });
+  return { passengers, refused };
+}
+
+/** Passengers with passport / PAN masked unless the viewer may see them (logged). */
+async function releasePassengerIdentity(req: any, booking: any, surface: string): Promise<{ passengers: any[] | undefined; withheld: boolean }> {
+  const fields = passengerIdentityFields(booking?.passengers);
+  if (!fields.length) return { passengers: booking?.passengers, withheld: false };
+  const viewer = await resolveIdentityViewer(req, { member: null });
+  if (viewer.staffIdentityPii) {
+    const logged = await recordIdentityAccess(viewer, [{
+      basis: viewer.isSuperAdmin ? "SUPERADMIN" : "STAFF_IDENTITY_PII",
+      subjectType: "MANUAL_BOOKING",
+      subjectId: String(booking._id),
+      workspaceId: booking.workspaceId?._id ?? booking.workspaceId ?? null,
+      surface,
+      fields,
+      contextId: String(booking._id),
+    }]);
+    if (logged) return { passengers: booking.passengers, withheld: false };
+  }
+  return { passengers: maskPassengerPII(booking.passengers), withheld: true };
+}
+
+/** A saved booking for the response, its passenger identity released or masked like GET /:id. */
+async function bookingForResponse(req: any, booking: any, surface: string) {
+  const plain = typeof booking?.toObject === "function" ? booking.toObject() : booking;
+  const identity = await releasePassengerIdentity(req, plain, surface);
+  return { ...plain, passengers: identity.passengers };
+}
+
 /* ── Internal-money masking ───────────────────────────────────────────
  *
  * WHAT: our cost and our margin. These are Plumtrips' own commercial
@@ -964,6 +1036,10 @@ async function createBooking(req: any, res: any, enquiry: boolean) {
     if (attErr) return res.status(400).json({ error: attErr });
 
     const body = pickBookingBody(req.body, "create");
+    {
+      const { refused } = restoreMaskedPassengers(body.passengers, []);
+      if (refused.length) return res.status(400).json({ error: MASKED_IDENTITY_MESSAGE, code: MASKED_IDENTITY_CODE, fields: refused });
+    }
     let prospectCompanyName: string | undefined;
 
     if (enquiry) {
@@ -1285,7 +1361,9 @@ router.get("/", requirePermission("manualBookings", "READ"), async (req: any, re
         // this list is reachable by any manualBookings:READ holder, not just
         // the staff actually servicing the booking (see docs/audits/
         // traveller-profiles-scoping.md §4.2).
-        passengers: accessCtx.isSuperAdmin ? b.passengers : maskPassengerPII(b.passengers),
+        // Masked for everyone, SUPERADMIN included (2026-12-24): the full
+        // values open per booking, logged (GET /:id, POST /:id/identity-reveal).
+        passengers: maskPassengerPII(b.passengers),
       };
       // Cost/margin stripped for anyone outside HOUSE — see the mask's own
       // doc comment. Done last so it also covers anything spread in above.
@@ -2382,10 +2460,10 @@ router.get("/:id", requirePermission("manualBookings", "READ"), async (req: any,
       return res.status(403).json({ success: false, message: "Not found" });
     }
 
-    // NOT masked here, unlike the list view — ManualBookingForm.tsx prefills
-    // its edit form straight from this response (line ~433) and PUTs the
-    // passengers array back unchanged for untouched fields; masking would
-    // silently overwrite real passport/PAN numbers with "****1234" on save.
+    // Passport / PAN: masked unless released (see releasePassengerIdentity).
+    // The edit form PUTs the masks back untouched; restoreMaskedPassengers
+    // puts the stored values back, so nothing real is overwritten.
+    const identity = await releasePassengerIdentity(req, booking, "GET /api/admin/manual-bookings/:id");
     // A partner lead booking: the form relaxes supplier / given-by while
     // Pending / WIP (services/partnerLeadBooking.ts). Absent for every other booking.
     // (Raw ids: the populate above can leave workspaceId null.)
@@ -2413,12 +2491,49 @@ router.get("/:id", requirePermission("manualBookings", "READ"), async (req: any,
     const shown = staff ? booking : stripStaffBillTo(booking);
     res.json({
       ok: true,
-      booking: { ...shown, invoicePendingDays: invoicePendingDays(booking), clientName, clientLock, pricingLock, ...billToExtras },
+      booking: { ...shown, passengers: identity.passengers, invoicePendingDays: invoicePendingDays(booking), clientName, clientLock, pricingLock, ...billToExtras },
+      identityWithheld: identity.withheld,
       ...(partnerCase ? { partnerLead: true } : {}),
     });
   } catch (err: any) {
     console.error("[ManualBookings GET one]", err.message);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/admin/manual-bookings/:id/identity-reveal — "Show": the full
+// passenger passport / PAN numbers for a caller who may open the booking but
+// is shown them masked. One IdentityAccessLog row first; if it can't be
+// written, nothing is returned.
+router.post("/:id/identity-reveal", requirePermission("manualBookings", "READ"), async (req: any, res: any) => {
+  try {
+    const booking: any = await ManualBooking.findById(req.params.id).lean();
+    if (!booking) return res.status(404).json({ error: "Booking not found" });
+    if (!canAccessBooking(await bookingAccessContextFromReq(req), booking, "READ")) {
+      return res.status(403).json({ success: false, message: "Not found" });
+    }
+    const fields = passengerIdentityFields(booking.passengers);
+    const viewer = await resolveIdentityViewer(req, { member: null });
+    const logged = fields.length
+      ? await recordIdentityAccess(viewer, [{
+          basis: "AUDITED_REVEAL",
+          subjectType: "MANUAL_BOOKING",
+          subjectId: String(booking._id),
+          workspaceId: booking.workspaceId ?? null,
+          surface: "POST /api/admin/manual-bookings/:id/identity-reveal",
+          fields,
+          contextId: String(booking._id),
+        }])
+      : true;
+    if (!logged) return res.status(500).json({ error: "Could not record this access, so the values are not shown. Try again." });
+    res.set("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      passengers: (booking.passengers ?? []).map((p: any, index: number) => ({ index, passportNo: p?.passportNo || null, panNo: p?.panNo || null })),
+    });
+  } catch (err: any) {
+    console.error("[ManualBookings identity-reveal]", err.message);
+    res.status(500).json({ error: "Failed to show the passenger details" });
   }
 });
 
@@ -2444,6 +2559,11 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
     // and so cannot be reached from here (see UPDATE_BODY_FIELDS). The one
     // exception, workspaceId (the Client), is handled on its own just below.
     const body = pickBookingBody(req.body, "update");
+    if (Array.isArray(body.passengers)) {
+      const { passengers, refused } = restoreMaskedPassengers(body.passengers, (booking as any).passengers);
+      if (refused.length) return res.status(400).json({ error: MASKED_IDENTITY_MESSAGE, code: MASKED_IDENTITY_CODE, fields: refused });
+      body.passengers = passengers;
+    }
     if (body.status != null) {
       const status = String(body.status).toUpperCase();
       if (!CLIENT_SETTABLE_STATUSES.includes(status)) {
@@ -2635,7 +2755,7 @@ router.put("/:id", requirePermission("manualBookings", "WRITE"), async (req: any
     const paymentLinks = before.status !== "CANCELLED" && booking.status === "CANCELLED"
       ? await cancelLinksAfterBookingCancelled(booking._id, paymentLinkActor(req))
       : null;
-    res.json({ ok: true, booking, requestSync, paymentLinks });
+    res.json({ ok: true, booking: await bookingForResponse(req, booking, "PUT /api/admin/manual-bookings/:id"), requestSync, paymentLinks });
   } catch (err: any) {
     if (err?.code === PRICE_LOCKED_CODE) {
       return res.status(400).json({ error: err.message, code: PRICE_LOCKED_CODE, fields: err.fields });
@@ -2794,7 +2914,7 @@ router.post("/:id/cancel",requirePermission("manualBookings", "FULL"), async (re
     await recordPartnerBookingStatus(booking, prev, req.user); // partner lead bookings only
     const paymentLinks = await cancelLinksAfterBookingCancelled(booking._id, paymentLinkActor(req)); // never throws
 
-    res.json({ ok: true, booking, paymentLinks });
+    res.json({ ok: true, booking: await bookingForResponse(req, booking, "POST /api/admin/manual-bookings/:id/cancel"), paymentLinks });
   } catch (err: any) {
     console.error("[ManualBookings CANCEL]", err.message);
     res.status(500).json({ error: err.message });
@@ -2876,7 +2996,7 @@ router.post("/:id/restore", requirePermission("manualBookings", "FULL"), async (
     booking.deletionNote = undefined;
     await booking.save();
 
-    res.json({ ok: true, booking });
+    res.json({ ok: true, booking: await bookingForResponse(req, booking, "POST /api/admin/manual-bookings/:id/restore") });
   } catch (err: any) {
     console.error("[ManualBookings RESTORE]", err.message);
     res.status(500).json({ error: err.message });

@@ -45,6 +45,23 @@ const { requests, applications, chainable } = vi.hoisted(() => {
   return { requests: makeCollection(), applications: makeCollection(), chainable };
 });
 
+
+// services/identityPiiAccess.ts (2026-12-24) reads the identity grant and
+// writes IdentityAccessLog rows. Neither model is in this suite's fake
+// store, so both are stubbed: no one holds the grant, and log writes succeed.
+vi.mock("../models/UserPermission.js", () => ({
+  UserPermission: {
+    findOne: () => ({ select: () => ({ lean: () => Promise.resolve(null) }), lean: () => Promise.resolve(null) }),
+  },
+  hasAccess: (actual: string, required: string) => {
+    const order = ["NONE", "READ", "WRITE", "FULL"];
+    return order.indexOf(actual) >= order.indexOf(required);
+  },
+}));
+vi.mock("../models/IdentityAccessLog.js", () => ({
+  default: { insertMany: (rows: any[]) => Promise.resolve(rows) },
+}));
+
 vi.mock("../models/VisaRequest.js", () => ({
   default: { findOne: (filter: any) => chainable(() => requests.query(filter)[0] ?? null) },
 }));
