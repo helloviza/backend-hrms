@@ -32,7 +32,13 @@ export declare function parseTBODate(input: string | null | undefined): Date | n
 export declare function tboDateIST(input: string | null | undefined): Date | null;
 /** Format Date as "13 May 2026" (en-IN). */
 export declare function formatDateShort(date: Date): string;
-/** Format Date as "11 Jul 2026 23:59" — deadline-style (24-hour HH:mm). */
+/**
+ * Format a deadline as "11 Jul 2026, 23:59 IST" (24-hour). The Date is TBO's
+ * wall-clock reading (parseTBODate) and TBO states these times in IST, so no
+ * zone conversion happens here — the same text in any browser time zone.
+ * The comma + "IST" make the time unmistakable: a bare "11:59" was read as a
+ * 12-hour clock (2026-12-25).
+ */
 export declare function formatDateTime(date: Date): string;
 /**
  * Drop policies whose FromDate falls after the checkout date.

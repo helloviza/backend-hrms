@@ -68,15 +68,15 @@ describe("the Novotel case: deadline 18 Dec 2026, today 20 Dec", () => {
 });
 
 describe("before the deadline nothing changes", () => {
-  it("18 Dec 20:00 IST: 'Free cancellation until 18 Dec 2026 23:59' everywhere", () => {
+  it("18 Dec 20:00 IST: 'Free cancellation until 18 Dec 2026, 23:59 IST' everywhere", () => {
     const now = ist("2026-12-18T20:00:00");
     const chips = buildCancellationChips(NOVOTEL, { checkOut: CHECK_OUT, now });
     expect(chips.map((c) => c.label)).toEqual([
-      "Free cancellation until 18 Dec 2026 23:59",
+      "Free cancellation until 18 Dec 2026, 23:59 IST",
       "100% cancellation charge from 19 Dec 2026",
     ]);
     expect(hotelRefundTag(true, NOVOTEL, { checkOut: CHECK_OUT, now })).toMatchObject({
-      status: "free-until", label: "Free cancellation until 18 Dec 2026 23:59",
+      status: "free-until", label: "Free cancellation until 18 Dec 2026, 23:59 IST",
     });
     expect(roomRefundableNow({ IsRefundable: true, CancelPolicies: NOVOTEL }, { now })).toBe(true);
     expect(cancelByDate({ IsRefundable: true, CancelPolicies: NOVOTEL }, now)).toBe("2026-12-19");

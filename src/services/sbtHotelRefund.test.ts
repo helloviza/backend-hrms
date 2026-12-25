@@ -124,7 +124,7 @@ const cases = [
   {
     name: "refundable with a free window",
     params: voucher(true, FREE_UNTIL_8_MAR),
-    has: ["Free cancellation until 8 Mar 2027 23:59"],
+    has: ["Free cancellation until 8 Mar 2027, 23:59 IST"],
     not: [HOTEL_NON_REFUNDABLE_TEXT, HOTEL_POLICY_UNSTATED_TEXT, "Free cancellation available"],
   },
   {

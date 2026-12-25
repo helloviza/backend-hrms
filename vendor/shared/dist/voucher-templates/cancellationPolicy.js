@@ -53,11 +53,17 @@ export function formatDateShort(date) {
         year: "numeric",
     });
 }
-/** Format Date as "11 Jul 2026 23:59" — deadline-style (24-hour HH:mm). */
+/**
+ * Format a deadline as "11 Jul 2026, 23:59 IST" (24-hour). The Date is TBO's
+ * wall-clock reading (parseTBODate) and TBO states these times in IST, so no
+ * zone conversion happens here — the same text in any browser time zone.
+ * The comma + "IST" make the time unmistakable: a bare "11:59" was read as a
+ * 12-hour clock (2026-12-25).
+ */
 export function formatDateTime(date) {
     const hh = String(date.getHours()).padStart(2, "0");
     const mm = String(date.getMinutes()).padStart(2, "0");
-    return `${formatDateShort(date)} ${hh}:${mm}`;
+    return `${formatDateShort(date)}, ${hh}:${mm} IST`;
 }
 /** Subtract exactly one second — used to convert "next tier's FromDate" into a deadline. */
 function subtractOneSecond(date) {

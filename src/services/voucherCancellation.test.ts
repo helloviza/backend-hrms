@@ -100,26 +100,26 @@ describe("adaptHotel — cancelPolicies only from a stated signal", () => {
 
   it("explicit false + a dated deadline → free until the end of the day before", () => {
     expect(chipLabels(hotel({ is_non_refundable: false, cancellation_deadline: "2026-10-10" }))).toEqual([
-      "Free cancellation until 9 Oct 2026 23:59",
+      "Free cancellation until 9 Oct 2026, 23:59 IST",
       "100% cancellation charge from 10 Oct 2026",
     ]);
   });
 
   it("a deadline time the document printed is kept", () => {
     const labels = chipLabels(hotel({ is_non_refundable: false, cancellation_deadline: "Mon, 12 Oct 2026, 12:59 PM" }));
-    expect(labels[0]).toBe("Free cancellation until 12 Oct 2026 12:59");
+    expect(labels[0]).toBe("Free cancellation until 12 Oct 2026, 12:59 IST");
   });
 
   it("an explicit free-cancellation statement + deadline, flag unknown → free until", () => {
     const labels = chipLabels(
       hotel({ cancellation_deadline: "08-Oct-2026", important_notes: ["Cancellation is free if cancelled before 08-Oct-2026."] }),
     );
-    expect(labels[0]).toBe("Free cancellation until 7 Oct 2026 23:59");
+    expect(labels[0]).toBe("Free cancellation until 7 Oct 2026, 23:59 IST");
   });
 
   it("a relative deadline counts back from check-in at the check-in time", () => {
     const labels = chipLabels(hotel({ is_non_refundable: false, cancellation_deadline: "48 hours prior to arrival" }));
-    expect(labels[0]).toBe("Free cancellation until 13 Oct 2026 12:59");
+    expect(labels[0]).toBe("Free cancellation until 13 Oct 2026, 12:59 IST");
   });
 
   it("'free cancellation any time' stated as such → free any time", () => {
@@ -183,7 +183,7 @@ describe("hotel template — the cancellation deadline as stated", () => {
     const out = await html(
       hotel({ cancellation_deadline: "Mon, 12 Oct 2026, 12:59 PM", important_notes: ["Free cancellation before the deadline."] }),
     );
-    expect(out).toContain("Free cancellation until 12 Oct 2026 12:59");
+    expect(out).toContain("Free cancellation until 12 Oct 2026, 12:59 IST");
     expect(out).not.toContain("Cancellation deadline:");
   });
 
