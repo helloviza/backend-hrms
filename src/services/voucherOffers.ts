@@ -2,8 +2,10 @@
 //
 // The offer strip on the redesigned /admin/vouchers PDFs: the first enabled
 // offer of the voucher's type in /admin/sbt/offers (SBTConfig key "offers",
-// a `hotel[]` and a `flight[]` list — no dates, no priority, list order is
-// the ranking; one global list, no tenant scoping). Read at render time, so a
+// a `hotel[]` and a `flight[]` list — list order is the ranking; one global
+// list, no tenant scoping; since P2 an item may carry startsAt / endsAt /
+// active / surfaces, and the PDF skips one that is off, outside its window or
+// email-only — an item without them is picked as before). Read at render time, so a
 // PDF keeps the offer that was live when it was made. A read failure prints
 // no strip rather than failing the render.
 //
@@ -11,7 +13,7 @@
 // data: URI — the HTML never carries a remote URL. https only, 3 s, 500 KB,
 // an image/* response; any failure → no image (the strip shows its gift icon).
 import SBTConfig from "../models/SBTConfig.js";
-import { pickVoucherOffer, type VoucherOffer } from "@plumtrips/shared/voucher-templates/voucherOffer";
+import { pickVoucherOffer, pickEmailPromos, type VoucherOffer, type EmailPromo, type EmailPromoType } from "@plumtrips/shared/voucher-templates/voucherOffer";
 import logger from "../utils/logger.js";
 
 export const OFFER_IMAGE_TIMEOUT_MS = 3_000;
@@ -64,12 +66,12 @@ export async function fetchOfferImage(url: string): Promise<string | null> {
   }
 }
 
-export async function activeVoucherOffer(type: "hotel" | "flight"): Promise<VoucherOffer | null> {
+export async function activeVoucherOffer(type: "hotel" | "flight", now: Date = new Date()): Promise<VoucherOffer | null> {
   let picked: ReturnType<typeof pickVoucherOffer>;
   try {
     const doc = await SBTConfig.findOne({ key: "offers" }).lean();
     const value = (doc?.value ?? {}) as Record<string, unknown>;
-    picked = pickVoucherOffer(value[type]);
+    picked = pickVoucherOffer(value[type], now);
   } catch (err: any) {
     logger.warn("[voucher-render] offers unreadable; printing no offer strip", { type, error: err?.message });
     return null;
@@ -77,4 +79,20 @@ export async function activeVoucherOffer(type: "hotel" | "flight"): Promise<Vouc
   if (!picked) return null;
   const image = picked.imageUrl ? await fetchOfferImage(picked.imageUrl) : null;
   return { title: picked.title, description: picked.description, image };
+}
+
+/**
+ * The booking email's offers at `now` (booking emails P2): [slot 1, slot 2]
+ * from the same SBTConfig "offers" list (pickEmailPromos). Images stay remote
+ * https URLs in an email (nothing is fetched here). A read failure → no
+ * offers, never a failed send.
+ */
+export async function activeEmailPromos(type: EmailPromoType, now: Date = new Date()): Promise<[EmailPromo | null, EmailPromo | null]> {
+  try {
+    const doc = await SBTConfig.findOne({ key: "offers" }).lean();
+    return pickEmailPromos(doc?.value ?? {}, type, now);
+  } catch (err: any) {
+    logger.warn("[booking-emails] offers unreadable; sending without offers", { type, error: err?.message });
+    return [null, null];
+  }
 }

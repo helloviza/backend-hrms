@@ -225,12 +225,13 @@ function footer(lines: string[]) {
 </td></tr>`;
 }
 
-export const EMAIL_BASE_STYLE = `
+/** The shared reset + phone rules; `phoneMax` = the widest viewport that gets the phone layout. */
+export const emailBaseStyle = (phoneMax = 620) => `
   body,table,td,a{-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;}
   table,td{mso-table-lspace:0pt;mso-table-rspace:0pt;}
   img{-ms-interpolation-mode:bicubic;}
   a[x-apple-data-detectors]{color:inherit!important;text-decoration:none!important;}
-  @media screen and (max-width:620px){
+  @media screen and (max-width:${phoneMax}px){
     .container{width:100%!important;max-width:100%!important;}
     .px{padding-left:20px!important;padding-right:20px!important;}
     .stack{display:block!important;width:100%!important;max-width:100%!important;box-sizing:border-box;}
@@ -252,6 +253,7 @@ export const EMAIL_BASE_STYLE = `
     .foot-sky{float:none!important;margin:0 auto!important;}
   }
 `;
+export const EMAIL_BASE_STYLE = emailBaseStyle();
 
 export function renderBrandedEmail(m: BrandedEmail): string {
   return renderEmailShell(
@@ -273,8 +275,21 @@ ${footer(m.footer)}`,
  * and the booking ticket / voucher email (services/bookingEmails/template.ts)
  * are both built on it.
  */
-export function renderEmailShell(meta: { title: string; preheader: string; extraStyle?: string }, rows: string): string {
+/**
+ * The email document. Default: a fixed 600px card (every approval email).
+ * `width` + `fluid`: the card is width 100% up to `width` px, centred, and
+ * Outlook desktop (MSO) gets a fixed `width` px table; `phoneMax` moves the
+ * phone breakpoint of the shared rules.
+ */
+export function renderEmailShell(
+  meta: { title: string; preheader: string; extraStyle?: string; width?: number; fluid?: boolean; phoneMax?: number },
+  rows: string,
+): string {
   const m = meta;
+  const w = m.width ?? 600;
+  const card = m.fluid
+    ? `width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.card}" style="width:100%;max-width:${w}px;margin:0 auto;`
+    : `width="${w}" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.card}" style="width:${w}px;max-width:${w}px;`;
   return `<!doctype html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
@@ -287,14 +302,14 @@ export function renderEmailShell(meta: { title: string; preheader: string; extra
 <title>${e(m.title)}</title>
 <!--[if mso]><noscript><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml></noscript>
 <style>table,td,div,p,a,h1{font-family:Arial,sans-serif!important;}</style><![endif]-->
-<style>${EMAIL_BASE_STYLE}${m.extraStyle || ""}</style>
+<style>${m.phoneMax ? emailBaseStyle(m.phoneMax) : EMAIL_BASE_STYLE}${m.extraStyle || ""}</style>
 </head>
 <body style="margin:0;padding:0;width:100%;background:${C.page};" bgcolor="${C.page}">
 <div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:${C.page};opacity:0;">${e(m.preheader)}&nbsp;&#8199;&#65279;&nbsp;&#8199;&#65279;&nbsp;&#8199;&#65279;&nbsp;&#8199;&#65279;</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.page}" style="background:${C.page};">
 <tr><td align="center" style="padding:24px 8px;">
-<!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" align="center"><tr><td><![endif]-->
-<table role="presentation" class="container" width="600" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.card}" style="width:600px;max-width:600px;background:${C.card};border-radius:14px;overflow:hidden;border-collapse:separate;">
+<!--[if mso]><table role="presentation" width="${w}" cellpadding="0" cellspacing="0" border="0" align="center"><tr><td><![endif]-->
+<table role="presentation" class="container" ${card}background:${C.card};border-radius:14px;overflow:hidden;border-collapse:separate;">
 ${rows}
 </table>
 <!--[if mso]></td></tr></table><![endif]-->

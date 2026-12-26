@@ -83,23 +83,28 @@ export const SAMPLE_HOTEL_CTX: RenderContext = {
 };
 
 /**
- * Two DUMMY ads for the promo slots (P2 fills these from the offers store).
- * Images are existing hosted email assets; links go to example.com.
+ * Two DUMMY offers for the "Offers for you" slots (P2 fills these from
+ * /admin/sbt/offers). Images are existing hosted email assets; links go to
+ * example.com and carry one query parameter of their own (kept next to the UTM tags).
  */
 export const SAMPLE_PROMOS: [PromoSlot, PromoSlot] = [
   {
-    headline: "Sample ad: airport lounge access",
-    text: "Dummy promo for slot 1 — relax before your flight. Not a real offer.",
+    id: "sample-offer-1",
+    slot: 1,
+    headline: "Sample offer: visas made simple",
+    text: "Dummy offer for slot 1 — apply online, track every step. Not a real offer.",
     imageUrl: "https://plumbox.plumtrips.com/email-assets/inv-plane.jpg",
-    linkUrl: "https://example.com/promo/lounge?utm_source=booking-email&utm_medium=email&utm_campaign=sample-slot-1",
-    linkLabel: "See lounges",
+    linkUrl: "https://example.com/promo/visas?ref=booking",
+    linkLabel: "Know more",
   },
   {
-    headline: "Sample ad: travel eSIM for your trip",
-    text: "Dummy promo for slot 2 — data that works when you land. Not a real offer.",
+    id: "sample-offer-2",
+    slot: 2,
+    headline: "Sample offer: airport transfers",
+    text: "Dummy offer for slot 2 — a car waiting when you land. Not a real offer.",
     imageUrl: "https://plumbox.plumtrips.com/email-assets/inv-hero.jpg",
-    linkUrl: "https://example.com/promo/esim?utm_source=booking-email&utm_medium=email&utm_campaign=sample-slot-2",
-    linkLabel: "Get an eSIM",
+    linkUrl: "https://example.com/promo/transfers?ref=booking",
+    linkLabel: "Book a transfer",
   },
 ];
 

@@ -72,6 +72,8 @@ export interface IBookingEmailLog extends Document {
    * (services/bookingEmails/deskSend.ts). "" for automatic sends.
    */
   fingerprint: string;
+  /** The /admin/sbt/offers item ids the email showed (slot order); [] = no offers. */
+  offerIds: string[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -112,6 +114,7 @@ const BookingEmailLogSchema = new Schema<IBookingEmailLog>(
       name: { type: String, default: "System" },
     },
     fingerprint: { type: String, default: "" },
+    offerIds: { type: [String], default: [] },
   },
   { timestamps: true },
 );

@@ -3,7 +3,8 @@
 // The booking ticket / voucher email (docs/audits/booking-emails-plan.md
 // §7.2) — the owner-approved design (2026-12-26). One layout for flights,
 // hotels and other Manual Bookings, on the shared email shell
-// (services/emailLayout.ts renderEmailShell: 600px nested tables, inline
+// (services/emailLayout.ts renderEmailShell: a fluid card up to 800px — a
+// fixed 800px table in Outlook desktop — nested tables, inline
 // styles, no web fonts; every fact is live text, so it reads with images off).
 // Sections, in order:
 //
@@ -30,7 +31,8 @@
 //   7. flight info strip (check-in bag, cabin bag, web check-in, reach the
 //      airport) / hotel "Included in your stay" (meal plan, Wi-Fi when known,
 //      free cancellation deadline in IST)
-//   8. promo slots 1 + 2 side by side — nothing at all when empty
+//   8. "Offers for you" (P2, /admin/sbt/offers): two → side by side, one →
+//      one full-width card (image left, text right), none → nothing at all
 //   9. flights within India only (every airport in India): "Skip the queues
 //      with DigiYatra"
 //  10. flights: "Packing rules" — not allowed on the aircraft / hand baggage
@@ -154,7 +156,8 @@ export type HotelView = {
   email?: string;
 };
 
-export type PromoSlot = { headline: string; text?: string; imageUrl?: string; linkUrl?: string; linkLabel?: string };
+/** One offer card (P2): the offer's id (logged), its slot (1 | 2, UTM), text, https image and link. */
+export type PromoSlot = { id?: string; slot?: number; headline: string; text?: string; imageUrl?: string; linkUrl?: string; linkLabel?: string };
 
 type Common = {
   bookingRef: string;
@@ -848,7 +851,7 @@ function hero(view: BookingEmailView, heroUrl: string): string {
   const fade = "linear-gradient(90deg,rgba(0,0,0,.15) 0%,rgba(0,0,0,.7) 35%,#000 70%)";
   const photo = heroUrl
     ? `<tr><td bgcolor="${K.navy}" style="background:${K.navy};font-size:0;line-height:0;">
-    <img src="${e(heroUrl)}" width="600" alt="" class="hero-img" style="display:block;width:100%;max-width:600px;height:auto;border:0;-webkit-mask-image:${fade};mask-image:${fade};" />
+    <img src="${e(heroUrl)}" width="${EMAIL_WIDTH}" alt="" class="hero-img" style="display:block;width:100%;max-width:100%;height:auto;border:0;-webkit-mask-image:${fade};mask-image:${fade};" />
   </td></tr>`
     : "";
   return `${photo}
@@ -1051,40 +1054,100 @@ function extras(view: BookingEmailView): string {
 }
 
 /**
- * The promo image box: the same width and height in both slots, the picture
- * cropped to fill it, centred (object-fit), with explicit width / height
- * attributes so clients that ignore CSS still lay out two equal cards.
+ * The offer image boxes (P2), 16:9: two cards side by side get the wide box,
+ * one card gets the left-column box. Explicit width / height attributes (what
+ * Outlook lays out by), CSS width 100% + height auto + aspect-ratio 16:9 +
+ * object-fit cover where supported, so an off-ratio picture is cropped,
+ * centred, and both cards keep the same height. Recommended upload:
+ * 1280×720 px.
  */
-export const PROMO_IMAGE = { width: 264, height: 150 } as const;
+export const PROMO_IMAGE = { width: 362, height: 204 } as const;
+export const PROMO_IMAGE_SINGLE = { width: 320, height: 180 } as const;
 
-/** One promo card (P2); a slot with no headline renders nothing. */
-export function promoSlot(p: PromoSlot | null | undefined): string {
+/** The email kind's utm_campaign: flight_ticket / hotel_voucher / booking. */
+export function promoCampaign(kind: BookingEmailView["kind"]): string {
+  return kind === "flight" ? "flight_ticket" : kind === "hotel" ? "hotel_voucher" : "booking";
+}
+
+/**
+ * The offer link with UTM tags (utm_source=plumbox, utm_medium=email,
+ * utm_campaign=<email type>, utm_content=slot<n>); the link's own query
+ * parameters are kept. https only — anything else → "" (no link).
+ */
+export function promoLink(url: unknown, campaign: string, slot: number): string {
+  let u: URL;
+  try {
+    u = new URL(str(url));
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "https:") return "";
+  u.searchParams.set("utm_source", "plumbox");
+  u.searchParams.set("utm_medium", "email");
+  u.searchParams.set("utm_campaign", campaign);
+  u.searchParams.set("utm_content", `slot${slot}`);
+  return u.toString();
+}
+
+const PROMO_LIMITS = { headline: 60, text: 120, linkLabel: 24 } as const;
+
+/** One offer card; a slot with no headline renders nothing. `single` = the one full-width card (image left, text right). */
+export function promoSlot(p: PromoSlot | null | undefined, o: { campaign?: string; slot?: number; single?: boolean } = {}): string {
   if (!p || !str(p.headline)) return "";
-  const { width: w, height: h } = PROMO_IMAGE;
-  const img = httpsOnly(p.imageUrl)
-    ? `<img src="${e(p.imageUrl!)}" width="${w}" height="${h}" alt="${e(p.headline)}" style="display:block;width:100%;max-width:${w}px;height:${h}px;object-fit:cover;object-position:center;border:0;border-radius:10px 10px 0 0;" />`
+  const headline = str(p.headline).slice(0, PROMO_LIMITS.headline);
+  const body = str(p.text).slice(0, PROMO_LIMITS.text);
+  const slot = p.slot ?? o.slot ?? 1;
+  const href = promoLink(p.linkUrl, o.campaign ?? "booking", slot);
+  const { width: w, height: h } = o.single ? PROMO_IMAGE_SINGLE : PROMO_IMAGE;
+  const radius = o.single ? "10px 0 0 10px" : "9px 9px 0 0";
+  const pic = httpsOnly(p.imageUrl)
+    ? `<img src="${e(p.imageUrl!)}" width="${w}" height="${h}" alt="${e(headline)}" class="promo-img${o.single ? " promo-img1" : ""}" style="display:block;width:100%;max-width:${w}px;height:auto;aspect-ratio:16/9;object-fit:cover;object-position:center;border:0;border-radius:${radius};background:${K.soft};" />`
     : "";
-  const cta = /^https?:\/\//i.test(str(p.linkUrl))
-    ? `<div style="padding-top:8px;"><a href="${e(p.linkUrl!)}" style="${txt(13, 18, K.accent, "font-weight:bold;text-decoration:none;")}">${e(p.linkLabel || "Find out more")}&nbsp;&rarr;</a></div>`
+  const img = pic && href ? `<a href="${e(href)}" style="text-decoration:none;">${pic}</a>` : pic;
+  const cta = href
+    ? `<div style="padding-top:10px;"><a href="${e(href)}" style="${txt(13, 18, K.accent, "font-weight:bold;text-decoration:none;")}">${e((str(p.linkLabel) || "Know more").slice(0, PROMO_LIMITS.linkLabel))}&nbsp;&rarr;</a></div>`
     : "";
-  return `${T({ w: "100%", extra: `data-block="promo" height="100%" style="height:100%;border:1px solid ${K.line};border-radius:10px;border-collapse:separate;"` })}
-      ${img ? `<tr><td height="${h}" style="height:${h}px;line-height:0;font-size:0;overflow:hidden;border-radius:10px 10px 0 0;">${img}</td></tr>` : ""}
-      <tr><td valign="top" style="padding:12px 14px;">
-        <div style="${txt(14, 19, K.text, "font-weight:bold;")}">${e(p.headline)}</div>
-        ${str(p.text) ? `<div style="${txt(13, 18, K.muted, "padding-top:3px;")}">${e(p.text!)}</div>` : ""}
-        ${cta}
+  const text = `<div style="${txt(15, 20, K.text, "font-weight:bold;")}">${e(headline)}</div>
+        ${body ? `<div style="${txt(13, 19, K.muted, "padding-top:4px;")}">${e(body)}</div>` : ""}
+        ${cta}`;
+  const attrs = `data-block="promo" data-slot="${slot}"${p.id ? ` data-offer="${e(p.id)}"` : ""}`;
+  if (o.single) {
+    return `${T({ w: "100%", extra: `${attrs} bgcolor="${K.white}" style="background:${K.white};border:1px solid ${K.line};border-radius:10px;border-collapse:separate;"` })}<tr>
+      ${img ? `<td class="stack promo-pic" valign="top" width="${w}" style="width:${w}px;line-height:0;font-size:0;">${img}</td>` : ""}
+      <td class="stack promo-txt" valign="middle" style="padding:14px 18px;">
+        ${text}
+      </td>
+    </tr></table>`;
+  }
+  // A pair card: the border is on the cell around it (promos()), so both cards share the row's height.
+  return `${T({ w: "100%", extra: `${attrs} bgcolor="${K.white}" style="background:${K.white};"` })}
+      ${img ? `<tr><td style="line-height:0;font-size:0;">${img}</td></tr>` : ""}
+      <tr><td valign="top" style="padding:12px 14px 14px 14px;">
+        ${text}
       </td></tr>
     </table>`;
 }
 
-function promos(list: Array<PromoSlot | null | undefined> | undefined): string {
-  const cards = (list ?? []).slice(0, 2).map(promoSlot).filter(Boolean);
-  if (!cards.length) return "";
-  if (cards.length === 1) return row(cards[0]!);
-  return row(`${T({ w: "100%" })}<tr>
-      <td class="stack promo-c" valign="top" width="50%" height="100%" style="padding-right:8px;height:100%;">${cards[0]}</td>
-      <td class="stack promo-c" valign="top" width="50%" height="100%" style="padding-left:8px;height:100%;">${cards[1]}</td>
+/** The offers row: slot 1 then slot 2; two → side by side, one → full width, none → nothing at all. */
+function promos(list: Array<PromoSlot | null | undefined> | undefined, kind: BookingEmailView["kind"]): string {
+  const campaign = promoCampaign(kind);
+  const live = (list ?? []).slice(0, 2).map((p, i) => ({ p, slot: p?.slot ?? i + 1 })).filter((x) => x.p && str(x.p.headline));
+  if (!live.length) return "";
+  const heading = `<div style="${txt(11, 15, K.muted, "letter-spacing:.6px;text-transform:uppercase;padding-bottom:8px;")}">Offers for you</div>`;
+  if (live.length === 1) return row(heading + promoSlot(live[0]!.p, { campaign, slot: live[0]!.slot, single: true }));
+  const [a, b] = live.map((x) => promoSlot(x.p, { campaign, slot: x.slot }));
+  // Cells in one row share its height, so the bordered cells give two equal cards whatever their text.
+  const cell = (inner: string) => `<td class="stack promo-c" valign="top" width="48%" bgcolor="${K.white}" style="background:${K.white};border:1px solid ${K.line};border-radius:10px;">${inner}</td>`;
+  return row(`${heading}${T({ w: "100%", extra: 'style="border-collapse:separate;"' })}<tr>
+      ${cell(a!)}
+      <td class="promo-gap" width="4%" style="font-size:0;line-height:0;">&nbsp;</td>
+      ${cell(b!)}
     </tr></table>`);
+}
+
+/** The offer ids an email shows (BookingEmailLog.offerIds), slot order. */
+export function shownOfferIds(list: Array<PromoSlot | null | undefined> | undefined): string[] {
+  return (list ?? []).slice(0, 2).filter((p): p is PromoSlot => !!p && !!str(p.headline) && !!str(p.id)).map((p) => str(p.id));
 }
 
 const digits = (s: string) => s.replace(/[^\d]/g, "");
@@ -1320,14 +1383,24 @@ function finePrint(ctx: RenderContext, year: number): string {
 </td></tr>`;
 }
 
+/** The card: fluid, at most 800px wide (Outlook desktop: a fixed 800px table). */
+export const EMAIL_WIDTH = 800;
+/** Phones: at 599px and below cards stack; from 600px the desktop layout (5 packing icons a row, contacts side by side). */
+export const PHONE_MAX = 599;
+
 const EXTRA_STYLE = `
-  @media screen and (max-width:620px){
+  @media screen and (max-width:${PHONE_MAX}px){
     .hdr-tag{text-align:left!important;padding-top:10px!important;}
     .icon-cell{padding:12px 0 0 0!important;}
     .strip-c{border-left:0!important;padding:10px 18px 0 18px!important;}
     .btn-cell{padding:0 0 10px 0!important;}
     .btn{display:block!important;width:100%!important;}
-    .promo-c{padding:0 0 12px 0!important;}
+    .promo-c{margin:0 0 12px 0!important;}
+    .promo-gap{display:none!important;}
+    .promo-pic{width:100%!important;}
+    .promo-img{max-width:100%!important;}
+    .promo-img1{border-radius:10px 10px 0 0!important;}
+    .promo-txt{padding:12px 14px 14px 14px!important;}
     .route-code{font-size:22px!important;}
     .contact-c{padding:0 0 12px 0!important;height:auto!important;}
     .pk-grid{width:100%!important;}
@@ -1355,7 +1428,7 @@ export function renderBookingEmail(view: BookingEmailView, ctx: RenderContext): 
     documents(ctx.documents),
     buttons(view),
     extras(view),
-    promos(ctx.promos),
+    promos(ctx.promos, view.kind),
     view.kind === "flight" && isIndiaDomestic(view.legs) ? digiYatra(ctx.digiyatraLogoUrl ?? digiYatraLogoUrl()) : "",
     view.kind === "flight" ? packingRules() : "",
     view.kind === "flight" || view.kind === "hotel" ? importantInfo(view.kind) : "",
@@ -1367,7 +1440,7 @@ export function renderBookingEmail(view: BookingEmailView, ctx: RenderContext): 
     : view.kind === "hotel"
       ? `${view.hotel.name} · ${view.hotel.checkIn} · your voucher is attached`
       : `${view.title} · your booking documents are attached`;
-  const html = renderEmailShell({ title: subject, preheader, extraStyle: EXTRA_STYLE }, rows);
+  const html = renderEmailShell({ title: subject, preheader, extraStyle: EXTRA_STYLE, width: EMAIL_WIDTH, fluid: true, phoneMax: PHONE_MAX }, rows);
   return { subject, html, text: plainText(view, ctx) };
 }
 
@@ -1426,8 +1499,11 @@ export function plainText(view: BookingEmailView, ctx: RenderContext): string {
     L.push("Web check-in opens 48 h before departure · Reach the airport 2 h before (3 h international)");
   } else if (view.kind === "hotel") L.push(`Get directions: ${view.hotel.mapUrl}`);
   L.push("");
-  for (const p of (ctx.promos ?? []).slice(0, 2)) {
-    if (p && str(p.headline)) L.push(p.headline, ...(str(p.text) ? [p.text!] : []), ...(str(p.linkUrl) ? [p.linkUrl!] : []), "");
+  const promoList = (ctx.promos ?? []).slice(0, 2).map((p, i) => ({ p, slot: p?.slot ?? i + 1 })).filter((x) => x.p && str(x.p.headline));
+  if (promoList.length) L.push("OFFERS FOR YOU");
+  for (const { p, slot } of promoList) {
+    const link = promoLink(p!.linkUrl, promoCampaign(view.kind), slot);
+    L.push(str(p!.headline).slice(0, PROMO_LIMITS.headline), ...(str(p!.text) ? [str(p!.text).slice(0, PROMO_LIMITS.text)] : []), ...(link ? [link] : []), "");
   }
   if (view.kind === "flight") {
     if (isIndiaDomestic(view.legs)) {

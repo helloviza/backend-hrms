@@ -79,6 +79,7 @@ import CustomerWorkspace from "../../models/CustomerWorkspace.js";
 import User from "../../models/User.js";
 import EmailOutbox from "../../models/EmailOutbox.js";
 import BookingEmailLog from "../../models/BookingEmailLog.js";
+import SBTConfig from "../../models/SBTConfig.js";
 import { sendBookingEmail } from "./send.js";
 import { flightTicketHtmlForEmail, hotelVoucherHtmlForEmail, generatedPdfKey } from "./documents.js";
 import { setBookingEmailSettingsReader, setGlobalBookingEmailBccReader, type BookingEmailSettings } from "./settings.js";
@@ -175,7 +176,7 @@ beforeEach(async () => {
   renderMode.local = "ok";
   settings.clear();
   delete process.env.BOOKING_EMAIL_MAX_BYTES;
-  for (const M of [SBTBooking, SBTHotelBooking, ManualBooking, CustomerWorkspace, User, EmailOutbox, BookingEmailLog] as any[]) await M.collection.deleteMany({});
+  for (const M of [SBTBooking, SBTHotelBooking, ManualBooking, CustomerWorkspace, User, EmailOutbox, BookingEmailLog, SBTConfig] as any[]) await M.collection.deleteMany({});
   await CustomerWorkspace.collection.insertOne({ _id: WS, customerId: String(CUST), name: "Acme" });
   await User.collection.insertOne({ _id: BOOKER, email: "booker@acme.test", status: "ACTIVE" });
 });
@@ -528,5 +529,56 @@ describe("S6 — Manual Booking files", () => {
     expect(mails).toHaveLength(0);
     const log: any = await BookingEmailLog.findById(r.logId).lean();
     expect(log).toMatchObject({ status: "SKIPPED", skipReason: "ATTACHMENTS_TOO_LARGE" });
+  });
+});
+
+describe("P2 — email offers from /admin/sbt/offers", () => {
+  const offer = (o: Record<string, any>) => ({ enabled: true, active: true, title: "", description: "", ctaText: "", ctaUrl: "", bgColor: "", imageUrl: "", updatedAt: "2026-12-20T00:00:00Z", ...o });
+  const OFFERS = {
+    flight: [
+      // a pre-P2 PDF offer: no email fields
+      offer({ title: "PDF lounge offer", description: "Old style, PDF only" }),
+      offer({ id: "visas01", headline: "Helloviza visas", body: "Visas made simple", linkUrl: "https://helloviza.example/visa?src=mail", surfaces: ["email"], emailTypes: ["flight_ticket", "hotel_voucher"], slot: 1 }),
+      offer({ id: "mice001", headline: "MICE & group bookings", surfaces: ["email"], emailTypes: ["flight_ticket"], slot: 2, startsAt: "2026-12-27T00:00:00Z" }),
+    ],
+    hotel: [offer({ id: "transf1", headline: "Airport transfers", surfaces: ["email"], emailTypes: ["hotel_voucher"], slot: 2 })],
+  };
+
+  it("flight: slot 1 only (slot 2 not started) — full width; the log records the id; the PDF keeps the old offer, not the email one", async () => {
+    await SBTConfig.collection.insertOne({ key: "offers", value: OFFERS } as any);
+    const legs = await insertTrip();
+    const r = await sendBookingEmail({ kind: "SBT_FLIGHT", bookingId: String(legs[0]._id), trigger: "MANUAL", now: NOW });
+    expect(r.status).toBe("SENT");
+    const html = String(mails[0].html);
+    expect(html.split('data-block="promo"').length - 1).toBe(1);
+    expect(html).toContain('data-offer="visas01"');
+    expect(html).not.toContain("MICE");
+    expect(html).toContain("utm_campaign=flight_ticket");
+    expect(html).toContain("src=mail");
+    expect(String(mails[0].text)).toContain("OFFERS FOR YOU");
+    const log: any = await BookingEmailLog.findById(r.logId).lean();
+    expect(log.offerIds).toEqual(["visas01"]);
+    expect(renders[0].html).toContain("PDF lounge offer");
+    expect(renders[0].html).not.toContain("Helloviza visas");
+  });
+
+  it("flight once MICE has started: both slots; hotel: visas + transfers", async () => {
+    await SBTConfig.collection.insertOne({ key: "offers", value: OFFERS } as any);
+    const legs = await insertTrip();
+    const later = new Date("2026-12-27T06:00:00Z");
+    const r = await sendBookingEmail({ kind: "SBT_FLIGHT", bookingId: String(legs[0]._id), trigger: "MANUAL", now: later });
+    expect(((await BookingEmailLog.findById(r.logId).lean()) as any).offerIds).toEqual(["visas01", "mice001"]);
+    const h = hotel();
+    await SBTHotelBooking.collection.insertOne(h as any);
+    const rh = await sendBookingEmail({ kind: "SBT_HOTEL", bookingId: String(h._id), trigger: "MANUAL", now: NOW });
+    expect(((await BookingEmailLog.findById(rh.logId).lean()) as any).offerIds).toEqual(["visas01", "transf1"]);
+    expect(String(mails[1].html)).toContain("utm_campaign=hotel_voucher");
+  });
+
+  it("no offers saved: no offer row, offerIds empty", async () => {
+    const legs = await insertTrip();
+    const r = await sendBookingEmail({ kind: "SBT_FLIGHT", bookingId: String(legs[0]._id), trigger: "MANUAL", now: NOW });
+    expect(String(mails[0].html)).not.toContain('data-block="promo"');
+    expect(((await BookingEmailLog.findById(r.logId).lean()) as any).offerIds).toEqual([]);
   });
 });

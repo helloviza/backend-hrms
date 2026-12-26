@@ -8,6 +8,10 @@
 //                                    (placeholder details), no DigiYatra, no ads:
 //                                    the promo row is gone entirely
 //   hotel-voucher-email.html         both promo slots filled (dummy ads)
+//   flight-one-offer.html            DEL ⇄ CCU with ONE offer: the full-width
+//                                    card (image left, text right)
+//   hotel-voucher-no-ads.html        the hotel email with no offers
+// All are the 800px fluid layout (Outlook: a fixed 800px table).
 // PNG renders (desktop + 390 px phone) sit in png/ — scripts in
 // docs/samples/booking-emails/README.md.
 // This test renders the three, checks the slots render / collapse, and fails
@@ -19,7 +23,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flightEmailViewOf, hotelEmailViewOf, renderBookingEmail, PROMO_IMAGE } from "./template.js";
+import { flightEmailViewOf, hotelEmailViewOf, renderBookingEmail, PROMO_IMAGE, PROMO_IMAGE_SINGLE, promoLink } from "./template.js";
 import { ORIGIN, SAMPLE_ROUND_TRIP, SAMPLE_INTERNATIONAL, SAMPLE_AIRLINE_CONTACTS, SAMPLE_HOTEL, SAMPLE_CTX, SAMPLE_HOTEL_CTX, SAMPLE_PROMOS, SAMPLE_RM } from "./__fixtures__/samples.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -34,6 +38,10 @@ const samples = {
     renderBookingEmail(flightEmailViewOf([SAMPLE_INTERNATIONAL], ORIGIN), { ...flightCtx, sentTo: ["anaya@acme.test"], cc: [], documents: ["E-ticket-INT9KL.pdf"], promos: [] }).html,
   "hotel-voucher-email.html": () =>
     renderBookingEmail(hotelEmailViewOf(SAMPLE_HOTEL, ORIGIN), { ...SAMPLE_HOTEL_CTX, promos: SAMPLE_PROMOS }).html,
+  "flight-one-offer.html": () =>
+    renderBookingEmail(flightEmailViewOf([SAMPLE_ROUND_TRIP], ORIGIN), { ...flightCtx, documents: ["E-ticket-QWE7RT.pdf"], promos: [SAMPLE_PROMOS[0], null], relationshipManager: SAMPLE_RM }).html,
+  "hotel-voucher-no-ads.html": () =>
+    renderBookingEmail(hotelEmailViewOf(SAMPLE_HOTEL, ORIGIN), { ...SAMPLE_HOTEL_CTX, promos: [] }).html,
 } as const;
 
 const count = (html: string, needle: string) => html.split(needle).length - 1;
@@ -45,10 +53,11 @@ describe("docs/samples/booking-emails", () => {
       const html = samples[name]();
       expect(count(html, 'data-block="promo"'), name).toBe(2);
       expect(count(html, 'class="stack promo-c"'), name).toBe(2);
+      const campaign = name.startsWith("flight") ? "flight_ticket" : "hotel_voucher";
       for (const p of SAMPLE_PROMOS) {
         expect(html).toContain(`src="${p.imageUrl}"`);
         expect(html).toContain(p.headline);
-        expect(html).toContain(`href="${p.linkUrl!.replace(/&/g, "&amp;")}"`);
+        expect(html).toContain(`href="${promoLink(p.linkUrl, campaign, p.slot!).replace(/&/g, "&amp;")}"`);
       }
     }
   });
@@ -59,15 +68,27 @@ describe("docs/samples/booking-emails", () => {
       expect(imgs, name).toHaveLength(2);
       for (const tag of imgs) {
         expect(tag).toContain(`width="${PROMO_IMAGE.width}" height="${PROMO_IMAGE.height}"`);
-        expect(tag).toContain(`height:${PROMO_IMAGE.height}px;object-fit:cover;object-position:center;`);
+        expect(tag).toContain("height:auto;aspect-ratio:16/9;object-fit:cover;object-position:center;");
       }
     }
   });
 
+  it("one offer: a single full-width card, image left (16:9 box), text right", () => {
+    const html = samples["flight-one-offer.html"]();
+    expect(count(html, 'data-block="promo"')).toBe(1);
+    expect(html).not.toContain('class="stack promo-c"');
+    expect(html).toContain(`class="stack promo-pic" valign="top" width="${PROMO_IMAGE_SINGLE.width}"`);
+    expect(html).toContain(`width="${PROMO_IMAGE_SINGLE.width}" height="${PROMO_IMAGE_SINGLE.height}"`);
+    expect(html).toContain("Offers for you");
+  });
+
   it("no ads: no promo card and no empty promo row", () => {
-    const html = samples["flight-international.html"]();
-    expect(html).not.toContain('data-block="promo"');
-    expect(html).not.toContain("promo-c\"");
+    for (const name of ["flight-international.html", "hotel-voucher-no-ads.html"] as const) {
+      const html = samples[name]();
+      expect(html).not.toContain('data-block="promo"');
+      expect(html).not.toContain("promo-c\"");
+      expect(html).not.toContain("Offers for you");
+    }
   });
 
   it("the requested scenarios: two directions + no PNR on one, international without DigiYatra, hotel", () => {

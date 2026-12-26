@@ -41,7 +41,9 @@ import { documentsFor, checkManualDocuments, linkedSbtOf, generatedFilename, Boo
 import { assertDeskSendAllowed, deskFingerprint } from "./deskSend.js";
 import User from "../../models/User.js";
 import { MAX_RECIPIENTS, type ResolvedRecipients, type DroppedRecipient } from "./recipients.js";
-import { flightEmailViewOf, hotelEmailViewOf, manualEmailViewOf, renderBookingEmail, bookingEmailHeroUrl, type BookingEmailView, type PromoSlot } from "./template.js";
+import { flightEmailViewOf, hotelEmailViewOf, manualEmailViewOf, renderBookingEmail, bookingEmailHeroUrl, shownOfferIds, type BookingEmailView, type PromoSlot } from "./template.js";
+import { activeEmailPromos } from "../voucherOffers.js";
+import { emailPromoTypeOf, type EmailPromo } from "@plumtrips/shared/voucher-templates/voucherOffer";
 import { redactEmails } from "./log.js";
 import logger from "../../utils/logger.js";
 import { activeAirlineContacts } from "../../models/AirlineContact.js";
@@ -72,8 +74,8 @@ export type SendBookingEmailInput = {
   legIds?: string[];
   /** Who is sending; null / absent = the system. */
   actor?: { userId?: string; name?: string; email?: string } | null;
-  /** P2: promo slots; absent → none. */
-  promos?: PromoSlot[];
+  /** P2: the offer slots to show; absent → the offers live now (/admin/sbt/offers); [] → none. */
+  promos?: Array<PromoSlot | null>;
   now?: Date;
 };
 
@@ -132,6 +134,19 @@ async function claim(fields: AnyObj): Promise<AnyObj | null> {
     if (isDuplicateKey(err) && fields.trigger === "AUTO_CONFIRMED") return null;
     throw err;
   }
+}
+
+/** An email offer as a template slot. */
+export function promoSlotOf(p: EmailPromo | null): PromoSlot | null {
+  return p ? { id: p.id, slot: p.slot, headline: p.headline, text: p.body, imageUrl: p.imageUrl, linkUrl: p.linkUrl, linkLabel: p.ctaLabel } : null;
+}
+
+/** The slots to render: the caller's, else the offers live at `now` for this email (flights / hotels only). */
+export async function promosFor(view: BookingEmailView, given: Array<PromoSlot | null> | undefined, now: Date): Promise<Array<PromoSlot | null>> {
+  if (given) return given;
+  const type = emailPromoTypeOf(view.kind);
+  if (!type) return [];
+  return (await activeEmailPromos(type, now)).map(promoSlotOf);
 }
 
 async function settle(logId: unknown, set: AnyObj): Promise<void> {
@@ -277,6 +292,8 @@ export type BookingEmailPreview = {
   warnings: string[];
   isTest: boolean;
   isDemo: boolean;
+  /** The /admin/sbt/offers ids the email shows. */
+  offerIds: string[];
   /** The company's automatic-send switch (informational for a desk send). */
   autoEnabled: boolean;
   linked: { kind: LinkedSbt["kind"]; bookingId: string } | null;
@@ -287,13 +304,14 @@ export async function previewBookingEmail(input: SendBookingEmailInput): Promise
   const plan = await planBookingEmail(input);
   const view = viewOf(plan.kind, plan.booking, plan.legs);
   if (plan.test) view.isTest = true;
+  const promos = await promosFor(view, input.promos, input.now ?? new Date());
   const mail = renderBookingEmail(view, {
     sentTo: plan.to,
     cc: plan.cc,
     concierge: concierge(await getCompanySettings()),
     documents: documentNames(plan, input.attachmentIds, input.generate),
     heroUrl: bookingEmailHeroUrl(view.kind),
-    promos: input.promos,
+    promos,
     airlineContacts: view.kind === "flight" ? await activeAirlineContacts() : [],
     relationshipManager: await relationshipManagerOf(plan.resolved.customerId),
     now: input.now ?? new Date(),
@@ -308,6 +326,7 @@ export async function previewBookingEmail(input: SendBookingEmailInput): Promise
     warnings: plan.warnings,
     isTest: plan.test,
     isDemo: plan.demo,
+    offerIds: shownOfferIds(promos),
     autoEnabled: plan.resolved.settings.enabled,
     linked: plan.linked ? { kind: plan.linked.kind, bookingId: String(plan.linked.booking._id) } : null,
   };
@@ -380,18 +399,19 @@ export async function sendBookingEmail(input: SendBookingEmailInput): Promise<Se
   // The email.
   const view = viewOf(kind, booking, legs);
   if (test) view.isTest = true;
+  const promos = await promosFor(view, input.promos, now);
   const mail = renderBookingEmail(view, {
     sentTo: to,
     cc,
     concierge: concierge(await getCompanySettings()),
     documents: files.map((f) => f.filename),
     heroUrl: bookingEmailHeroUrl(view.kind),
-    promos: input.promos,
+    promos,
     airlineContacts: view.kind === "flight" ? await activeAirlineContacts() : [],
     relationshipManager: await relationshipManagerOf(resolved.customerId),
     now,
   });
-  await settle(logId, { subject: mail.subject, attachments });
+  await settle(logId, { subject: mail.subject, attachments, offerIds: shownOfferIds(promos) });
 
   try {
     const r = await enqueueEmail({

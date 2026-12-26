@@ -27,6 +27,8 @@ import { HOUSE_WORKSPACE_ID } from "../utils/bookingAccess.js";
 import { bontonMasterOn, bontonConfigured } from "../services/bonton/bontonSwitch.js";
 import { bontonWalletBalance, bontonTokenStatus } from "../services/bonton/bontonClient.js";
 import airlineContactsRouter from "./admin.airlineContacts.js";
+import { normaliseOffers, OfferConfigError } from "../services/offerConfig.js";
+import { renderOfferPreview } from "../services/bookingEmails/offerPreview.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 
@@ -53,8 +55,14 @@ router.get("/offers", async (_req: any, res: any) => {
 // PUT /api/admin/sbt/offers — upsert multi-offer config
 router.put("/offers", async (req: any, res: any) => {
   try {
-    const { flight, hotel } = req.body;
-    const value = { flight: Array.isArray(flight) ? flight : [], hotel: Array.isArray(hotel) ? hotel : [] };
+    const previous = (await SBTConfig.findOne({ key: "offers" }).lean())?.value as any;
+    let value;
+    try {
+      value = normaliseOffers(req.body ?? {}, previous, new Date());
+    } catch (err: any) {
+      if (err instanceof OfferConfigError) return res.status(400).json({ error: err.message, problems: err.problems });
+      throw err;
+    }
     const userId = req.user?._id ?? req.user?.id ?? req.user?.sub ?? "";
     const doc = await SBTConfig.findOneAndUpdate(
       { key: "offers" },
@@ -64,6 +72,31 @@ router.put("/offers", async (req: any, res: any) => {
     res.json({ ok: true, offers: doc.value });
   } catch (err: any) {
     console.error("[Admin SBT Offers PUT]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/admin/sbt/offers/email-preview { type: "flight" | "hotel", offers? }
+// The real booking email (sample booking, live company contact details, hero
+// and airline contacts) with the offers that would go out NOW: from the saved
+// list, or from `offers` (the page's unsaved edits) when given.
+router.post("/offers/email-preview", async (req: any, res: any) => {
+  try {
+    const type = req.body?.type === "hotel" ? "hotel" : "flight";
+    let draft: { flight: any[]; hotel: any[] } | null = null;
+    if (req.body?.offers) {
+      try {
+        // Against the saved list, so unchanged offers keep their updatedAt (what Save would store).
+        const saved = (await SBTConfig.findOne({ key: "offers" }).lean())?.value as any;
+        draft = normaliseOffers(req.body.offers, saved, new Date());
+      } catch (err: any) {
+        if (err instanceof OfferConfigError) return res.status(400).json({ error: err.message, problems: err.problems });
+        throw err;
+      }
+    }
+    res.json({ ok: true, ...(await renderOfferPreview(type, { draft, now: new Date() })) });
+  } catch (err: any) {
+    console.error("[Admin SBT Offers preview]", err.message);
     res.status(500).json({ error: err.message });
   }
 });
