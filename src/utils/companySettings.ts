@@ -7,6 +7,10 @@ export interface ResolvedCompanySettings {
   reportsFromEmail: string;
   reportsFromName: string;
   companyName: string;
+  /** CompanySettings.phone — the support line booking emails print ("" = none). */
+  supportPhone: string;
+  /** CompanySettings.whatsapp ("" = none). */
+  supportWhatsapp: string;
 }
 
 const DEFAULTS: ResolvedCompanySettings = {
@@ -16,6 +20,8 @@ const DEFAULTS: ResolvedCompanySettings = {
   reportsFromEmail: "",
   reportsFromName: "Plumtrips",
   companyName: "Plumtrips",
+  supportPhone: "",
+  supportWhatsapp: "",
 };
 
 let _cache: ResolvedCompanySettings | null = null;
@@ -35,6 +41,8 @@ export async function getCompanySettings(): Promise<ResolvedCompanySettings> {
     reportsFromEmail: doc?.reportsFromEmail || DEFAULTS.reportsFromEmail,
     reportsFromName: doc?.reportsFromName || DEFAULTS.reportsFromName,
     companyName: doc?.companyName || DEFAULTS.companyName,
+    supportPhone: String((doc as any)?.phone || "").trim(),
+    supportWhatsapp: String((doc as any)?.whatsapp || "").trim(),
   };
   _cacheTime = now;
   return _cache;

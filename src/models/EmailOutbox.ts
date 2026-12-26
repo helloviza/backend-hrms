@@ -28,6 +28,8 @@ const EmailOutboxSchema = new Schema(
     from: { type: String, default: "" },
     to: { type: [String], default: [] },
     cc: { type: [String], default: [] },
+    /** Blind copies (booking emails: the global ops BCC). Absent on older rows = none. */
+    bcc: { type: [String], default: [] },
     replyTo: { type: String, default: "" },
     subject: { type: String, required: true },
     html: { type: String, default: "" },
@@ -72,6 +74,17 @@ const EmailOutboxSchema = new Schema(
      */
     actorName: { type: String, default: "" },
     actorEmail: { type: String, default: "" },
+
+    /**
+     * The booking this email is about (booking ticket / voucher emails,
+     * services/bookingEmails): SBT_FLIGHT | SBT_HOTEL | MANUAL and the
+     * booking's id. Set = every try is also written to BookingEmailLog.
+     * "" / null on every other email.
+     */
+    subjectKind: { type: String, default: "" },
+    subjectId: { type: Schema.Types.ObjectId, default: null },
+    /** The BookingEmailLog row this send was claimed as (services/bookingEmails/send.ts); every try updates it. */
+    bookingEmailLogId: { type: Schema.Types.ObjectId, default: null },
   },
   { timestamps: true },
 );

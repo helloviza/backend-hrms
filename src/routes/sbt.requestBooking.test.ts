@@ -339,6 +339,54 @@ describe("an L2 / Workspace Leader books a request through checkout", () => {
   });
 });
 
+// Booking emails P1d: the old "Your flight has been booked" email to the
+// requester is retired only when the automatic ticket email covers this
+// booking (global switch on + the company on); otherwise it goes as before.
+describe("the old 'flight booked' email vs automatic booking emails", () => {
+  const flightBookedMails = async () => {
+    const { sendMail } = await import("../utils/mailer.js");
+    return (sendMail as any).mock.calls.map((c: any[]) => c[0]).filter((m: any) => m?.template === "sbt.flight.booked");
+  };
+  const setAuto = async (enabled: boolean, companyOn: boolean) => {
+    const { setBookingEmailSettingsReader } = await import("../services/bookingEmails/settings.js");
+    setBookingEmailSettingsReader(async (c) => (c === String(CUSTOMER) ? { enabled: companyOn } : null));
+    await col("companysettings").updateOne({}, { $set: { bookingEmailsAuto: { enabled, since: new Date(Date.now() - 60_000), offAt: null } } }, { upsert: true });
+  };
+  afterEach(async () => {
+    const { setBookingEmailSettingsReader } = await import("../services/bookingEmails/settings.js");
+    setBookingEmailSettingsReader(null);
+    await col("companysettings").deleteMany({});
+  });
+  const book = async () => {
+    const { sendMail } = await import("../utils/mailer.js");
+    (sendMail as any).mockClear();
+    await seedRequest("flight");
+    const r = await checkout(WL, await quote(WL, ["WORKSPACE_LEADER"]), "official", ["WORKSPACE_LEADER"]);
+    expect(r.body.status).toBe("TICKETED");
+    expect((await req()).status).toBe("BOOKED");
+  };
+
+  it("feature off: the old email still goes to the requester", async () => {
+    await setAuto(false, true);
+    await book();
+    const sent = await flightBookedMails();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].to).toBe("lata@test");
+  });
+
+  it("global on but the company off: the old email still goes", async () => {
+    await setAuto(true, false);
+    await book();
+    expect(await flightBookedMails()).toHaveLength(1);
+  });
+
+  it("global on + company on: NOT sent (the automatic ticket email replaces it); the request is still BOOKED", async () => {
+    await setAuto(true, true);
+    await book();
+    expect(await flightBookedMails()).toHaveLength(0);
+  });
+});
+
 describe("hotels", () => {
   const searchBody = { HotelCodes: ["H1"], CheckIn: "2026-11-10", CheckOut: "2026-11-12", Rooms: [{ Adults: 1, Children: 0 }], CountryCode: "IN" };
   const guests = [{ Title: "Ms", FirstName: "Lata", LastName: "Iyer", PaxType: 1, LeadPassenger: true, Phone: "9876543210", Email: "lata.iyer@example.com" }];

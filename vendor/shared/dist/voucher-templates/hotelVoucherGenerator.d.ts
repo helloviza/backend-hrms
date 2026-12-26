@@ -113,6 +113,13 @@ export interface HotelVoucherParams {
      * absent → nothing, and the voucher is byte-identical.
      */
     displayPrice?: VoucherPrice | null;
+    /**
+     * Print no price at all (booking ticket/voucher emails, plan
+     * docs/audits/booking-emails-plan.md): drops the displayPrice block and
+     * rewords any fixed-amount cancellation tier without its amount. Default
+     * false — every existing screen renders exactly as before.
+     */
+    hideFare?: boolean;
 }
 /**
  * One line of the voucher's "Cancellation Policy" section, exactly as the PDF
@@ -132,4 +139,13 @@ export interface CancellationLine {
  */
 export declare function cancellationPolicyLines(p: Pick<HotelVoucherParams, "cancelPolicies" | "checkOut" | "cancellationDeadline" | "source" | "refundable">): CancellationLine[] | null;
 export { HOTEL_NON_REFUNDABLE_TEXT, HOTEL_POLICY_UNSTATED_TEXT };
+/**
+ * hideFare: a fixed-amount tier ("INR 2,500 cancellation charge from …")
+ * prints as "Cancellation charge from …". Percentages are not amounts and
+ * stay. Customer-facing SBT bookings already carry percentages only
+ * (backend policiesWithoutAmounts); this is the template's own guarantee.
+ */
+export declare function withoutAmounts<T extends {
+    text: string;
+}>(lines: T[] | null, hideFare: boolean): T[] | null;
 export declare function generateHotelVoucherHTML(params: HotelVoucherParams): Promise<string>;

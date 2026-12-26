@@ -1,0 +1,40 @@
+PLUMTRIPS — Your Corporate Travel Partner
+Travel | Stay | Visa | MICE
+
+FLIGHT CONFIRMATION
+Your Flight is Confirmed!
+Hi Aarav, your e-ticket is attached to this email.
+
+Flight 1 of 2
+IndiGo · 6E 2131 (A320neo · Economy)
+DEL New Delhi · Wed, 20 Jan 2027 07:00
+→ BOM Mumbai · Wed, 20 Jan 2027 09:10
+2h 10m · Non-stop
+Booking ID: 90000001 · Airline PNR: ZXQ1AB
+Mr Aarav Kulkarni (Adult) · Seat 12A · Meal Veg Meal
+Ms Meera O'Neil <Kulkarni> (Adult) · Seat 12B
+
+Flight 2 of 2
+IndiGo · 6E 2132 (A321 · Economy)
+BOM Mumbai · Sun, 24 Jan 2027 23:30
+→ DEL New Delhi · Mon, 25 Jan 2027 01:40
+2h 10m · Non-stop
+Booking ID: 90000002 · Airline PNR: ZXQ2CD
+Mr Aarav Kulkarni (Adult)
+Ms Meera O'Neil <Kulkarni> (Adult)
+
+Your travel documents (attached):
+- E-ticket-ZXQ1AB.pdf
+
+View booking: https://hrms.plumtrips.com/sbt/flights/bookings
+Web check-in: https://www.goindigo.in/web-check-in.html?pnr=ZXQ1AB
+
+Check-in bag: 15 Kg · Cabin bag: 7 Kg
+Web check-in opens 48 h before departure · Reach the airport 2 h before (3 h international)
+
+PlumTrips Concierge
+Phone: +91 22 4000 0000
+Email: support@plumtrips.com
+WhatsApp: +91 90000 00000
+
+Sent to aarav@acme.test, booker@acme.test · CC: travel@acme.test

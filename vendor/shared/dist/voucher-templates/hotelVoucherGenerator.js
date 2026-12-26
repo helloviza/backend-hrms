@@ -221,6 +221,17 @@ export function cancellationPolicyLines(p) {
 // Refund wording lives with the refund rule (cancellationPolicy.ts); re-exported
 // here so existing imports keep working.
 export { HOTEL_NON_REFUNDABLE_TEXT, HOTEL_POLICY_UNSTATED_TEXT };
+/**
+ * hideFare: a fixed-amount tier ("INR 2,500 cancellation charge from …")
+ * prints as "Cancellation charge from …". Percentages are not amounts and
+ * stay. Customer-facing SBT bookings already carry percentages only
+ * (backend policiesWithoutAmounts); this is the template's own guarantee.
+ */
+export function withoutAmounts(lines, hideFare) {
+    if (!hideFare || !lines)
+        return lines;
+    return lines.map((l) => ({ ...l, text: l.text.replace(/^(?:[A-Z]{3}|₹|Rs\.?)\s?[\d,]+(?:\.\d+)?\s+cancellation charge/i, "Cancellation charge") }));
+}
 export async function generateHotelVoucherHTML(params) {
     // Defensive guard — protects against direct-URL bypass where a user could load
     // the voucher page before the booking has been reconciled with the hotel.
@@ -230,7 +241,9 @@ export async function generateHotelVoucherHTML(params) {
         throw new Error("Cannot generate voucher: booking has not been reconciled with hotel. " +
             "Please wait for confirmation to complete.");
     }
-    const { hotelName, hotelAddress, checkIn, checkOut, roomName, bookingId, confirmationNo, bookingRefNo, invoiceNumber, tboReferenceNo, roomDescription, rateConditions, amenities, guestFirstName, leadGuestName, allGuestNames, inclusions, cancelPolicies, displayVoucherStatus, totalFare, logoBodyBase64, offers, hotelPolicies, additionalConditions, supportEmail = "hello@plumtrips.com", showPrintButton = true, isDemo = false, source = "sbt", hotelPhone, stayFacts, specialRequests, cancellationDeadline, displayPrice, } = params;
+    const { hotelName, hotelAddress, checkIn, checkOut, roomName, bookingId, confirmationNo, bookingRefNo, invoiceNumber, tboReferenceNo, roomDescription, rateConditions, amenities, guestFirstName, leadGuestName, allGuestNames, inclusions, cancelPolicies, displayVoucherStatus, totalFare, logoBodyBase64, offers, hotelPolicies, additionalConditions, supportEmail = "hello@plumtrips.com", showPrintButton = true, isDemo = false, source = "sbt", hotelPhone, stayFacts, specialRequests, cancellationDeadline, hideFare = false, } = params;
+    // hideFare: no price block, whatever the caller passed.
+    const displayPrice = hideFare ? null : params.displayPrice;
     const isExtracted = source === "extracted";
     // Times come only from data: the extracted voucher's own stay times, or the
     // TBO rate conditions SBT parses (parseHotelPolicies). No data → date only.
@@ -366,7 +379,7 @@ export async function generateHotelVoucherHTML(params) {
         : "";
     const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent((hotelName || "") + " " + (hotelAddress || ""))}`;
     const qrDataUrl = await generateQRDataUrl(mapsUrl);
-    const cancelLines = cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source, refundable: params.refundable });
+    const cancelLines = withoutAmounts(cancellationPolicyLines({ cancelPolicies, checkOut, cancellationDeadline, source, refundable: params.refundable }), hideFare);
     const cancelLineHtml = (l) => {
         const palette = TONE_PALETTE[l.tone];
         const icon = l.kind === "chip" ? `${chipIcon(l.tone)} ` : "";

@@ -115,6 +115,20 @@ export interface ISBTPayment extends Document {
    *  this for, validated at checkout. Copied onto every SBT booking it pays for;
    *  services/sbtManualLink.ts clientFor uses it for HOUSE bookings. */
   bookedForCustomerId?: Schema.Types.ObjectId;
+  /**
+   * The automatic ticket / voucher email for this checkout (jobs/booking-email-sweep.ts).
+   * claimedAt is written once, atomically, before the send — a claimed row is
+   * never picked again (a failed send is resent from the desk, not retried).
+   * nextCheckAt: not ready yet (hotel not reconciled, hold not vouchered).
+   */
+  ticketEmail?: {
+    claimedAt?: Date;
+    nextCheckAt?: Date;
+    status?: string;
+    reason?: string;
+    logId?: string;
+    doneAt?: Date;
+  };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -169,6 +183,7 @@ const SBTPaymentSchema = new Schema<ISBTPayment>(
     walletMode: { type: String, enum: ["PREPAID", "POSTPAID", null], default: undefined },
     billTo: { type: BillToSchema, default: undefined },
     bookedForCustomerId: { type: Schema.Types.ObjectId, ref: "Customer", default: undefined },
+    ticketEmail: { type: Schema.Types.Mixed, default: undefined },
   },
   { timestamps: true },
 );
@@ -187,5 +202,7 @@ SBTPaymentSchema.index({ tboBookingId: 1, userId: 1 });
 // The checkout sweep (jobs/sbt-checkout-sweep.ts).
 SBTPaymentSchema.index({ status: 1, paidAt: 1 });
 SBTPaymentSchema.index({ status: 1, claimedAt: 1 });
+// The automatic booking email sweep (jobs/booking-email-sweep.ts): TICKETED, oldest first.
+SBTPaymentSchema.index({ status: 1, completedAt: 1 });
 
 export default model<ISBTPayment>("SBTPayment", SBTPaymentSchema);

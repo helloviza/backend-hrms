@@ -3,9 +3,18 @@ import express from "express";
 import multer from "multer";
 import { PutObjectCommand } from "@aws-sdk/client-s3";
 import { requireAuth } from "../middleware/auth.js";
-import { requirePlatformAdmin } from "../middleware/requirePlatformAdmin.js";
+import { requirePlatformAdmin, isPlatformStaff } from "../middleware/requirePlatformAdmin.js";
 import { requirePermission } from "../middleware/requirePermission.js";
-import CompanySettings, { getCompanySettings, validateGstProfiles, validateD2CSellerGstin } from "../models/CompanySettings.js";
+import { readBookingEmailsAuto, toggledBookingEmailsAuto, bookingEmailsAutoOf, bookingEmailsKilled } from "../services/bookingEmails/autoSwitch.js";
+import { actorName } from "../services/actorNames.js";
+import CompanySettings, {
+  getCompanySettings,
+  validateGstProfiles,
+  validateD2CSellerGstin,
+  cleanWhatsapp,
+  MAX_BOOKING_EMAIL_BCC,
+} from "../models/CompanySettings.js";
+import { cleanEmailList } from "../utils/emailList.js";
 import Counter from "../models/Counter.js";
 import { invalidateCompanySettingsCache } from "../utils/companySettings.js";
 import { validateSacCodes, sacCodesSetEntries } from "../utils/sacCodes.js";
@@ -20,11 +29,25 @@ const router = express.Router();
 router.use(requireAuth);
 router.use(requirePlatformAdmin); // Plumtrips staff only — see docs/audits/admin-gates-classification.md
 
+/**
+ * The settings as this caller may see them. bookingEmailBcc (the ops copy of
+ * every ticket / voucher email) is Plumtrips-internal: only a HOUSE caller
+ * gets it. The router is already requirePlatformAdmin, so today this never
+ * strips anything — it keeps the BCC hidden if that gate ever widens.
+ */
+function viewFor(req: any, settings: any) {
+  const out = typeof settings?.toJSON === "function" ? settings.toJSON() : { ...(settings || {}) };
+  out.bookingEmailsAuto = { ...bookingEmailsAutoOf(out.bookingEmailsAuto), killed: bookingEmailsKilled() };
+  if (!isPlatformStaff(req)) delete out.bookingEmailBcc;
+  else if (!Array.isArray(out.bookingEmailBcc)) out.bookingEmailBcc = [];
+  return out;
+}
+
 // GET /api/admin/company-settings
-router.get("/", requirePermission("companySettings", "READ"), async (_req: any, res: any) => {
+router.get("/", requirePermission("companySettings", "READ"), async (req: any, res: any) => {
   try {
     const settings = await getCompanySettings();
-    res.json({ ok: true, settings });
+    res.json({ ok: true, settings: viewFor(req, settings) });
   } catch (err: any) {
     console.error("[CompanySettings GET]", err.message);
     res.status(500).json({ error: err.message });
@@ -34,7 +57,8 @@ router.get("/", requirePermission("companySettings", "READ"), async (_req: any, 
 // PUT /api/admin/company-settings
 router.put("/", requirePermission("companySettings", "WRITE"), async (req: any, res: any) => {
   try {
-    const { _id, __v, createdAt, updatedAt, ...body } = req.body;
+    // The automatic booking email switch has its own route (below): never through this save.
+    const { _id, __v, createdAt, updatedAt, bookingEmailsAuto: _auto, ...body } = req.body;
 
     if (body.gstProfiles !== undefined) {
       const validationError = validateGstProfiles(body.gstProfiles);
@@ -72,6 +96,20 @@ router.put("/", requirePermission("companySettings", "WRITE"), async (req: any, 
         return res.status(400).json({ error: d2cError });
       }
       body.d2cSellerGstin = String(body.d2cSellerGstin || "").toUpperCase().trim();
+    }
+
+    // Booking emails (plan §7.1-B): the ops BCC (≤ 3 valid addresses, cleaned)
+    // and the desk's WhatsApp number shown in the emails' footer. A bad value
+    // refuses the whole save — nothing is dropped silently.
+    if (body.bookingEmailBcc !== undefined) {
+      const r = cleanEmailList(body.bookingEmailBcc, MAX_BOOKING_EMAIL_BCC, "Booking email BCC");
+      if (!r.ok) return res.status(400).json({ error: r.error });
+      body.bookingEmailBcc = r.emails;
+    }
+    if (body.whatsapp !== undefined) {
+      const r = cleanWhatsapp(body.whatsapp);
+      if (!r.ok) return res.status(400).json({ error: r.error });
+      body.whatsapp = r.value;
     }
 
     // SAC codes (utils/sacCodes.ts): keys must be known service types, values
@@ -163,7 +201,7 @@ router.put("/", requirePermission("companySettings", "WRITE"), async (req: any, 
       );
     }
 
-    res.json({ ok: true, settings });
+    res.json({ ok: true, settings: viewFor(req, settings) });
   } catch (err: any) {
     console.error("[CompanySettings PUT]", err.message);
     res.status(500).json({ error: err.message });
@@ -171,6 +209,33 @@ router.put("/", requirePermission("companySettings", "WRITE"), async (req: any, 
 });
 
 // POST /api/admin/company-settings/logo
+// PUT /api/admin/company-settings/booking-emails-auto { enabled }
+// The global automatic ticket / voucher email switch (services/bookingEmails/autoSwitch.ts).
+// ON sets "since" to now unless since is newer than the last OFF; OFF keeps since.
+router.put("/booking-emails-auto", requirePermission("companySettings", "WRITE"), async (req: any, res: any) => {
+  try {
+    const enabled = req.body?.enabled;
+    if (typeof enabled !== "boolean") return res.status(400).json({ error: "enabled must be true or false" });
+    const current = await readBookingEmailsAuto();
+    const u = req.user || {};
+    const by = {
+      userId: String(u._id || u.id || u.sub || ""),
+      name: (await actorName(u).catch(() => "")) || String(u.email || "Staff"),
+      email: String(u.email || "").toLowerCase(),
+    };
+    const next = toggledBookingEmailsAuto(current, enabled, by, new Date());
+    if (next) {
+      await CompanySettings.findOneAndUpdate({}, { $set: { bookingEmailsAuto: next } }, { upsert: true, runValidators: false });
+      invalidateCompanySettingsCache();
+      console.info(`[booking-emails] automatic emails switched ${enabled ? "ON" : "OFF"} by ${by.email} (since ${next.since?.toISOString() ?? "—"})`);
+    }
+    res.json({ ok: true, changed: !!next, bookingEmailsAuto: next ?? current, killed: bookingEmailsKilled() });
+  } catch (err: any) {
+    console.error("[CompanySettings booking-emails-auto]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.post("/logo", requirePermission("companySettings", "WRITE"), upload.single("logo"), async (req: any, res: any) => {
   try {
     if (!req.file) return res.status(400).json({ error: "No file uploaded" });

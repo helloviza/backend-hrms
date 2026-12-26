@@ -14,6 +14,7 @@ vi.mock("../middleware/requirePlatformAdmin.js", () => ({
     req.headers["x-test-platform-admin"] === "1"
       ? next()
       : res.status(403).json({ error: "Platform admin only" }),
+  isPlatformStaff: (req: any) => req.headers["x-test-platform-admin"] === "1",
 }));
 vi.mock("../middleware/requirePermission.js", () => ({
   requirePermission: () => (_req: any, _res: any, next: any) => next(),

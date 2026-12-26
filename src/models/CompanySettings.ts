@@ -77,6 +77,25 @@ export interface ICompanySettings extends Document {
   reportsFromName: string;
   // Notification email routing
   supportEmail?: string;
+  /** The desk's WhatsApp number (booking emails' concierge footer, plan §7.2); "" = not shown. */
+  whatsapp?: string;
+  /**
+   * Ops copy of every ticket / voucher email (plan §7.1-B): ≤ 3 addresses,
+   * BCC only. Plumtrips-internal — never sent to a non-HOUSE caller.
+   */
+  bookingEmailBcc: string[];
+  /**
+   * Automatic ticket / voucher emails, all companies (jobs/booking-email-sweep.ts;
+   * services/bookingEmails/autoSwitch.ts). Only checkouts completed at or after
+   * `since` are emailed; each company must also be on in its own settings.
+   */
+  bookingEmailsAuto?: {
+    enabled: boolean;
+    since: Date | null;
+    offAt: Date | null;
+    changedBy: { userId: string; name: string; email: string } | null;
+    changedAt: Date | null;
+  };
   opsEmail?: string;
   accountManagerEmail?: string;
   // Invoice Numbering
@@ -157,6 +176,15 @@ const CompanySettingsSchema = new Schema<ICompanySettings>(
     reportsFromEmail:    { type: String, default: "" },
     reportsFromName:     { type: String, default: "Plumtrips Reports" },
     supportEmail:        { type: String, default: "hello@plumtrips.com", trim: true },
+    whatsapp:            { type: String, default: "", trim: true },
+    bookingEmailBcc:     { type: [String], default: () => [] },
+    bookingEmailsAuto: {
+      enabled:   { type: Boolean, default: false },
+      since:     { type: Date, default: null },
+      offAt:     { type: Date, default: null },
+      changedBy: { type: Schema.Types.Mixed, default: null },
+      changedAt: { type: Date, default: null },
+    },
     opsEmail:            { type: String, default: "neelb@plumtrips.com", trim: true },
     accountManagerEmail: { type: String, default: "", trim: true },
     invoiceStartNumber:  { type: Number, default: 1 },
@@ -276,6 +304,28 @@ export function validateD2CSellerGstin(
     return `d2cSellerGstin "${d2cSellerGstin}" does not match any active company GST registration`;
   }
   return null;
+}
+
+export const MAX_BOOKING_EMAIL_BCC = 3;
+
+/**
+ * The desk's WhatsApp number as written: "" (not shown) or digits with an
+ * optional leading +, spaces / dashes / brackets allowed, 8-15 digits in all.
+ * Returns the trimmed value, or an error.
+ */
+export function cleanWhatsapp(v: unknown): { ok: boolean; value: string; error?: string } {
+  if (v == null) return { ok: true, value: "" };
+  if (typeof v !== "string") return { ok: false, value: "", error: "WhatsApp number must be text" };
+  const value = v.trim().replace(/\s+/g, " ");
+  if (!value) return { ok: true, value: "" };
+  if (!/^\+?[0-9 ()-]+$/.test(value)) {
+    return { ok: false, value: "", error: `WhatsApp number "${value}" may contain only digits, spaces, dashes, brackets and a leading +` };
+  }
+  const digits = value.replace(/\D/g, "").length;
+  if (digits < 8 || digits > 15) {
+    return { ok: false, value: "", error: `WhatsApp number "${value}" must have 8 to 15 digits (got ${digits})` };
+  }
+  return { ok: true, value };
 }
 
 CompanySettingsSchema.pre("validate", function (next) {

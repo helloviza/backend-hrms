@@ -5,6 +5,7 @@ import {
   GetObjectCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  HeadObjectCommand,
   ListObjectVersionsCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -152,6 +153,23 @@ export async function getObjectBuffer(key: string): Promise<Buffer> {
   );
   const bytes = await (res.Body as any).transformToByteArray();
   return Buffer.from(bytes);
+}
+
+/** An S3 object's size in bytes (HeadObject) — the booking-email attachment guard. */
+export async function headObjectSize(key: string): Promise<number> {
+  const res = await s3.send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: key }));
+  return Number(res.ContentLength || 0);
+}
+
+/**
+ * Write bytes at an EXACT key (no random suffix) — booking-email PDFs live at
+ * booking-emails/<kind>/<bookingId>/<sendId>.pdf so a send's file is findable
+ * from its log row.
+ */
+export async function putObjectAtKey(opts: { key: string; buffer: Buffer; mime: string }): Promise<{ bucket: string; key: string }> {
+  const bucket = env.S3_BUCKET;
+  await s3.send(new PutObjectCommand({ Bucket: bucket, Key: opts.key, Body: opts.buffer, ContentType: opts.mime }));
+  return { bucket, key: opts.key };
 }
 
 /**

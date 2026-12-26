@@ -6,6 +6,20 @@ import XLSX from "xlsx";
 import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { requireAuth } from "../middleware/auth.js";
 import { requirePermission } from "../middleware/requirePermission.js";
+import { sendBookingEmail, previewBookingEmail } from "../services/bookingEmails/send.js";
+import {
+  deskActorOf,
+  sendResultResponse,
+  sendErrorResponse,
+  bookingEmailLogView,
+  requestDocumentsNote,
+  emailsSwitchedOff,
+  istStamp,
+  EMAILS_OFF_MESSAGE,
+} from "../services/bookingEmails/deskSend.js";
+import { MAX_RECIPIENTS } from "../services/bookingEmails/recipients.js";
+import { bookingEmailMaxBytes } from "../services/emailOutbox.js";
+import { WEBSITE_FORM as ENQUIRY_WEBSITE_FORM } from "../services/manualBookingEnquirySummary.js";
 import { triggerTaskAutomation } from "../services/taskAutomation.js";
 import ManualBooking, {
   ATTACHMENT_REQUIRED_TYPES,
@@ -14,6 +28,7 @@ import ManualBooking, {
   isNewModelLineItems,
   MANUAL_BOOKING_TYPES,
   ALL_SUB_STATUSES,
+  CUSTOMER_DOCUMENT_TYPES,
 } from "../models/ManualBooking.js";
 import { lockedPricingChanges, PRICE_LOCKED_CODE, PriceLockedError } from "../utils/sbtLinkLock.js";
 import { findSbtPnrMatches, duplicateResponse, SBT_PNR_DUPLICATE } from "../services/sbtPnrGuard.js";
@@ -3084,6 +3099,138 @@ router.post(
     } catch (err: any) {
       console.error("[ManualBookings ATTACHMENTS upload]", err.message);
       res.status(500).json({ error: err.message });
+    }
+  },
+);
+
+// ─── Send ticket / voucher email (docs/audits/booking-emails-plan.md §7.4) ──
+// manualBookings WRITE + canAccessBooking WRITE; never an enquiry. The desk
+// picks TO / CC (pre-filled from the company's settings) and the customer
+// files; BCC is the global list, never shown or editable. Rate-limited.
+
+/** The booking a ticket email is for, or the HTTP refusal (null = answered). */
+async function ticketEmailBooking(req: any, res: any): Promise<any | null> {
+  if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) {
+    res.status(404).json({ error: "Booking not found" });
+    return null;
+  }
+  const booking: any = await ManualBooking.findById(req.params.id).lean();
+  if (!booking) {
+    res.status(404).json({ error: "Booking not found" });
+    return null;
+  }
+  if (!canAccessBooking(await bookingAccessContextFromReq(req), booking, "WRITE")) {
+    res.status(403).json({ success: false, message: "Not found" });
+    return null;
+  }
+  const channel = String(booking?.metadata?.channel || "");
+  if (channel === ADMIN_ENQUIRY_CHANNEL || channel === ENQUIRY_WEBSITE_FORM) {
+    res.status(409).json({ ok: false, code: "ENQUIRY", error: "An enquiry has no ticket or voucher to email." });
+    return null;
+  }
+  return booking;
+}
+
+const strList = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.map((x) => String(x ?? "")) : undefined);
+
+// GET /api/admin/manual-bookings/:id/ticket-email/preview
+router.get(
+  "/:id/ticket-email/preview",
+  requirePermission("manualBookings", "WRITE"),
+  async (req: any, res: any) => {
+    try {
+      const booking = await ticketEmailBooking(req, res);
+      if (!booking) return;
+      const files = (booking.attachments || []).filter((a: any) => CUSTOMER_DOCUMENT_TYPES.has(String(a?.type)));
+      const actor = await deskActorOf(req);
+      const ids = strList(req.query.attachmentIds) ?? (typeof req.query.attachmentIds === "string" && req.query.attachmentIds
+        ? String(req.query.attachmentIds).split(",")
+        : files.map((a: any) => String(a._id)));
+      const generate = String(req.query.generate || "") === "1" || String(req.query.generate || "") === "true";
+      // TO / CC as the desk has them now (the preview's "sent to" line follows the chips).
+      const listParam = (v: unknown) => (typeof v === "string" ? v.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
+      const to = listParam(req.query.to);
+      const cc = listParam(req.query.cc);
+      const typed = to !== undefined || cc !== undefined ? { to: to ?? [], cc: cc ?? [] } : {};
+      const p = await previewBookingEmail({ kind: "MANUAL", bookingId: booking._id, trigger: "MANUAL", attachmentIds: ids, generate, actor, ...typed });
+      const note = await requestDocumentsNote(booking);
+      const warnings = [...p.warnings];
+      if (emailsSwitchedOff()) warnings.unshift(EMAILS_OFF_MESSAGE);
+      res.json({
+        ok: true,
+        to: p.to,
+        cc: p.cc,
+        bccCount: p.bccCount,
+        dropped: p.dropped,
+        attachments: files.map((a: any) => ({ id: String(a._id), name: a.originalFilename, type: a.type, size: Number(a.size || 0) })),
+        canGenerate: !!p.linked,
+        generateKind: p.linked?.kind || null,
+        subject: p.subject,
+        html: p.html,
+        warnings,
+        isTest: p.isTest,
+        isDemo: p.isDemo,
+        emailsOff: emailsSwitchedOff(),
+        maxBytes: bookingEmailMaxBytes(),
+        maxRecipients: MAX_RECIPIENTS,
+        requestNote: note
+          ? { emailedAt: note.emailedAt, emailedAtText: istStamp(note.emailedAt), attachmentIds: note.attachmentIds }
+          : null,
+      });
+    } catch (err: any) {
+      sendErrorResponse(res, err, "MB ticket-email preview");
+    }
+  },
+);
+
+// POST /api/admin/manual-bookings/:id/ticket-email { to[], cc[], attachmentIds[], generate? }
+router.post(
+  "/:id/ticket-email",
+  requirePermission("manualBookings", "WRITE"),
+  async (req: any, res: any) => {
+    try {
+      const booking = await ticketEmailBooking(req, res);
+      if (!booking) return;
+      const body = req.body || {};
+      const r = await sendBookingEmail({
+        kind: "MANUAL",
+        bookingId: booking._id,
+        trigger: "MANUAL",
+        to: strList(body.to) ?? [],
+        cc: strList(body.cc) ?? [],
+        attachmentIds: strList(body.attachmentIds) ?? [],
+        generate: body.generate === true,
+        actor: await deskActorOf(req),
+      });
+      sendResultResponse(res, r);
+    } catch (err: any) {
+      sendErrorResponse(res, err, "MB ticket-email send");
+    }
+  },
+);
+
+// GET /api/admin/manual-bookings/:id/ticket-emails — this booking's email log
+router.get(
+  "/:id/ticket-emails",
+  requirePermission("manualBookings", "WRITE"),
+  async (req: any, res: any) => {
+    try {
+      const booking = await ticketEmailBooking(req, res);
+      if (!booking) return;
+      const subjects: Array<{ kind: "MANUAL" | "SBT_FLIGHT" | "SBT_HOTEL"; bookingId: unknown }> = [{ kind: "MANUAL", bookingId: booking._id }];
+      // A mirrored SBT booking's own emails (auto / resend) belong to this list too.
+      if (booking.sbtLink?.bookingId) {
+        subjects.push({ kind: booking.sbtLink.model === "SBTHotelBooking" ? "SBT_HOTEL" : "SBT_FLIGHT", bookingId: booking.sbtLink.bookingId });
+      }
+      res.json({
+        ok: true,
+        emailsOff: emailsSwitchedOff(),
+        canGenerate: !!booking.sbtLink?.bookingId,
+        customerDocuments: (booking.attachments || []).filter((a: any) => CUSTOMER_DOCUMENT_TYPES.has(String(a?.type))).length,
+        logs: await bookingEmailLogView(subjects, { staff: true }),
+      });
+    } catch (err: any) {
+      sendErrorResponse(res, err, "MB ticket-email log");
     }
   },
 );

@@ -104,13 +104,26 @@ export function orderLegs(docs: AnyObj[]): AnyObj[] {
   return [...docs].sort((a, b) => num(a?.legIndex) - num(b?.legIndex));
 }
 
-/** The e-ticket HTML for a trip (one booking, or every leg of a round trip / multi-city). */
-export async function sbtTicketHTML(docs: AnyObj[], opts: { offer?: VoucherOffer | null; now?: Date } = {}): Promise<string> {
+/** A leg with every fare field zeroed (hideFare): nothing to print even if a template reads one. */
+function withoutFare(t: TicketBooking): TicketBooking {
+  return { ...t, baseFare: 0, taxes: 0, extras: 0, totalFare: 0 };
+}
+
+/**
+ * The e-ticket HTML for a trip (one booking, or every leg of a round trip /
+ * multi-city). `hideFare`: no price anywhere (booking emails,
+ * docs/audits/booking-emails-plan.md); default false = the page as before.
+ */
+export async function sbtTicketHTML(
+  docs: AnyObj[],
+  opts: { offer?: VoucherOffer | null; now?: Date; hideFare?: boolean } = {},
+): Promise<string> {
   const legs = orderLegs(docs);
   if (!legs.length) throw new Error("No booking to ticket");
-  const [first, ...later] = legs.map(ticketBookingOf);
+  const tickets = legs.map(ticketBookingOf).map((t) => (opts.hideFare ? withoutFare(t) : t));
+  const [first, ...later] = tickets;
   return generateTicketRedesignHTML(first, later, {
-    displayPrice: tripDisplayPrice(legs),
+    displayPrice: opts.hideFare ? null : tripDisplayPrice(legs),
     offer: opts.offer ?? null,
     ...(opts.now ? { now: opts.now } : {}),
   });

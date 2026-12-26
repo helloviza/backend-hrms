@@ -1,4 +1,6 @@
 import express from "express";
+import { sbtResendHandler, sbtResendPreviewHandler } from "../services/bookingEmails/sbtResend.js";
+import { oldEmailRetired } from "../services/bookingEmails/autoSwitch.js";
 import mongoose from "mongoose";
 import { randomUUID } from "crypto";
 import { readFileSync } from "fs";
@@ -2314,7 +2316,10 @@ router.post("/bookings/save", requireAuth, requireSBT, requireFlightAccess, ...s
     // booking saved outside a checkout (staff direct route, demo) moves it here.
     if (linkedRequest && (payFacts || req.user?.isDemoUser === true)) {
       if (!fulfilCtx) await markRequestBooked(linkedRequest._id, req.workspaceObjectId, { bookingId: doc._id }, doc.toObject());
-      if (!fulfilCtx?.legIndex) {
+      // Retired when the automatic ticket email covers this booking (global switch
+      // on, company on for flights, not TEST / demo — services/bookingEmails/autoSwitch.ts):
+      // nobody gets two. Otherwise this email goes exactly as before.
+      if (!fulfilCtx?.legIndex && !(await oldEmailRetired("flight", doc.toObject()))) {
         try {
           const requester = await User.findById(linkedRequest.requesterId)
             .select("name email customerId").lean() as any;
@@ -2656,6 +2661,12 @@ router.get("/bookings/:id/ticket", requireSBT, async (req: any, res: any) => {
     res.status(500).json({ error: "Could not generate the e-ticket. Please try again." });
   }
 });
+
+// Email the e-ticket / voucher again (booking emails plan §7.5): RESEND to the
+// recipients in the company's settings, no free-text TO. The booker, the
+// company's Workspace Leader, or HOUSE desk staff (services/bookingEmails/sbtResend.ts).
+router.get("/bookings/:id/ticket-email", requireSBT, sbtResendPreviewHandler("SBT_FLIGHT"));
+router.post("/bookings/:id/ticket-email", requireSBT, sbtResendHandler("SBT_FLIGHT"));
 
 const CANCEL_AT_DESK = { error: "Please contact the Plumtrips travel desk to cancel this booking.", code: "TRAVEL_DESK" };
 

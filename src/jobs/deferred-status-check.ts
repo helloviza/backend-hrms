@@ -17,6 +17,7 @@ import { getBookingDetail } from "../services/tbo.hotel.service.js";
 import { parseTBODate } from "../lib/tbo-date.js";
 import logger from "../utils/logger.js";
 import { sendMail } from "../utils/mailer.js";
+import { oldEmailRetired } from "../services/bookingEmails/autoSwitch.js";
 
 const MAX_ATTEMPTS = 5;
 /** Uncertain Book outcomes: TBO is asked every few minutes this many times. */
@@ -321,11 +322,15 @@ export async function runDeferredStatusCheck(bookingDocId: string): Promise<void
     // ended in CONFIRMED state (we won't email about a booking TBO later cancels),
     // (c) no prior email send was recorded. Failure to send is logged but does
     // not unwind the reconciliation — operator can resend manually.
+    // Retired when the automatic voucher email covers this booking (global switch
+    // on, company on for hotels, not TEST / demo — services/bookingEmails/autoSwitch.ts):
+    // the requester gets the voucher email instead, never both.
     const finalStatus = update.status ?? claimed.status;
     if (
       finalStatus === "CONFIRMED" &&
       claimed.sbtRequestId &&
-      !(claimed as any).confirmationEmailSentAt
+      !(claimed as any).confirmationEmailSentAt &&
+      !(await oldEmailRetired("hotel", claimed.toObject ? claimed.toObject() : claimed))
     ) {
       try {
         await sendSbtRequestConfirmationEmail(claimed);

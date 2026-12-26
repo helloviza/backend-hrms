@@ -30,7 +30,7 @@ import { FONT, asset } from "./approvalEmails/layout.js";
 
 export { FONT as EMAIL_FONT };
 
-const C = {
+export const EMAIL_COLORS = {
   page: "#eef2f7",
   card: "#ffffff",
   navy: "#00477f",
@@ -44,6 +44,7 @@ const C = {
   coralRule: "#d06549", // the logo's coral, decorative only
   foot: "#eef3f9", // ice blue, a lighter step of the logo's map colour
 };
+const C = EMAIL_COLORS;
 
 /** Feature-tile icons (inv-f-<key>.png); the generator draws one per key. */
 export const FEATURE_ICON_KEYS = ["requests", "approvals", "bookings", "history", "inbox", "route", "invite", "rules", "profiles", "overview"] as const;
@@ -100,7 +101,7 @@ function img(file: string, w: number, h: number, alt: string, extra = "") {
 }
 
 /** Bulletproof button: VML for Outlook desktop, a padded link elsewhere. */
-function button(label: string, url: string, width = 260) {
+export function brandButton(label: string, url: string, width = 260) {
   const href = e(url);
   return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" class="btn-wrap"><tr><td>
 <!--[if mso]>
@@ -148,7 +149,7 @@ function intro(m: BrandedEmail) {
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
     <td valign="top" class="stack intro-l" width="314" style="width:314px;padding:0 0 0 0;">
       ${tag}${heading}${greeting}${paras}
-      <div style="padding:24px 0 0 0;">${button(m.button.label, m.button.url)}</div>
+      <div style="padding:24px 0 0 0;">${brandButton(m.button.label, m.button.url)}</div>
     </td>
     <td valign="top" align="right" class="stack hero-r" width="258" style="width:258px;padding:0;">
       ${img("inv-hero.jpg", 230, 235, "A suitcase and a sun hat by an airport window, a plane taking off outside", `margin-left:auto;font-family:${FONT};font-size:13px;line-height:18px;color:${C.muted};`)}
@@ -224,7 +225,7 @@ function footer(lines: string[]) {
 </td></tr>`;
 }
 
-const STYLE = `
+export const EMAIL_BASE_STYLE = `
   body,table,td,a{-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;}
   table,td{mso-table-lspace:0pt;mso-table-rspace:0pt;}
   img{-ms-interpolation-mode:bicubic;}
@@ -253,6 +254,27 @@ const STYLE = `
 `;
 
 export function renderBrandedEmail(m: BrandedEmail): string {
+  return renderEmailShell(
+    { title: m.title, preheader: m.preheader },
+    `${header()}
+${intro(m)}
+${m.strip?.length ? strip(m.strip) : ""}
+${m.features?.length ? features(m.features) : ""}
+${m.fallbackUrl ? fallback(m.fallbackUrl) : ""}
+<tr><td height="28" style="height:28px;font-size:0;line-height:0;">&nbsp;</td></tr>
+${footer(m.footer)}`,
+  );
+}
+
+/**
+ * The email document every branded email shares: doctype, head (Outlook
+ * fixes, the base + any extra media CSS), the hidden preheader, and the 600px
+ * card that `rows` (a run of <tr>…</tr>) fill. renderBrandedEmail (the invite)
+ * and the booking ticket / voucher email (services/bookingEmails/template.ts)
+ * are both built on it.
+ */
+export function renderEmailShell(meta: { title: string; preheader: string; extraStyle?: string }, rows: string): string {
+  const m = meta;
   return `<!doctype html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
@@ -265,7 +287,7 @@ export function renderBrandedEmail(m: BrandedEmail): string {
 <title>${e(m.title)}</title>
 <!--[if mso]><noscript><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml></noscript>
 <style>table,td,div,p,a,h1{font-family:Arial,sans-serif!important;}</style><![endif]-->
-<style>${STYLE}</style>
+<style>${EMAIL_BASE_STYLE}${m.extraStyle || ""}</style>
 </head>
 <body style="margin:0;padding:0;width:100%;background:${C.page};" bgcolor="${C.page}">
 <div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:${C.page};opacity:0;">${e(m.preheader)}&nbsp;&#8199;&#65279;&nbsp;&#8199;&#65279;&nbsp;&#8199;&#65279;&nbsp;&#8199;&#65279;</div>
@@ -273,13 +295,7 @@ export function renderBrandedEmail(m: BrandedEmail): string {
 <tr><td align="center" style="padding:24px 8px;">
 <!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" align="center"><tr><td><![endif]-->
 <table role="presentation" class="container" width="600" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.card}" style="width:600px;max-width:600px;background:${C.card};border-radius:14px;overflow:hidden;border-collapse:separate;">
-${header()}
-${intro(m)}
-${m.strip?.length ? strip(m.strip) : ""}
-${m.features?.length ? features(m.features) : ""}
-${m.fallbackUrl ? fallback(m.fallbackUrl) : ""}
-<tr><td height="28" style="height:28px;font-size:0;line-height:0;">&nbsp;</td></tr>
-${footer(m.footer)}
+${rows}
 </table>
 <!--[if mso]></td></tr></table><![endif]-->
 </td></tr>

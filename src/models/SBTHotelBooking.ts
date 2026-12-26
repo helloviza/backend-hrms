@@ -38,6 +38,8 @@ export interface ISBTHotelBooking extends Document {
     LastName: string;
     PaxType: number;
     LeadPassenger: boolean;
+    /** The guest's email as entered at booking (booking emails). Absent on bookings saved before 2026-12. */
+    Email?: string;
   }[];
   roomName: string;
   mealType: string;
@@ -214,6 +216,7 @@ const SBTHotelBookingSchema = new Schema(
         LastName: String,
         PaxType: Number,
         LeadPassenger: Boolean,
+        Email: { type: String, trim: true, lowercase: true },
       },
     ],
     roomName: { type: String, default: "" },

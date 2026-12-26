@@ -107,6 +107,7 @@ import businessServicesRouter from "./routes/businessServices.js";
 import vendorsRouter from "./routes/vendors.js";
 import customersRouter from "./routes/customers.js";
 import gstRegistrationsRouter from "./routes/gstRegistrations.js";
+import { staffBookingEmailSettingsRouter, workspaceBookingEmailSettingsRouter } from "./routes/bookingEmailSettings.js";
 import directCustomersRouter from "./routes/directCustomers.js";
 import adminBusinessMsaRouter from "./routes/admin.businessMsa.js";
 import vendorCustomerSelfRouter from "./routes/vendorCustomerSelf.js";
@@ -746,6 +747,8 @@ if (env.DEPLOYMENT_MODE === "plumbox") {
   app.use("/api/vendor-services", vendorServicesRouter);
   app.use("/api/business-services", businessServicesRouter);
   app.use("/api/vendors", vendorsRouter);
+  // Ticket / voucher email settings: /api/customers/:id/booking-email-settings (staff only).
+  app.use("/api/customers", staffBookingEmailSettingsRouter);
   // GST registrations first: /api/customers/:id/gst-registrations[/...] (R2).
   app.use("/api/customers", gstRegistrationsRouter);
   app.use("/api/customers", customersRouter);
@@ -957,6 +960,8 @@ app.use("/api/workspace/onboarding", onboardingRouter);
 app.use("/api/workspace/invites", inviteRouter);
 app.use("/api/workspace/branding", workspaceBrandingRouter);
 app.use("/api/workspace/travellers", travellerProfilesRouter);
+// Ticket / voucher email settings, read-only for a Workspace Leader (own company only).
+app.use("/api/workspace/booking-email-settings", workspaceBookingEmailSettingsRouter);
 
 // Travel Policy module (docs/audits/travel-policy-audit.md). Client entry:
 // the caller's own workspace (feature flag + leader/approver checked inside).
@@ -1564,6 +1569,11 @@ if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
         // Approval flows: reminders for undecided requests/proposals (every 15 min)
         const { startApprovalRemindersCron } = await import("./jobs/approval-reminders.js");
         startApprovalRemindersCron();
+
+        // Automatic ticket / voucher emails (booking emails P1d, every minute). No-op while the
+        // global switch (Company Settings) is off or BOOKING_EMAILS_KILL=1.
+        const { startBookingEmailSweepCron } = await import("./jobs/booking-email-sweep.js");
+        startBookingEmailSweepCron();
 
         // Approval-flow email outbox: retry failed sends, alert the desk on a permanent failure (every minute)
         const { startEmailOutboxWorker } = await import("./jobs/email-outbox-worker.js");

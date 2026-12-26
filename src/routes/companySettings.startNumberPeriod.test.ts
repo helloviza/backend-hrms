@@ -11,6 +11,7 @@ vi.mock("../middleware/auth.js", () => ({
 }));
 vi.mock("../middleware/requirePlatformAdmin.js", () => ({
   requirePlatformAdmin: (_req: any, _res: any, next: any) => next(),
+  isPlatformStaff: () => true,
 }));
 vi.mock("../middleware/requirePermission.js", () => ({
   requirePermission: () => (_req: any, _res: any, next: any) => next(),

@@ -1,4 +1,5 @@
 import express from "express";
+import { sbtResendHandler, sbtResendPreviewHandler } from "../services/bookingEmails/sbtResend.js";
 import mongoose from "mongoose";
 import { userNames, isRawId, TRAVEL_DESK_NAME, personName } from "../services/actorNames.js";
 import { randomUUID } from "crypto";
@@ -98,6 +99,7 @@ import {
   policiesWithoutAmounts,
   stripHotelCost,
 } from "../services/sbtQuote.js";
+import { guestsForSave } from "../services/bookingEmails/hotelGuests.js";
 import {
   registerFulfilHandlers,
   createCheckoutHandler,
@@ -3192,7 +3194,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
         existing.bookingId = b.bookingId || existing.bookingId;
         existing.confirmationNo = b.confirmationNo || existing.confirmationNo;
         existing.bookingRefNo = b.bookingRefNo || existing.bookingRefNo;
-        existing.guests = b.guests?.length ? b.guests : existing.guests;
+        existing.guests = b.guests?.length ? guestsForSave(b.guests) : existing.guests;
         existing.hotelCode = b.hotelCode || existing.hotelCode;
         existing.hotelName = b.hotelName || existing.hotelName;
         existing.roomName = b.roomName || existing.roomName;
@@ -3257,7 +3259,7 @@ router.post("/bookings/save", requireAuth, requireSBT, requireHotelAccess, ...sb
       checkIn: b.checkIn,
       checkOut: b.checkOut,
       rooms: b.rooms || 1,
-      guests: b.guests || [],
+      guests: guestsForSave(b.guests),
       roomName: b.roomName || "",
       mealType: b.mealType || "",
       totalFare: payFacts ? payFacts.amount : b.isHeld ? heldServerTotal : b.totalFare,
@@ -4177,6 +4179,12 @@ router.post("/bookings/:id/close", requireSBT, async (req: any, res: any) => {
 
 // ─── 10c. GET /bookings/:id/voucher-summary ──────────────────────────────────
 // Item 7: Voucher display page fetches this by MongoDB _id.
+
+// Email the e-ticket / voucher again (booking emails plan §7.5): RESEND to the
+// recipients in the company's settings, no free-text TO. The booker, the
+// company's Workspace Leader, or HOUSE desk staff (services/bookingEmails/sbtResend.ts).
+router.get("/bookings/:id/ticket-email", requireSBT, sbtResendPreviewHandler("SBT_HOTEL"));
+router.post("/bookings/:id/ticket-email", requireSBT, sbtResendHandler("SBT_HOTEL"));
 
 router.get("/bookings/:id/voucher-summary", requireAuth, async (req: any, res: any) => {
   try {

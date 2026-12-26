@@ -22,6 +22,7 @@ import { DESK_EMAIL } from "./actorNames.js";
 import { buildSendFailureAlertHtml } from "./approvalEmails/templates.js";
 import { customerSenderFor } from "./approvalWorkflow/sender.js";
 import { recordRequestEmail } from "./requestEmailLog.js";
+import { recordBookingEmail, redactEmails } from "./bookingEmails/log.js";
 
 type AnyObj = Record<string, any>;
 
@@ -31,6 +32,64 @@ async function s3Bytes(key: string): Promise<Buffer> {
   // One import for every attachment (they are fetched in parallel).
   const { getObjectBuffer } = await (s3Module ||= import("../utils/s3Upload.js"));
   return getObjectBuffer(key);
+}
+
+/** A file's size in S3 (HeadObject), for the booking-email size guard. */
+async function s3Size(key: string): Promise<number> {
+  const { headObjectSize } = await (s3Module ||= import("../utils/s3Upload.js"));
+  return headObjectSize(key);
+}
+
+/**
+ * Recipient domains and a count, never addresses (logs carry no PII):
+ * "a@x.com", "b@x.com" → { domains: ["x.com"], recipients: 2 }.
+ */
+export function recipientDomainsOf(...lists: unknown[]): { domains: string[]; recipients: number } {
+  const all = lists.flat(2).map((v) => String(v ?? "").trim()).filter(Boolean);
+  const domains = [...new Set(all.map((a) => (a.split("@")[1] || "").toLowerCase()).filter(Boolean))].sort();
+  return { domains, recipients: all.length };
+}
+
+const mb = (n: number) => String(Number((n / 1048576).toFixed(1)));
+/** "Attachments too large (12.3 MB of 10 MB)" — the message the desk sees. */
+export function attachmentsTooLargeMessage(bytes: number, max: number): string {
+  return `Attachments too large (${mb(bytes)} MB of ${mb(max)} MB)`;
+}
+
+/** Booking emails' attachment cap (BOOKING_EMAIL_MAX_BYTES, default 10 MB), read per call. */
+export function bookingEmailMaxBytes(): number {
+  const n = Number(process.env.BOOKING_EMAIL_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : 10 * 1024 * 1024;
+}
+
+/**
+ * enqueueEmail refused the message before anything was written or sent
+ * (code ATTACHMENTS_TOO_LARGE). The only error enqueueEmail throws.
+ */
+export class OutboxRefusedError extends Error {
+  status = 413;
+  constructor(public code: "ATTACHMENTS_TOO_LARGE", message: string, public detail: Record<string, unknown> = {}) {
+    super(message);
+  }
+}
+
+/** Total attachment bytes: a known `size`, an in-memory `content`, else S3 HeadObject / the file on disk. */
+export async function attachmentBytes(list: Array<MailAttachment & { s3Key?: string; size?: number }> | undefined): Promise<number> {
+  if (!list?.length) return 0;
+  const sizes = await Promise.all(
+    list.map(async (a) => {
+      if (typeof a.size === "number" && a.size >= 0) return a.size;
+      if (Buffer.isBuffer(a.content)) return a.content.length;
+      if (typeof a.content === "string") return Buffer.byteLength(a.content);
+      if (a.s3Key) return s3Size(a.s3Key);
+      if (a.path) {
+        const { stat } = await import("node:fs/promises");
+        return (await stat(a.path)).size;
+      }
+      return 0;
+    }),
+  );
+  return sizes.reduce((s, n) => s + n, 0);
 }
 
 /** Wait after try N fails (index 0 = after try 1). The array length + 1 is the try count. */
@@ -48,13 +107,19 @@ export type OutboxMessage = {
   from?: string;
   to: string[];
   cc?: string[];
+  /** Blind copies; never shown to the other recipients. */
+  bcc?: string[];
   replyTo?: string;
   subject: string;
   html: string;
   /** Plain-text alternative; set = the message goes out multipart (text + HTML). */
   text?: string;
-  /** `s3Key`: a file in S3 (booking documents), fetched on every try so retries re-read it. */
-  attachments?: Array<MailAttachment & { s3Key?: string }>;
+  /**
+   * `s3Key`: a file in S3 (booking documents), fetched on every try so retries
+   * re-read it. `size` (bytes, optional): saves a HeadObject in the booking
+   * size guard; not stored.
+   */
+  attachments?: Array<MailAttachment & { s3Key?: string; size?: number }>;
   requestId?: any;
   proposalId?: any;
   caseCode?: string;
@@ -67,6 +132,15 @@ export type OutboxMessage = {
   /** Who caused it (approval workflow sender mode ACTOR); never staff. */
   actorName?: string;
   actorEmail?: string;
+  /**
+   * A booking ticket / voucher email (services/bookingEmails): its booking.
+   * Set = attachments are size-checked first (OutboxRefusedError) and every
+   * try is written to BookingEmailLog.
+   */
+  subjectKind?: "SBT_FLIGHT" | "SBT_HOTEL" | "MANUAL";
+  subjectId?: any;
+  /** The BookingEmailLog row (pre-created by sendBookingEmail) that every try updates. */
+  bookingEmailLogId?: any;
 };
 
 export type OutboxResult = { ok: boolean; id: string; status: "SENT" | "PENDING" | "FAILED"; error?: string };
@@ -115,7 +189,15 @@ function fromHeaderSafe(kind: any, from?: string): string {
 }
 
 /** What a try went out with: the From header and reply-to (for services/requestEmailLog.ts). */
-type Sent = { ok: boolean; error: string; terminal?: boolean; fromHeader?: string; replyTo?: string };
+type Sent = {
+  ok: boolean;
+  error: string;
+  terminal?: boolean;
+  fromHeader?: string;
+  replyTo?: string;
+  /** The mailer did not send (DISABLE_EMAILS / no SMTP outside production) but said ok. */
+  skipped?: boolean;
+};
 
 async function trySend(row: AnyObj): Promise<Sent> {
   let fromHeader = "";
@@ -144,6 +226,7 @@ async function trySend(row: AnyObj): Promise<Sent> {
       from: route.from || row.from || undefined,
       to: to.length === 1 ? to[0] : to,
       cc: row.cc?.length ? row.cc : undefined,
+      bcc: row.bcc?.length ? row.bcc : undefined,
       replyTo: replyTo || undefined,
       subject: row.subject,
       html: row.html,
@@ -153,7 +236,7 @@ async function trySend(row: AnyObj): Promise<Sent> {
     });
     // utils/mailer.ts reports SMTP errors as { ok: false } rather than throwing.
     if (r && r.ok === false) return { ok: false, error: String(r.error || "send failed"), fromHeader, replyTo };
-    return { ok: true, error: "", fromHeader, replyTo };
+    return { ok: true, error: "", fromHeader, replyTo, ...(r?.skipped === true ? { skipped: true } : {}) };
   } catch (err: any) {
     return { ok: false, error: String(err?.message || err || "send failed"), fromHeader, replyTo };
   }
@@ -163,7 +246,7 @@ async function attempt(row: AnyObj, now = new Date()): Promise<OutboxResult> {
   const id = String(row._id);
   const attempts = Number(row.attempts || 0) + 1;
   const max = Number(row.maxAttempts || MAX_ATTEMPTS);
-  const { ok, error, terminal, fromHeader = "", replyTo = "" } = await trySend(row);
+  const { ok, error, terminal, fromHeader = "", replyTo = "", skipped } = await trySend(row);
 
   if (ok) {
     const sentAt = new Date();
@@ -172,6 +255,7 @@ async function attempt(row: AnyObj, now = new Date()): Promise<OutboxResult> {
       { $set: { status: "SENT", attempts, sentAt, lockedUntil: null, lastError: "" } },
     ).exec();
     await recordRequestEmail(row, { status: "SENT", attempts, fromHeader, replyTo, sentAt });
+    await recordBookingEmail(row, { status: "SENT", attempts, sentAt, skipped });
     await pushHistory(row.requestId, row.onSent);
     return { ok: true, id, status: "SENT" };
   }
@@ -183,7 +267,8 @@ async function attempt(row: AnyObj, now = new Date()): Promise<OutboxResult> {
       { $set: { status: "FAILED", attempts, failedAt, lockedUntil: null, lastError: error } },
     ).exec();
     await recordRequestEmail(row, { status: "FAILED", attempts, fromHeader, replyTo, failedAt, lastError: error });
-    logger.error("[EmailOutbox] permanently failed", { id, event: row.event, to: row.to, attempts, error });
+    await recordBookingEmail(row, { status: "FAILED", attempts, failedAt, lastError: error });
+    logger.error("[EmailOutbox] permanently failed", { id, event: row.event, ...recipientDomainsOf(row.to, row.cc, row.bcc), attempts, error: redactEmails(error) });
     await pushHistory(row.requestId, row.onFailed, { comment: `${row.onFailed?.comment || "Email failed"} (${error})` });
     if (shouldAlertDesk(row)) await alertDesk({ ...row, attempts, lastError: error });
     return { ok: false, id, status: "FAILED", error };
@@ -195,23 +280,38 @@ async function attempt(row: AnyObj, now = new Date()): Promise<OutboxResult> {
     { $set: { status: "PENDING", attempts, nextAttemptAt: new Date(now.getTime() + wait), lockedUntil: null, lastError: error } },
   ).exec();
   await recordRequestEmail(row, { status: "PENDING", attempts, fromHeader, replyTo, lastError: error });
+  await recordBookingEmail(row, { status: "PENDING", attempts, lastError: error });
   logger.warn("[EmailOutbox] send failed, will retry", { id, event: row.event, attempts, error });
   return { ok: false, id, status: "PENDING", error };
 }
 
 /**
  * Writes the email to the outbox and tries it once, now. Resolves after that
- * first try; never throws for a mail problem.
+ * first try; never throws for a mail problem. A booking email (subjectKind
+ * set) whose attachments exceed bookingEmailMaxBytes() is refused first —
+ * OutboxRefusedError, nothing written, nothing sent.
  */
 export async function enqueueEmail(msg: OutboxMessage, opts: { maxAttempts?: number } = {}): Promise<OutboxResult> {
   const now = new Date();
   const maxAttempts = opts.maxAttempts || MAX_ATTEMPTS;
+  if (msg.subjectKind) {
+    const bytes = await attachmentBytes(msg.attachments);
+    const max = bookingEmailMaxBytes();
+    if (bytes > max) {
+      throw new OutboxRefusedError(
+        "ATTACHMENTS_TOO_LARGE",
+        attachmentsTooLargeMessage(bytes, max),
+        { bytes, max },
+      );
+    }
+  }
   const fields = {
     event: msg.event,
     kind: msg.kind || "DEFAULT",
     from: msg.from || "",
     to: msg.to,
     cc: msg.cc || [],
+    bcc: msg.bcc || [],
     replyTo: msg.replyTo || "",
     subject: msg.subject,
     html: msg.html,
@@ -228,6 +328,9 @@ export async function enqueueEmail(msg: OutboxMessage, opts: { maxAttempts?: num
     workspaceId: msg.workspaceId || null,
     actorName: msg.actorName || "",
     actorEmail: msg.actorEmail || "",
+    subjectKind: msg.subjectKind || "",
+    subjectId: msg.subjectId || null,
+    bookingEmailLogId: msg.bookingEmailLogId || null,
   };
 
   // Try 1 happens before the row is written, so the row is written once with
@@ -237,13 +340,15 @@ export async function enqueueEmail(msg: OutboxMessage, opts: { maxAttempts?: num
   if (first.ok) {
     const row: any = await EmailOutbox.create({ ...fields, status: "SENT", attempts: 1, sentAt: new Date() });
     await recordRequestEmail(row, { status: "SENT", attempts: 1, ...sentWith, sentAt: row.sentAt });
+    await recordBookingEmail(row, { status: "SENT", attempts: 1, sentAt: row.sentAt, skipped: first.skipped });
     await pushHistory(msg.requestId, msg.onSent);
     return { ok: true, id: String(row._id), status: "SENT" };
   }
   if (maxAttempts <= 1 || first.terminal) {
     const row: any = await EmailOutbox.create({ ...fields, status: "FAILED", attempts: 1, failedAt: new Date(), lastError: first.error });
     await recordRequestEmail(row, { status: "FAILED", attempts: 1, ...sentWith, failedAt: row.failedAt, lastError: first.error });
-    logger.error("[EmailOutbox] permanently failed", { id: String(row._id), event: msg.event, to: msg.to, attempts: 1, error: first.error });
+    await recordBookingEmail(row, { status: "FAILED", attempts: 1, failedAt: row.failedAt, lastError: first.error });
+    logger.error("[EmailOutbox] permanently failed", { id: String(row._id), event: msg.event, ...recipientDomainsOf(msg.to, msg.cc, msg.bcc), attempts: 1, error: redactEmails(first.error) });
     await pushHistory(msg.requestId, msg.onFailed, { comment: `${msg.onFailed?.comment || "Email failed"} (${first.error})` });
     if (shouldAlertDesk(fields)) await alertDesk({ ...fields, _id: row._id, attempts: 1, lastError: first.error });
     return { ok: false, id: String(row._id), status: "FAILED", error: first.error };
@@ -256,6 +361,7 @@ export async function enqueueEmail(msg: OutboxMessage, opts: { maxAttempts?: num
     nextAttemptAt: new Date(now.getTime() + RETRY_DELAYS_MS[0]),
   });
   await recordRequestEmail(row, { status: "PENDING", attempts: 1, ...sentWith, lastError: first.error });
+  await recordBookingEmail(row, { status: "PENDING", attempts: 1, lastError: first.error });
   logger.warn("[EmailOutbox] send failed, will retry", { id: String(row._id), event: msg.event, attempts: 1, error: first.error });
   return { ok: false, id: String(row._id), status: "PENDING", error: first.error };
 }
