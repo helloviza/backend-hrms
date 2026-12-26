@@ -1,9 +1,9 @@
 PLUMTRIPS — Your Corporate Travel Partner
-Travel | Stay | Visa | MICE
+Travel | Stay | Visa | Group Booking
 
 FLIGHT CONFIRMATION
 Your Flight is Confirmed!
-Hi Aarav, your e-ticket is attached to this email.
+Hi Aarav and Meera, your e-ticket is attached to this email.
 
 Flight 1 of 2
 IndiGo · 6E 2131 (A320neo · Economy)
@@ -32,9 +32,29 @@ Web check-in: https://www.goindigo.in/web-check-in.html?pnr=ZXQ1AB
 Check-in bag: 15 Kg · Cabin bag: 7 Kg
 Web check-in opens 48 h before departure · Reach the airport 2 h before (3 h international)
 
-PlumTrips Concierge
+SKIP THE QUEUES WITH DIGIYATRA
+Flying within India? Register once on the DigiYatra app, link this booking, and pass airport entry, security and boarding with a quick face scan.
+Know more: https://www.digiyatrafoundation.com/
+
+PACKING RULES
+Not allowed on the aircraft: Lighters & matchsticks, Flammable liquids, Flammable gas, Toxic substances, Corrosives, Pepper spray, E-cigarettes, Infectious substances, Radioactive materials, Explosives & ammunition.
+Carry in hand baggage only: Power banks, Lithium batteries.
+
+IMPORTANT INFORMATION — For a smooth journey
+- Reach the airport early: about 2 hours before a domestic flight and 3 hours before an international one. Check-in counters usually close 45–60 minutes before departure — please confirm the exact time with your airline.
+- Carry a valid government-issued photo ID (a passport for international travel). The name on it must match the name on your ticket.
+- Baggage allowance depends on your ticket and the airline. Bags over the allowance are charged by the airline at the airport.
+- Children travelling alone are accepted under each airline's own rules for unaccompanied minors — check with the airline before you fly.
+- Stay safe: PlumTrips and airlines will never ask for your OTP, card number, PIN or bank details over a call, message or email. Do not share them with anyone.
+- Know your rights as an air passenger in India: Passenger Charter (Ministry of Civil Aviation): https://www.civilaviation.gov.in/ministry-documents/passenger-charter-of-rights
+- Cancellations and date changes follow the fare rules of your ticket. Contact our travel desk and we will take care of it for you.
+
+CONTACT US
+PlumTrips travel desk
+Write to support@plumtrips.com or contact your Relationship Manager.
 Phone: +91 22 4000 0000
-Email: support@plumtrips.com
 WhatsApp: +91 90000 00000
+
+This is an automated email. For help, contact our travel desk using the details above, or simply reply to this email.
 
 Sent to aarav@acme.test, booker@acme.test · CC: travel@acme.test

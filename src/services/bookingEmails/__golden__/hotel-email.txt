@@ -1,9 +1,9 @@
 PLUMTRIPS — Your Corporate Travel Partner
-Travel | Stay | Visa | MICE
+Travel | Stay | Visa | Group Booking
 
 HOTEL CONFIRMATION
 Your Stay is Confirmed!
-Hi Isha, your hotel voucher is attached to this email.
+Hi Isha and Kabir, your hotel voucher is attached to this email.
 
 The Fictional Grand & Spa (5-star)
 1 Marine Drive, Nariman Point, Mumbai
@@ -24,9 +24,20 @@ Your travel documents (attached):
 View booking: https://hrms.plumtrips.com/sbt/hotels/bookings
 Get directions: https://www.google.com/maps/search/?api=1&query=The%20Fictional%20Grand%20%26%20Spa%201%20Marine%20Drive%2C%20Nariman%20Point
 
-PlumTrips Concierge
+IMPORTANT INFORMATION — For a smooth stay
+- Every guest should carry a valid government-issued photo ID; the hotel will ask for it at check-in.
+- Some hotels collect a refundable security deposit at check-in, returned at check-out as per the hotel's policy.
+- Extras such as the minibar, room service and laundry are not part of this booking and are settled directly with the hotel.
+- Early check-in and late check-out depend on availability and are at the hotel's discretion.
+- Check-in and check-out times are as shown on your voucher.
+- Stay safe: never share your card details or OTP with anyone who calls claiming to be PlumTrips or the hotel.
+
+CONTACT US
+PlumTrips travel desk
+Write to support@plumtrips.com or contact your Relationship Manager.
 Phone: +91 22 4000 0000
-Email: support@plumtrips.com
 WhatsApp: +91 90000 00000
+
+This is an automated email. For help, contact our travel desk using the details above, or simply reply to this email.
 
 Sent to isha@acme.test

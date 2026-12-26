@@ -102,3 +102,75 @@ export const SAMPLE_PROMOS: [PromoSlot, PromoSlot] = [
     linkLabel: "Get an eSIM",
   },
 ];
+
+/**
+ * Round trip within India booked as ONE SBT booking (the split-return shape
+ * behind MB-2612-0607): the outbound reply on raw, the return's own Ticket
+ * reply on raw.returnTicketResult. Two travellers, the first a title-cased
+ * name; the return has NO PNR yet. Cabin "VR" on the return is a fare code
+ * and must never print.
+ */
+export const SAMPLE_ROUND_TRIP = {
+  _id: "64b000000000000000000010",
+  pnr: "QWE7RT", bookingId: "90000010", status: "CONFIRMED",
+  origin: { code: "DEL", city: "Delhi" }, destination: { code: "CCU", city: "Kolkata" },
+  departureTime: "2027-01-12T06:10:00", arrivalTime: "2027-01-12T08:25:00",
+  airlineCode: "6E", airlineName: "IndiGo", flightNumber: "6E 2172", cabin: 2,
+  returnPnr: "", returnBookingId: 90000011,
+  passengers: [
+    { title: "Mr", firstName: "SUJIT", lastName: "Banerjee", paxType: "adult", isLead: true },
+    { title: "Mrs", firstName: "Ritu", lastName: "Banerjee", paxType: "adult", isLead: false },
+  ],
+  totalFare: 14200, currency: "INR",
+  raw: {
+    Response: { Response: { FlightItinerary: {
+      PNR: "QWE7RT",
+      Segments: [{
+        TripIndicator: 1, Baggage: "15 Kg", CabinBaggage: "7 Kg", Craft: "A321", Duration: 135, CabinClass: 2,
+        Airline: { AirlineCode: "6E", AirlineName: "IndiGo", FlightNumber: "2172" },
+        Origin: { Airport: { AirportCode: "DEL", CityName: "Delhi", CountryCode: "IN", Terminal: "1" }, DepTime: "2027-01-12T06:10:00" },
+        Destination: { Airport: { AirportCode: "CCU", CityName: "Kolkata", CountryCode: "IN", Terminal: "" }, ArrTime: "2027-01-12T08:25:00" },
+      }],
+      Passenger: [
+        { FirstName: "SUJIT", LastName: "Banerjee", SeatDynamic: [{ Code: "14C", Origin: "DEL", Destination: "CCU", Price: 300 }] },
+        { FirstName: "Ritu", LastName: "Banerjee", SeatDynamic: [{ Code: "14D", Origin: "DEL", Destination: "CCU", Price: 300 }] },
+      ],
+    } } },
+    returnTicketResult: { Response: { Response: { FlightItinerary: {
+      PNR: "", BookingId: 90000011,
+      Segments: [{
+        Baggage: "15 Kg", CabinBaggage: "7 Kg", Craft: "", Duration: 140, CabinClass: "VR",
+        Airline: { AirlineCode: "6E", AirlineName: "IndiGo", FlightNumber: "6571" },
+        Origin: { Airport: { AirportCode: "CCU", CityName: "Kolkata", CountryCode: "IN" }, DepTime: "2027-01-15T19:40:00" },
+        Destination: { Airport: { AirportCode: "DEL", CityName: "Delhi", CountryCode: "IN", Terminal: "1" }, ArrTime: "2027-01-15T22:00:00" },
+      }],
+      Passenger: [{ FirstName: "SUJIT", LastName: "Banerjee" }, { FirstName: "Ritu", LastName: "Banerjee" }],
+    } } } },
+  },
+};
+
+/** International one-way (Mumbai → Dubai): no DigiYatra. */
+export const SAMPLE_INTERNATIONAL = {
+  _id: "64b000000000000000000020",
+  pnr: "INT9KL", bookingId: "90000020", status: "CONFIRMED",
+  origin: { code: "BOM", city: "Mumbai" }, destination: { code: "DXB", city: "Dubai" },
+  departureTime: "2027-03-04T09:45:00", arrivalTime: "2027-03-04T11:35:00",
+  airlineCode: "AI", airlineName: "Air India", flightNumber: "983", cabin: 4,
+  passengers: [{ title: "Ms", firstName: "Anaya", lastName: "Fernandes", paxType: "adult", isLead: true }],
+  totalFare: 38900, currency: "INR",
+  raw: { Response: { Response: { FlightItinerary: { Segments: [{
+    Baggage: "35 Kg", CabinBaggage: "2 x 7 Kg", Craft: "B787-8", Duration: 200, CabinClass: 4,
+    Airline: { AirlineCode: "AI", AirlineName: "Air India", FlightNumber: "983" },
+    Origin: { Airport: { AirportCode: "BOM", CityName: "Mumbai", CountryCode: "IN", Terminal: "2" }, DepTime: "2027-03-04T09:45:00" },
+    Destination: { Airport: { AirportCode: "DXB", CityName: "Dubai", CountryCode: "AE", Terminal: "3" }, ArrTime: "2027-03-04T11:35:00" },
+  }] } } } },
+};
+
+/** A filled-in airline row — PLACEHOLDER details for the sample only (not real numbers). */
+export const SAMPLE_AIRLINE_CONTACTS = [
+  { code: "AI", name: "Air India", phone: "+91 00000 00000", email: "support@airline.example", website: "https://airline.example/help", active: true },
+  { code: "6E", name: "IndiGo", phone: "", email: "", website: "", active: true },
+];
+
+/** A fictional Relationship Manager (Customer.accountTeam.accountManager) for the round-trip sample. */
+export const SAMPLE_RM = { name: "Neha Kapoor", email: "neha.kapoor@plumtrips.example", phone: "+91 90000 00001" };

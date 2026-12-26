@@ -84,8 +84,8 @@ describe("structure (approved design)", () => {
   it("flight: sections in the approved order", () => {
     const t = visible(flight().html);
     const order = [
-      "Your Corporate Travel Partner", "Travel | Stay | Visa | MICE",
-      "Flight Confirmation", "Your Flight is Confirmed!", "Hi Aarav, your e-ticket is attached",
+      "Your Corporate Travel Partner", "Travel | Stay | Visa | Group Booking",
+      "Flight Confirmation", "Your Flight is Confirmed!", "Hi Aarav and Meera, your e-ticket is attached",
       "Flight 1 of 2", "IndiGo · 6E 2131", "A320neo · Economy", "Ticketed", "DEL", "New Delhi", "07:00", "2h 10m · Non-stop", "BOM",
       "Booking ID", "90000001", "Airline PNR", "ZXQ1AB", "Seat", "12A, 12B", "Meal", "Veg Meal",
       "Flight 2 of 2",
@@ -93,8 +93,11 @@ describe("structure (approved design)", () => {
       "Your Travel Documents", "E-ticket-ZXQ1AB.pdf", "Attached to this email",
       "View Booking →", "Web Check-in",
       "Check-in bag", "15 Kg", "Cabin bag", "7 Kg", "Web check-in", "Reach the airport",
-      "PlumTrips Concierge", "+91 22 4000 0000", "support@plumtrips.com", "+91 90000 00000",
-      "Sent to aarav@acme.test, booker@acme.test · CC: travel@acme.test",
+      "Skip the queues with DigiYatra", "Packing rules", "Not allowed on the aircraft", "Carry in hand baggage only",
+      "Important information", "For a smooth journey",
+      "Contact us", "PlumTrips travel desk", "Write to", "support@plumtrips.com", "or contact your Relationship Manager.", "+91 22 4000 0000", "+91 90000 00000",
+      "This is an automated email.",
+      "Sent to aarav@acme.test, booker@acme.test · CC: travel@acme.test", "Travel | Stay | Visa | Group Booking",
     ];
     let at = -1;
     for (const s of order) {
@@ -107,7 +110,7 @@ describe("structure (approved design)", () => {
   it("hotel: sections in the approved order", () => {
     const h = visible(hotel().html);
     const order = [
-      "Your Corporate Travel Partner", "Hotel Confirmation", "Your Stay is Confirmed!", "Hi Isha, your hotel voucher is attached",
+      "Your Corporate Travel Partner", "Hotel Confirmation", "Your Stay is Confirmed!", "Hi Isha and Kabir, your hotel voucher is attached",
       "The Fictional Grand & Spa", "1 Marine Drive, Nariman Point, Mumbai", "Map",
       "Check-in", "Wed, 10 Feb 2027", "Check-out", "Fri, 12 Feb 2027", "Duration", "2 Nights", "Guests", "2 Adults",
       "Room details", "Deluxe King, Sea View", "Breakfast · Free Wi-Fi",
@@ -116,7 +119,8 @@ describe("structure (approved design)", () => {
       "Your Travel Documents", "Hotel-voucher-CNF-77-2027.pdf",
       "View Booking →", "Get Directions",
       "Included in your stay", "Meal plan", "Breakfast", "Wi-Fi", "Included", "Free cancellation", "Until 31 Jan 2027, 18:00 IST",
-      "PlumTrips Concierge", "Sent to isha@acme.test",
+      "Important information", "For a smooth stay",
+      "Contact us", "PlumTrips travel desk", "This is an automated email.", "Sent to isha@acme.test",
     ];
     let at = -1;
     for (const s of order) {
@@ -171,7 +175,7 @@ describe("structure (approved design)", () => {
   it("concierge rows hide when the setting is empty", () => {
     const m = renderBookingEmail(flightEmailViewOf(SAMPLE_FLIGHT_LEGS, ORIGIN), { ...SAMPLE_CTX, concierge: { email: "support@plumtrips.com" } });
     const t = visible(m.html);
-    expect(t).toContain("PlumTrips Concierge");
+    expect(t).toContain("PlumTrips travel desk");
     expect(t).not.toContain("WhatsApp");
     expect(t).not.toMatch(/Phone /);
     expect(flight().html).toContain('href="https://wa.me/919000000000"');
@@ -223,7 +227,8 @@ describe("structure (approved design)", () => {
     const mb = { bookingRef: "MB-2701-0001", status: "CONFIRMED", passengers: [{ name: "Neel Shah", email: "n@x.test" }], travelDate: "2027-01-15T00:00:00Z", returnDate: "2027-01-17T00:00:00Z", amount: 9999, actualPrice: 8888 };
     const ctx = { ...SAMPLE_CTX, documents: ["Ticket-Neel.pdf"] };
     const f = renderBookingEmail(manualEmailViewOf({ ...mb, type: "FLIGHT", itinerary: { legs: [{ origin: "DEL", destination: "GOI", airline: "IndiGo", flightNo: "6E 501", departDate: "2027-01-15T00:00:00Z", departTime: "06:30" }] } }, ORIGIN), ctx);
-    expect(f.subject).toBe("Your e-ticket — DEL → GOI — PNR pending");
+    // A returnDate with only the outbound leg entered: the return leg is added; no PNR → "Booking <ref>".
+    expect(f.subject).toBe("Your e-ticket — DEL → GOI → DEL — Booking MB-2701-0001");
     expect(visible(f.html)).toContain("Confirmed");
     const h = renderBookingEmail(manualEmailViewOf({ ...mb, type: "HOTEL", itinerary: { hotelName: "Goa Stay", roomType: "Twin" } }, ORIGIN), ctx);
     expect(h.subject).toBe("Your hotel voucher — Goa Stay — 15 Jan 2027");

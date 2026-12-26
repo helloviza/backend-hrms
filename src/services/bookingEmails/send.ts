@@ -44,6 +44,8 @@ import { MAX_RECIPIENTS, type ResolvedRecipients, type DroppedRecipient } from "
 import { flightEmailViewOf, hotelEmailViewOf, manualEmailViewOf, renderBookingEmail, bookingEmailHeroUrl, type BookingEmailView, type PromoSlot } from "./template.js";
 import { redactEmails } from "./log.js";
 import logger from "../../utils/logger.js";
+import { activeAirlineContacts } from "../../models/AirlineContact.js";
+import Customer from "../../models/Customer.js";
 
 type AnyObj = Record<string, any>;
 
@@ -223,6 +225,34 @@ export async function planBookingEmail(input: SendBookingEmailInput): Promise<Bo
   return { kind, booking, legs, linked, groupKey: input.groupKey || defaultGroupKey(kind, booking), test, demo, resolved, to, cc, bcc, dropped, warnings };
 }
 
+/**
+ * The company's Relationship Manager: Customer.accountTeam.accountManager
+ * (name / email / phone as saved; a saved userId fills a missing name or
+ * email from the User). None, or a lookup failure → null (no RM line).
+ */
+export async function relationshipManagerOf(customerId: unknown): Promise<{ name: string; email: string; phone: string } | null> {
+  const id = oid(customerId);
+  if (!id) return null;
+  try {
+    const c = (await Customer.findById(id).select("accountTeam.accountManager").lean()) as AnyObj | null;
+    const am: AnyObj = c?.accountTeam?.accountManager || {};
+    let name = String(am.name || "").trim();
+    let email = String(am.email || "").trim();
+    const phone = String(am.phone || "").trim();
+    const uid = oid(am.userId);
+    if (uid && (!name || !email)) {
+      const u = (await User.findById(uid).select("firstName lastName name email").lean()) as AnyObj | null;
+      if (u) {
+        name ||= String(u.name || [u.firstName, u.lastName].filter(Boolean).join(" ") || "").trim();
+        email ||= String(u.email || "").trim();
+      }
+    }
+    return name ? { name, email, phone } : null;
+  } catch {
+    return null;
+  }
+}
+
 function concierge(desk: Awaited<ReturnType<typeof getCompanySettings>>) {
   return { email: desk.supportEmail, phone: desk.supportPhone, whatsapp: desk.supportWhatsapp };
 }
@@ -264,6 +294,8 @@ export async function previewBookingEmail(input: SendBookingEmailInput): Promise
     documents: documentNames(plan, input.attachmentIds, input.generate),
     heroUrl: bookingEmailHeroUrl(view.kind),
     promos: input.promos,
+    airlineContacts: view.kind === "flight" ? await activeAirlineContacts() : [],
+    relationshipManager: await relationshipManagerOf(plan.resolved.customerId),
     now: input.now ?? new Date(),
   });
   return {
@@ -355,6 +387,8 @@ export async function sendBookingEmail(input: SendBookingEmailInput): Promise<Se
     documents: files.map((f) => f.filename),
     heroUrl: bookingEmailHeroUrl(view.kind),
     promos: input.promos,
+    airlineContacts: view.kind === "flight" ? await activeAirlineContacts() : [],
+    relationshipManager: await relationshipManagerOf(resolved.customerId),
     now,
   });
   await settle(logId, { subject: mail.subject, attachments });

@@ -26,6 +26,7 @@ import { invalidateOverrideCache, liveOverride } from "../services/sbtMargin.js"
 import { HOUSE_WORKSPACE_ID } from "../utils/bookingAccess.js";
 import { bontonMasterOn, bontonConfigured } from "../services/bonton/bontonSwitch.js";
 import { bontonWalletBalance, bontonTokenStatus } from "../services/bonton/bontonClient.js";
+import airlineContactsRouter from "./admin.airlineContacts.js";
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 
@@ -33,6 +34,9 @@ const router = express.Router();
 
 router.use(requireAuth);
 router.use(requirePlatformAdmin); // Plumtrips staff only — see docs/audits/admin-gates-classification.md
+
+// Airline support contacts for the booking ticket email ("{Airline} support").
+router.use("/airline-contacts", airlineContactsRouter);
 
 // GET /api/admin/sbt/offers — multi-offer config (flight + hotel arrays)
 router.get("/offers", async (_req: any, res: any) => {
